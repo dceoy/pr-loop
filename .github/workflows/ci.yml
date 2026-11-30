@@ -39,6 +39,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Self-test the consistency checker
+        run: python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
       - name: Check duplicated constants and result vocabulary
         run: python3 .agents/skills/local-qa/scripts/check-consistency.py
   model-impact-declaration:

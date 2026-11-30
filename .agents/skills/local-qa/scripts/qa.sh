@@ -9,6 +9,7 @@ export NPM_CONFIG_MIN_RELEASE_AGE="${COOLDOWN_DAYS}"
 export PNPM_CONFIG_MINIMUM_RELEASE_AGE=$((COOLDOWN_DAYS * 24 * 60))
 
 # Duplicated constants and result vocabulary
+python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
 python3 .agents/skills/local-qa/scripts/check-consistency.py
 python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
 

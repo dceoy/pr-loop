@@ -44,12 +44,22 @@ MODEL_PATTERNS = ("spec/*",)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 # Blockquote markers, each optionally followed by one space.
 QUOTE_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ ]?)*")
-# Any fence opener, at any indentation (list items may indent fences).
-FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+# A fence opener at any indentation (list items may indent fences), also
+# directly after one or more list markers ("- ```", "1. ~~~", "- 1. ```").
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*(`{3,}|~{3,})")
+# A closing fence carries no list marker: a list marker starts a new item,
+# which may open another fence, so the code example is not over.
+FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 # A declaration line: at most 3 spaces of indentation (4 make it code), an
 # optional list marker, then the key.
 DECL_LINE_RE = re.compile(r"^[ ]{0,3}(?:[-*+][ \t]+)?Model-Impact:[ \t]*(.*?)[ \t]*$")
-DECL_RE = re.compile(r"^(updated|none)[ \t]*(?:—|–|--|-)[ \t]*(.*\S)[ \t]*$")
+# The kind and the separator are fixed first; the separator must not be
+# followed by another "-", so "none --" cannot backtrack to "-" and accept
+# the second "-" as its reason. The reason is checked separately.
+DECL_RE = re.compile(r"^(updated|none)[ \t]*(—|–|--|-)(?!-)[ \t]*(.*?)[ \t]*$")
+# A reason needs at least one letter or digit (any script); punctuation
+# alone, such as a stray dash, is not an explanation.
+REASON_RE = re.compile(r"\w")
 MAPPING_RE = re.compile(r"^(.*\S)[ \t]*↔[ \t]*(\S.*)$")
 ANGLE_RE = re.compile(r"<([^<>]*)>")
 # The placeholders of the documented templates (this docstring, USAGE, and
@@ -76,7 +86,8 @@ def matches(path: str, patterns: tuple[str, ...]) -> bool:
 def prose_lines(body: str) -> list[str]:
     """Return the body lines that are not HTML comments or code examples.
 
-    Fenced blocks are skipped at any indentation, and indented code blocks
+    Fenced blocks are skipped at any indentation, including fences opened on
+    a list item's marker line ("- ```"), and indented code blocks
     (4+ spaces or a tab, also inside blockquotes) are skipped line by line.
     Skipping more than CommonMark would is deliberate: a declaration is only
     accepted from plain body text.
@@ -86,12 +97,12 @@ def prose_lines(body: str) -> list[str]:
     fence: str | None = None
     for raw in text.split("\n"):
         line = raw[QUOTE_PREFIX_RE.match(raw).end() :]
-        opener = FENCE_OPEN_RE.match(line)
         if fence is not None:
-            if opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence):
-                if not line[opener.end() :].strip():
-                    fence = None
+            closer = FENCE_CLOSE_RE.match(line)
+            if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
+                fence = None
             continue
+        opener = FENCE_OPEN_RE.match(line)
         if opener:
             fence = opener.group(1)
             continue
@@ -112,9 +123,9 @@ def normalize_placeholder(inner: str) -> str:
 def validate(value: str) -> str | None:
     """Return an error message for one declaration value, or None if valid."""
     decl = DECL_RE.match(value.replace("<->", "↔"))
-    if not decl:
+    if not decl or not REASON_RE.search(decl.group(3)):
         return "expected 'updated — …' or 'none — …' followed by a non-empty explanation"
-    kind, detail = decl.group(1), decl.group(2)
+    kind, detail = decl.group(1), decl.group(3)
     for inner in ANGLE_RE.findall(detail):
         if normalize_placeholder(inner) in KNOWN_PLACEHOLDERS:
             return f"replace the template placeholder <{inner}> with real content"
@@ -177,6 +188,7 @@ def check(changed: list[str], body: str, out=sys.stdout, err=sys.stderr) -> int:
 # touches a watched path.
 VALID_UPDATED = "Model-Impact: updated — Step 5 reconcile ↔ Reconcile"
 VALID_NONE = "Model-Impact: none — typo fix only"
+TEMPLATE_UPDATED = "Model-Impact: updated — <prose rule> ↔ <TLA+ action / property>"
 FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid updated", f"Summary\n\n{VALID_UPDATED}\n", 0),
     ("valid updated, ASCII arrow and dash", "Model-Impact: updated -- step 5 <-> Reconcile", 0),
@@ -186,9 +198,28 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid list item", f"- {VALID_UPDATED}", 0),
     ("valid blockquote", f"> {VALID_NONE}", 0),
     ("valid beside a fenced example", f"```text\nModel-Impact: none — example\n```\n\n{VALID_UPDATED}", 0),
+    ("valid short ASCII reason", "Model-Impact: none -- typo", 0),
+    ("valid short reason after one dash", "Model-Impact: none - typo", 0),
+    ("valid one-word Japanese reason", "Model-Impact: none — 誤字", 0),
+    (
+        "valid after a list-item fence example",
+        f"- ```text\n  {TEMPLATE_UPDATED}\n  ```\n\n{VALID_NONE}\n",
+        0,
+    ),
+    (
+        "valid after an ordered-list tilde fence example",
+        f"1. ~~~\n   {TEMPLATE_UPDATED}\n   ~~~\n\n{VALID_NONE}\n",
+        0,
+    ),
     ("missing", "Summary only", 1),
     ("malformed kind", "Model-Impact: maybe — something", 1),
     ("empty reason", "Model-Impact: none —", 1),
+    ("empty reason after ASCII double dash", "Model-Impact: none --", 1),
+    ("empty reason after ASCII double dash, trailing space", "Model-Impact: none -- ", 1),
+    ("empty reason after one dash", "Model-Impact: none -", 1),
+    ("triple dash only", "Model-Impact: none ---", 1),
+    ("dash as the only reason", "Model-Impact: none — -", 1),
+    ("empty updated after ASCII double dash", "Model-Impact: updated --", 1),
     ("updated without mapping", "Model-Impact: updated — Reconcile", 1),
     ("template placeholder", "Model-Impact: updated — <prose rule> ↔ <TLA+ action / property>", 1),
     ("template placeholder spacing", "Model-Impact: none — <Concrete  reason the other side is unaffected>", 1),
@@ -197,6 +228,9 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("tilde fence only", f"~~~~\n{VALID_NONE}\n~~~~", 1),
     ("2-space indented fence only", f"Example:\n\n  ```text\n  {VALID_NONE}\n  ```\n", 1),
     ("fence in list item only", f"- example\n\n      ```\n      {VALID_NONE}\n      ```\n", 1),
+    ("fence on a list marker line only", f"- ```text\n  {VALID_NONE}\n  ```\n", 1),
+    ("fence on a nested list marker line only", f"- 1. ```\n     {VALID_NONE}\n     ```\n", 1),
+    ("fence on a quoted list marker line only", f"> - ```\n>   {VALID_NONE}\n>   ```\n", 1),
     ("4-space indented code only", f"Example:\n\n    {VALID_NONE}\n", 1),
     ("tab indented code only", f"Example:\n\n\t{VALID_NONE}\n", 1),
     ("indented code in blockquote only", f">     {VALID_NONE}", 1),

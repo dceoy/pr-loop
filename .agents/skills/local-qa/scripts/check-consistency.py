@@ -13,7 +13,9 @@ To change a canonical value, update every copy and the table below in the same
 commit. To permit a legitimate one-off mention, add a narrow entry to
 CONSTANT_ALLOWLIST or EXTERNAL_TERMS instead of loosening a pattern.
 
-Exit status: 0 when consistent, 1 when any check fails.
+--self-test runs the built-in regression fixtures for the Terminal parser.
+
+Exit status: 0 when consistent, 1 when any check fails, 2 on usage errors.
 """
 
 from __future__ import annotations
@@ -133,12 +135,13 @@ MODEL_CONSTANTS = {
 }
 MODEL_ONLY_CONSTANTS = {"MaxEnvEvents"}
 CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.M)
-# The whole right-hand side of the Terminal definition: everything up to a
-# blank line, the next definition, a module separator, or a section keyword.
-# A continuation line at column 0 (say "\cup {...}") stays in the match.
+# The whole right-hand side of the Terminal definition: everything up to the
+# next definition, a module separator, or a section keyword at column 0.
+# Blank lines do not end a TLA+ definition, so they stay in the match, as
+# does a continuation line at column 0 (say "\cup {...}").
 TLA_TERMINAL_RE = re.compile(
     r"^Terminal[ \t]*==(.*?)"
-    r"(?=\n[ \t]*\n|\n(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?[ \t]*==|-{4,}|={4,}"
+    r"(?=\n(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?[ \t]*==|-{4,}|={4,}"
     r"|(?:CONSTANTS?|VARIABLES?|ASSUME|THEOREM|LOCAL|INSTANCE)\b)|\Z)",
     re.M | re.S,
 )
@@ -203,6 +206,66 @@ SKILL_NAME_RE = re.compile(r"`(" + "|".join(SKILLS) + r")`")
 SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
 CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def terminal_error(tla: str, canonical: tuple[str, ...]) -> tuple[int, str | None]:
+    """Return (line, error) for the Terminal definition in a TLA+ module.
+
+    The error is None when the whole right-hand side is one set literal of
+    exactly the canonical strings.
+    """
+    match = TLA_TERMINAL_RE.search(tla)
+    if not match:
+        return 0, "missing the 'Terminal == {...}' definition"
+    line = Checker.line_of(tla, match.start())
+    literal = TLA_SET_LITERAL_RE.fullmatch(TLA_COMMENT_RE.sub(" ", match.group(1)))
+    if not literal:
+        return line, (
+            f"cannot interpret 'Terminal =={match.group(1).rstrip()}'; "
+            "it must be a single set literal of strings such as {\"success\", \"stopped\"}"
+        )
+    terminal = TLA_STRING_RE.findall(literal.group(1) or "")
+    if set(terminal) != set(canonical) or len(terminal) != len(canonical):
+        return line, f"Terminal states {terminal} differ from pr-loop Result statuses {list(canonical)}"
+    return line, None
+
+
+# Regression fixtures for terminal_error: (name, module text, expect a pass).
+TERMINAL_OK = 'Terminal == {"success", "stopped", "unsupported"}'
+TERMINAL_FIXTURES: tuple[tuple[str, str, bool], ...] = (
+    ("canonical literal", f"{TERMINAL_OK}\nActive == {{}}\n", True),
+    ("canonical literal at end of module", f"{TERMINAL_OK}\n====\n", True),
+    ("blank line before the next definition", f"{TERMINAL_OK}\n\nActive == {{}}\n", True),
+    (
+        "comment after a blank line",
+        f"{TERMINAL_OK}\n\n(* terminal statuses *)\n\\* note\nActive == {{}}\n",
+        True,
+    ),
+    ("multi-line literal", 'Terminal ==\n    {"success",\n\n     "stopped", "unsupported"}\nX == 1\n', True),
+    ("union on the next line", f'{TERMINAL_OK}\n    \\cup {{"blocked"}}\nX == 1\n', False),
+    ("union at column 0", f'{TERMINAL_OK}\n\\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after a blank line", f'{TERMINAL_OK}\n\n    \\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after two blank lines", f'{TERMINAL_OK}\n\n\n\\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after a blank line at end of module", f'{TERMINAL_OK}\n\n    \\cup {{"blocked"}}\n', False),
+    ("missing status", 'Terminal == {"success", "stopped"}\nX == 1\n', False),
+    ("duplicate status", 'Terminal == {"success", "stopped", "stopped", "unsupported"}\nX == 1\n', False),
+    ("defined name", "Terminal == Statuses\nX == 1\n", False),
+    ("missing definition", "Active == {}\n", False),
+)
+
+
+def self_test() -> int:
+    failures = []
+    for name, tla, ok in TERMINAL_FIXTURES:
+        _, error = terminal_error(tla, STATUSES["pr-loop"])
+        if (error is None) != ok:
+            failures.append(f"{name}: {'passed' if error is None else error}, expected {'pass' if ok else 'fail'}")
+    for failure in failures:
+        print(f"consistency self-test: FAIL {failure}", file=sys.stderr)
+    if failures:
+        return 1
+    print(f"consistency self-test: OK ({len(TERMINAL_FIXTURES)} cases)")
+    return 0
 
 
 class Checker:
@@ -489,27 +552,9 @@ class Checker:
             )
 
         tla = self.text(SPEC_TLA)
-        match = TLA_TERMINAL_RE.search(tla)
-        if not match:
-            self.fail(SPEC_TLA, 0, "missing the 'Terminal == {...}' definition")
-            return
-        literal = TLA_SET_LITERAL_RE.fullmatch(TLA_COMMENT_RE.sub(" ", match.group(1)))
-        if not literal:
-            self.fail(
-                SPEC_TLA,
-                self.line_of(tla, match.start()),
-                f"cannot interpret 'Terminal =={match.group(1).rstrip()}'; "
-                "it must be a single set literal of strings such as {\"success\", \"stopped\"}",
-            )
-            return
-        terminal = TLA_STRING_RE.findall(literal.group(1) or "")
-        canonical = STATUSES["pr-loop"]
-        if set(terminal) != set(canonical) or len(terminal) != len(canonical):
-            self.fail(
-                SPEC_TLA,
-                self.line_of(tla, match.start()),
-                f"Terminal states {terminal} differ from pr-loop Result statuses {list(canonical)}",
-            )
+        line, error = terminal_error(tla, STATUSES["pr-loop"])
+        if error:
+            self.fail(SPEC_TLA, line, error)
 
     def run(self) -> int:
         """Run every check and report the result.
@@ -539,6 +584,11 @@ def main() -> int:
     Returns:
         The exit status of the checks.
     """
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    if sys.argv[1:]:
+        print("usage: check-consistency.py [--self-test]", file=sys.stderr)
+        return 2
     # .agents/skills/local-qa/scripts/check-consistency.py sits four levels below the repository root.
     return Checker(Path(__file__).resolve().parents[4]).run()
 
