@@ -11,12 +11,12 @@
 
 ## Checked properties
 
-| Name | Guarantee |
-| --- | --- |
+| Name                       | Guarantee                                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `SuccessReviewedFinalPair` | Final-head/base review: `success` implies `reviewedPair = <<base, head>>` and the final feedback was triaged. |
-| `SingleWriter` | Single writer: at most one `pr-loop` mutation is active. |
-| `WithinBounds` | Review rounds, triage restarts, and final passes never exceed their bounds. |
-| `Termination` | Every run ends in `success`, `stopped`, or `unsupported` (under weak fairness of the loop). |
+| `SingleWriter`             | Single writer: at most one `pr-loop` mutation is active.                                                      |
+| `WithinBounds`             | Review rounds, triage restarts, and final passes never exceed their bounds.                                   |
+| `Termination`              | Every run ends in `success`, `stopped`, or `unsupported` (under weak fairness of the loop).                   |
 
 Frozen-head review is structural: a review is published against the pair frozen when it started, even if the live PR moved meanwhile, and reconciliation must then catch the stale pair. The initial-triage exception (`awaiting_re_review` on the triage-first pass) and stack re-review invalidation are both modelled, so TLC checks that they hold together.
 
