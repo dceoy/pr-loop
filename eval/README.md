@@ -12,7 +12,7 @@ It is outside `skills/`, so the distributed skill package is unaffected. Runs ar
 | `harness/e2e.py` | CLI: `validate`, `dry-run`, and `run`. |
 | `harness/scenario.py` | Scenario validation and the fixture engine (local git plus a GitHub backend). |
 | `harness/result.py` | Result parsing, the report instructions appended to the prompt, and the assertion engine. |
-| `tests/test_harness.py` | Offline self-test: fixtures build, a conforming run passes, and each scenario's target defect is detected. |
+| `../tests/test_harness.py` | Offline self-test: fixtures build, a conforming run passes, and each scenario's target defect is detected. |
 | `../.github/workflows/pr-loop-e2e.yml` | Manually dispatched workflow that runs the scenarios. |
 
 ## Scenarios
@@ -44,7 +44,7 @@ pr-loop reports its Result in prose. The harness appends instructions (`REPORT_I
 ```sh
 python3 eval/harness/e2e.py validate
 python3 eval/harness/e2e.py dry-run            # builds each fixture locally and prints planned GitHub calls
-python3 -m unittest discover -s eval/tests -v
+uv run --group dev pytest -v
 ```
 
 ### Live

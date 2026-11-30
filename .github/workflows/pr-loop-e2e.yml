@@ -40,9 +40,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Install pytest
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/venv"
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install --group dev
       - name: Self-test the harness
         run: |
-          python3 -m unittest discover -s eval/tests -v
+          "${RUNNER_TEMP}/venv/bin/python" -m pytest -v
           python3 eval/harness/e2e.py validate
       - name: Install Claude Code
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"  # zizmor: ignore[adhoc-packages] exact version pinned in env

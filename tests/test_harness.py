@@ -6,12 +6,9 @@ import contextlib
 import copy
 import io
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "harness"))
 
 import e2e
 from result import ResultError, evaluate, index_prs, parse_result

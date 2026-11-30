@@ -50,10 +50,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Install pytest
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/venv"
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install --group dev
       - name: Validate E2E scenarios and self-test the harness offline
         run: |
           python3 eval/harness/e2e.py validate
-          python3 -m unittest discover -s eval/tests -v
+          "${RUNNER_TEMP}/venv/bin/python" -m pytest -v
   dependabot-auto-merge:
     if: >
       github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'

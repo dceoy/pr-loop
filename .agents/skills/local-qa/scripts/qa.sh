@@ -13,7 +13,7 @@ python3 .agents/skills/local-qa/scripts/check-consistency.py
 
 # E2E scenario definitions and offline harness self-test
 python3 eval/harness/e2e.py validate
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s eval/tests
+uv run --group dev pytest
 
 # Markdown
 pnpm dlx oxfmt --write '**/*.md'
