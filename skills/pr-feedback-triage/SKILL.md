@@ -7,6 +7,16 @@ description: Triage pull request feedback and current-head CI failures, apply fo
 
 Reconcile all published PR feedback and completed CI failures against the latest live head, even when no review feedback exists. For CI failures selected for remediation, continue through bounded fix-and-verification cycles until the targeted checks demonstrably pass on the updated PR or remediation is explicitly abandoned. Make only evidence-backed, in-scope fixes, publish required replies, resolve eligible threads, and report unresolved blockers. Continue autonomously through recoverable errors; stop for an unsafe action or a material decision only when progress requires it. Do not add unrelated features, tests, documentation, or refactors.
 
+## References
+
+Keep this file as the procedure skeleton. Load each reference only when the run reaches the step that needs it, and apply it as part of this procedure:
+
+- [Feedback and replies](references/feedback-replies.md): source identity, dispositions, reply markers, and the `CHANGES_REQUESTED` approval rule (steps 1 and 3).
+- [CI evidence](references/ci-evidence.md): head/test-merge target validation, the private failure ledger, and result classification and aggregation (step 1 and every CI refresh).
+- [CI remediation](references/ci-remediation.md): remediation-target tracking, fix rules, and the remediated-CI verification loop (once a failure is assessed for remediation, step 2 CI fixes, and step 4 verification).
+
+If a reference needed by the current step is missing, return `unsupported`.
+
 ## State and mutation safety
 
 - Snapshot the exact PR **head and base SHAs**, all feedback pages, head CI, and the validated current test-merge target and CI before analysis. Bind every disposition, fix, reply, and resolution to the snapshot. Restart on an unexpected head, relevant feedback, base, or merge-association change.
@@ -14,37 +24,6 @@ Reconcile all published PR feedback and completed CI failures against the latest
 - Before publishing a fix, revalidate current state, the diff, feedback/CI evidence, and QA. Push with an **expected-SHA conditional update** (Git lease or API compare-and-swap), then read back the remote head. Never overwrite an unexpected commit. Revalidate the expected head immediately before replies or thread resolutions.
 - After code changes, run a check exercising the change (tests, type-check, build, or changed command). A syntax-only or unstarted check is insufficient. Install missing declared dependencies only with the repository's package manager and lockfile, never `sudo` or a system package manager. If no real check can run, report which check and why; do not claim verification.
 - Before the first tool call, identify the PR and intent. After the initial snapshot, report its head and feedback/failed-CI counts; finish with a concise outcome. Stop when verified work is complete.
-
-## Feedback
-
-Preserve identity and provenance for each source: `thread:<id>` (inline), `comment:<id>` (PR comment), `review:<id>` (review submission), or a named non-platform source. Read all pages, revalidate historical findings on the current head, separate independent defects, and combine only the same root cause.
-
-For every item, record source IDs, disposition (`fix`, `already addressed`, `outdated`, `answer`, `clarify`, `defer`, `won't fix`), reply guidance, and whether it should be resolved or left open. `defer` and `won't fix` count as terminal only when explicitly marked terminal. Mark generated replies `<!-- pr-feedback-triage-skill -->`; on later runs, suppress only marked operational history by the **current actor**, never other actors' messages.
-
-An active `CHANGES_REQUESTED` remains `awaiting_re_review` until dismissed or superseded by a later approval **from the same reviewer**; a `COMMENTED` review does not clear it.
-
-## CI evidence and remediation
-
-At every live snapshot, inspect paginated Actions check runs and external commit-status contexts for the exact head and, when exposed, the current GitHub test-merge SHA (`merge_commit_sha` / `refs/pull/<number>/merge`). Validate that merge commit's ordered parents are precisely the captured base and head; re-fetch the PR and merge ref to confirm the association remains current. Discard stale/unverifiable merge evidence and report exposed but unvalidated merge coverage as `unknown`. An absent merge target never means CI passed. Follow [GitHub required-check guidance](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
-
-For each validated target, select the latest attempt per check/context, preserve its target SHA, identifier and URL, and inspect accessible failed job/step logs. Use the test-merge target for the effective `CI_STATUS` when it has applicable results; otherwise use the head. Keep head results separate and assess actionable failures on both validated targets. Do not infer passing from missing checks or logs.
-
-Maintain a private ledger of assessed failures, including unfixable ones, keyed by PR head/base/merge association, actual CI target SHA, and check run ID/attempt or external context/ID. Keep history, attempted fixes, and CI remediation budget across composed invocations; return the final evidence/report, not this ledger. A new base or merge association invalidates prepared CI actions even when the head is unchanged. A CI status change alone consumes no snapshot restart.
-
-Separately track each actionable failed check/context **selected for remediation** by stable provider, workflow/check name or external context, and scope (head or validated test-merge), not by ephemeral run ID alone. Preserve its latest evidence, affected target SHAs, attempted fixes, and terminal outcome (`verified_passed` or `abandoned`) across subsequent heads and composed invocations. Do not select unrelated passing or pending checks merely to await them. Changes to check identity require an evidence-backed mapping; a missing or renamed check is never presumed to have passed.
-
-- Classify latest results: `failure`, `timed_out`, `action_required`, `startup_failure` (checks), or `failure`/`error` (statuses) => `failed`; queued/running or status `pending` => `pending`; check `success`/`skipped`/`neutral` or status `success` => `passed`; cancelled/stale/missing/unrecognized/inaccessible => `unknown`. An entirely skipped workflow with a missing check is not observed success.
-- Aggregate `failed > pending > unknown > passed`; no applicable results, unreadable evidence, or unvalidated exposed merge coverage means `unknown`. `passed` applies only when **all observed applicable results** on the effective target passed. None of these observations establishes branch-protection or merge readiness.
-- Before remediation, verify the failure still applies and distinguish reproducible in-scope code, build, test, or workflow defects from flaky, external, and infrastructure errors. Make the smallest supported fix, reproduce where possible, and run required QA. Never weaken gates/tests, bypass protection, expose credentials, or retry an unchanged ineffective fix.
-- After a push, capture the new head and newly validated test-merge results; never reuse old-target CI. Poll only checks selected for remediation after a fix, subject to the bounded verification loop below; do not poll unrelated pending checks. For unresolved failures report URL, probable cause, attempted fix, and blocker; unavailable checks or permissions are `unknown`, not `passed`.
-
-### Remediated-CI verification loop
-
-1. Once a failed check/context has been selected for a code, test, build, or workflow fix and that fix is published, mark it `active`. Bind its verification to the **new remote head SHA** and, if the selected failure was on test-merge CI, to the newly validated base/head-associated test-merge SHA. For targets originally failed on both head and test-merge, verify both scopes. A prior commit's success, an unrelated check's success, or a successful local QA run is insufficient.
-2. Poll those selected checks at intervals of **at least 30 seconds**, for at most **15 minutes per published fix/head** (or tighter caller/runtime limits), until a terminal result is observed. Revalidate the head/base and merge association on each refresh; restart safely on unexpected changes, without charging polling against state-change or CI-fix budgets. Wait only for selected checks; do not wait for other CI or third-party reviews. If the check cannot run or be observed within the bound, record `abandoned` with the verification blocker instead of assuming success.
-3. Mark a selected target `verified_passed` only when its corresponding check run or external status explicitly reports **`success` on the current target SHA** in every applicable scope. `skipped`, `neutral`, missing, inaccessible, stale, or pending results do **not** verify a repaired target. If another fix changes the head or relevant merge association, invalidate previous verification and verify again against the new targets.
-4. On another completed failure, inspect the new attempt's logs and root cause. If an additional minimal, safe fix is justified and the shared CI-fix budget remains, return to the fix/QA/push step and verify again. Never repeat an unchanged ineffective fix or weaken checks. If the failure is unfixable, external, non-reproducible without a safe remedy, exceeds the fix or wait bound, or lacks usable evidence, mark the target `abandoned` with its check URL, attempted fixes, and explicit reason. Abandonment is a terminal remediation decision, not a passing CI result.
-5. A target reaches a terminal outcome only through fresh verified success or explicit abandonment. Reconcile all selected targets against the final current head before completion; preserve each terminal outcome and its evidence. Independently assess other newly completed CI failures using the normal ledger, but do not hold completion waiting for their pending checks unless they are selected for remediation.
 
 ## Procedure
 
