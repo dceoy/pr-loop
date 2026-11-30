@@ -32,7 +32,7 @@ Use inline comments for specific actionable findings when the finding maps unamb
 
 Do not duplicate one finding both inline and in the body. If an inline anchor is unsafe, move the finding to the body rather than guessing.
 
-Each published finding should state the changed behavior that is wrong, its concrete impact or failing condition, and the smallest useful remediation direction. State its evidence level from [finding validation](finding-validation.md) as `Evidence: cited`, `Evidence: traced`, or `Evidence: executed`; an `executed` finding also includes the repro command or failing test and its trimmed output. Avoid generic best practices, tutorials, praise attached to defects, and vague suggestions without a concrete failure.
+Each published finding should state the changed behavior that is wrong, its concrete impact or failing condition, and the smallest useful remediation direction. State its evidence level from [finding validation](finding-validation.md) as `Evidence: cited`, `Evidence: traced`, or `Evidence: executed`; an `executed` finding also includes the repro command or failing test and its trimmed output. Publish the severity left after the high-severity evidence gate, and say so when a finding was downgraded for lack of executable evidence. Avoid generic best practices, tutorials, praise attached to defects, and vague suggestions without a concrete failure.
 
 ## Clean result
 
