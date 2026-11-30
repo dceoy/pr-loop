@@ -6,7 +6,8 @@ workflow restate the same loop bounds, result statuses, enumerations, and
 review markers. Nothing else keeps those copies in sync, so a one-sided edit
 silently desynchronizes the spec. This script pins the canonical values and
 fails when any copy disagrees, when a required copy disappears, or when an
-unregistered snake_case term appears.
+unregistered snake_case term appears. It also checks that the TLA+ model's
+bounds (spec/PrLoop.cfg) and terminal states (spec/PrLoop.tla) match the prose.
 
 To change a canonical value, update every copy and the table below in the same
 commit. To permit a legitimate one-off mention, add a narrow entry to
@@ -34,6 +35,8 @@ TRIAGE_CI_EVIDENCE = "skills/pr-feedback-triage/references/ci-evidence.md"
 TRIAGE_CI_REMEDIATION = "skills/pr-feedback-triage/references/ci-remediation.md"
 PR_LOOP = "skills/pr-loop/SKILL.md"
 REVIEW_WORKFLOW = ".github/workflows/claude-code-review.yml"
+SPEC_CFG = "spec/PrLoop.cfg"
+SPEC_TLA = "spec/PrLoop.tla"
 
 SKILLS = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
 
@@ -119,6 +122,18 @@ CONSTANTS = (
 # (constant name, document, substring of the matching line) for legitimate
 # mentions of the same phrase with a different number.
 CONSTANT_ALLOWLIST: set[tuple[str, str, str]] = set()
+
+# TLA+ model constants in SPEC_CFG, mapped to the CONSTANTS entry whose
+# canonical prose value they must equal. MaxEnvEvents is deliberately absent:
+# it is a TLC exploration budget for environment events, not a prose bound.
+MODEL_CONSTANTS = {
+    "MaxRounds": "pr-loop review rounds per PR",
+    "MaxRestarts": "pr-feedback-triage state-change restarts per PR",
+    "MaxPasses": "pr-loop multi-PR graph passes",
+}
+MODEL_ONLY_CONSTANTS = {"MaxEnvEvents"}
+CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.M)
+TLA_TERMINAL_RE = re.compile(r"^Terminal\s*==\s*\{([^}]*)\}", re.M)
 
 # Canonical terminal statuses returned by each skill.
 STATUSES = {
@@ -430,6 +445,49 @@ class Checker:
                 elif section != canonical:
                     self.fail(path, 0, f"Signature section differs from {canonical_path}")
 
+    # TLA+ model -----------------------------------------------------------
+
+    def check_model(self) -> None:
+        cfg = self.text(SPEC_CFG)
+        section = re.search(r"^CONSTANTS\b(.*?)(?=^[A-Z]+\b|\Z)", cfg, re.M | re.S)
+        found = {
+            m.group(1): (int(m.group(2)), self.line_of(cfg, section.start(1) + m.start()))
+            for m in CFG_CONSTANT_RE.finditer(section.group(1) if section else "")
+        }
+        prose = {const.name: const.value for const in CONSTANTS}
+        for name, prose_name in MODEL_CONSTANTS.items():
+            if name not in found:
+                self.fail(SPEC_CFG, 0, f"missing model constant {name} (prose: {prose_name})")
+                continue
+            value, line = found[name]
+            if value != prose[prose_name]:
+                self.fail(
+                    SPEC_CFG,
+                    line,
+                    f"{name} = {value}; prose canonical value of {prose_name} is {prose[prose_name]}",
+                )
+        for name in sorted(set(found) - set(MODEL_CONSTANTS) - MODEL_ONLY_CONSTANTS):
+            self.fail(
+                SPEC_CFG,
+                found[name][1],
+                f"unmapped model constant {name}; map it to a prose bound in MODEL_CONSTANTS "
+                "or declare it model-only in MODEL_ONLY_CONSTANTS",
+            )
+
+        tla = self.text(SPEC_TLA)
+        match = TLA_TERMINAL_RE.search(tla)
+        if not match:
+            self.fail(SPEC_TLA, 0, "missing the 'Terminal == {...}' definition")
+            return
+        terminal = re.findall(r'"([a-z_]+)"', match.group(1))
+        canonical = STATUSES["pr-loop"]
+        if set(terminal) != set(canonical) or len(terminal) != len(canonical):
+            self.fail(
+                SPEC_TLA,
+                self.line_of(tla, match.start()),
+                f"Terminal states {terminal} differ from pr-loop Result statuses {list(canonical)}",
+            )
+
     def run(self) -> int:
         """Run every check and report the result.
 
@@ -442,12 +500,13 @@ class Checker:
         self.check_vocabulary()
         self.check_markers()
         self.check_signatures()
+        self.check_model()
         for error in self.errors:
             sys.stderr.write(f"consistency: {error}\n")
         if self.errors:
             sys.stderr.write(f"consistency: {len(self.errors)} problem(s) found\n")
             return 1
-        sys.stdout.write(f"consistency: OK ({len(self.docs) + 1} files checked)\n")
+        sys.stdout.write(f"consistency: OK ({len(self.docs) + 3} files checked)\n")
         return 0
 
 

@@ -11,6 +11,7 @@ on:
       - opened
       - synchronize
       - reopened
+      - edited
   workflow_dispatch:
 permissions: {}
 defaults:
@@ -40,6 +41,26 @@ jobs:
           persist-credentials: false
       - name: Check duplicated constants and result vocabulary
         run: python3 .agents/skills/local-qa/scripts/check-consistency.py
+  model-impact-declaration:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a Model-Impact declaration for prose or model changes
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 .agents/skills/local-qa/scripts/check-model-impact.py \
+            --base "${BASE_SHA}" --head "${HEAD_SHA}"
   e2e-harness-selftest:
     permissions:
       contents: read
@@ -120,6 +141,7 @@ jobs:
       - python-lint-and-scan
       - python-test
       - tla-model-check
+      - model-impact-declaration
     permissions:
       contents: write
       pull-requests: write
