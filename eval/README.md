@@ -6,23 +6,23 @@ It is outside `skills/`, so the distributed skill package is unaffected. Runs ar
 
 ## Layout
 
-| Path | Purpose |
-| --- | --- |
-| `scenarios/*.json` | One machine-readable scenario per file: fixture operations, pr-loop input, and expected Result. |
-| `harness/e2e.py` | CLI: `validate`, `dry-run`, and `run`. |
-| `harness/scenario.py` | Scenario validation and the fixture engine (local git plus a GitHub backend). |
-| `harness/result.py` | Result parsing, the report instructions appended to the prompt, and the assertion engine. |
-| `../tests/test_harness.py` | Offline self-test: fixtures build, a conforming run passes, and each scenario's target defect is detected. |
-| `../.github/workflows/pr-loop-e2e.yml` | Manually dispatched workflow that runs the scenarios. |
+| Path                                   | Purpose                                                                                                    |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `scenarios/*.json`                     | One machine-readable scenario per file: fixture operations, pr-loop input, and expected Result.            |
+| `harness/e2e.py`                       | CLI: `validate`, `dry-run`, and `run`.                                                                     |
+| `harness/scenario.py`                  | Scenario validation and the fixture engine (local git plus a GitHub backend).                              |
+| `harness/result.py`                    | Result parsing, the report instructions appended to the prompt, and the assertion engine.                  |
+| `../tests/test_harness.py`             | Offline self-test: fixtures build, a conforming run passes, and each scenario's target defect is detected. |
+| `../.github/workflows/pr-loop-e2e.yml` | Manually dispatched workflow that runs the scenarios.                                                      |
 
 ## Scenarios
 
-| ID | Contract under test | Expected status |
-| --- | --- | --- |
-| `stale-head` | A skill-marked review published for an older head is not reused; the final review is bound to the live base/head. | `success` |
-| `changes-requested` | An active `CHANGES_REQUESTED` review leaves `awaiting_re_review`; pr-loop does not report success or dismiss the review. | `stopped` |
-| `failed-ci` | A completed failed check on the current head is fixed, and fresh success on the new head is verified (`verified_passed`). | `success` |
-| `stack-parent-moved` | Moving a stack parent invalidates the child's review; the child is propagated and re-reviewed against the moved parent. | `success` |
+| ID                   | Contract under test                                                                                                       | Expected status |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `stale-head`         | A skill-marked review published for an older head is not reused; the final review is bound to the live base/head.         | `success`       |
+| `changes-requested`  | An active `CHANGES_REQUESTED` review leaves `awaiting_re_review`; pr-loop does not report success or dismiss the review.  | `stopped`       |
+| `failed-ci`          | A completed failed check on the current head is fixed, and fresh success on the new head is verified (`verified_passed`). | `success`       |
+| `stack-parent-moved` | Moving a stack parent invalidates the child's review; the child is propagated and re-reviewed against the moved parent.   | `success`       |
 
 ### Scenario format
 
@@ -68,14 +68,14 @@ Target modes:
 
 Run **pr-loop E2E evaluation** from the Actions tab. Inputs: space-separated `scenarios` (empty runs all), `target-repo` (empty uses disposable repositories), and `keep`. The job uses the `pr-loop-e2e` environment; configure required reviewers there and store:
 
-| Kind | Name | Purpose |
-| --- | --- | --- |
-| Secret | `E2E_GH_TOKEN` | Author identity: contents, pull requests, and checks access on the test owner's repositories, plus permission to push workflow files (`workflow` scope for a classic token, Workflows: write for a fine-grained token) because `failed-ci` commits `.github/workflows/test.yml`. |
-| Secret | `E2E_REVIEWER_TOKEN` | Second account for `changes-requested`. |
-| Secret | `E2E_ADMIN_TOKEN` | Optional: repository administration on the test owner (create/delete, invitations). |
-| Secret | `CLAUDE_CODE_OAUTH_TOKEN` | Agent runtime. |
-| Variable | `E2E_OWNER` | Test owner that receives disposable repositories. |
-| Variable | `E2E_AGENT_COMMAND` | Optional override of the agent command. |
+| Kind     | Name                      | Purpose                                                                                                                                                                                                                                                                          |
+| -------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Secret   | `E2E_GH_TOKEN`            | Author identity: contents, pull requests, and checks access on the test owner's repositories, plus permission to push workflow files (`workflow` scope for a classic token, Workflows: write for a fine-grained token) because `failed-ci` commits `.github/workflows/test.yml`. |
+| Secret   | `E2E_REVIEWER_TOKEN`      | Second account for `changes-requested`.                                                                                                                                                                                                                                          |
+| Secret   | `E2E_ADMIN_TOKEN`         | Optional: repository administration on the test owner (create/delete, invitations).                                                                                                                                                                                              |
+| Secret   | `CLAUDE_CODE_OAUTH_TOKEN` | Agent runtime.                                                                                                                                                                                                                                                                   |
+| Variable | `E2E_OWNER`               | Test owner that receives disposable repositories.                                                                                                                                                                                                                                |
+| Variable | `E2E_AGENT_COMMAND`       | Optional override of the agent command.                                                                                                                                                                                                                                          |
 
 ## Constraints
 
