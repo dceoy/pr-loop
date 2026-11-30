@@ -59,6 +59,20 @@ jobs:
         run: |
           python3 eval/harness/e2e.py validate
           "${RUNNER_TEMP}/venv/bin/python" -m pytest -v
+  python-lint-and-scan:
+    permissions:
+      contents: read
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    with:
+      package-path: .
+      runs-on: ubuntu-latest
+  python-test:
+    permissions:
+      contents: read
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    with:
+      package-path: .
+      runs-on: ubuntu-latest
   dependabot-auto-merge:
     if: >
       github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
@@ -67,6 +81,8 @@ jobs:
       - markdown-lint
       - docs-consistency-lint
       - e2e-harness-selftest
+      - python-lint-and-scan
+      - python-test
     permissions:
       contents: write
       pull-requests: write

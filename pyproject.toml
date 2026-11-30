@@ -14,3 +14,9 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["eval/harness"]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.pyright]
+extraPaths = ["eval/harness"]

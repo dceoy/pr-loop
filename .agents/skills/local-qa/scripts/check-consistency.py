@@ -161,7 +161,7 @@ RETURN_TOKEN_RE = re.compile(r"\b[Rr]eturns? (?:only )?`(?:STATUS: )?([a-z_]+(?:
 SKILL_NAME_RE = re.compile(r"`(" + "|".join(SKILLS) + r")`")
 SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
 CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
-TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.M | re.S)
+TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
 class Checker:
@@ -227,8 +227,7 @@ class Checker:
                         self.fail(
                             path,
                             self.line_of(text, match.start()),
-                            f"{const.name} is {value} in {match.group(0)!r}; "
-                            f"canonical value is {const.value}",
+                            f"{const.name} is {value} in {match.group(0)!r}; canonical value is {const.value}",
                         )
             for path in const.required:
                 if path not in seen:
@@ -297,7 +296,7 @@ class Checker:
         values_re: str = r"`([a-z_]+)`",
     ) -> None:
         text = self.text(path)
-        matches = list(re.finditer(pattern, text, re.M))
+        matches = list(re.finditer(pattern, text, re.MULTILINE))
         if not matches:
             self.fail(path, 0, f"missing the {label} enumeration")
         for match in matches:
