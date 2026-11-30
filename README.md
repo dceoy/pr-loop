@@ -92,7 +92,10 @@ enforce a separate read-only security sandbox. A separate GitHub API check
 after the action independently requires exactly one new `COMMENT` review for
 the frozen head, failing the workflow if publication is missing. The client
 agent chooses how to execute optional security discovery; a Skill's presence
-or successful completion is not guaranteed.
+or successful completion is not guaranteed. The workflow runtime holds
+publication credentials, and its default `claude-args` permit only `git`/`gh`
+commands, so it is not a secret-less runtime for reproducing findings by
+execution; its findings stay at the `cited` or `traced` evidence level.
 
 ## Releases
 
