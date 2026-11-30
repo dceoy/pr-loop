@@ -10,8 +10,8 @@ Subcommands:
             the reported Result and the live PR state
 
 Live runs target either a disposable repository created and deleted per
-scenario (--owner) or an operator-provided repository (--repo), where all
-branches live under e2e/<run-id>/ and are closed/deleted afterwards.
+scenario (--owner) or an operator-provided repository (--repo, never the repository that
+hosts the harness), where all branches live under e2e/<run-id>/ and are closed/deleted afterwards.
 """
 
 from __future__ import annotations
@@ -42,11 +42,22 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 RUN_MARKER_RE = re.compile(r"<!-- pr-review-skill-run: ([0-9a-f]{40})-")
 BASE_MARKER_RE = re.compile(r"<!-- pr-review-skill-base: ([0-9a-f]{40}) -->")
+HARNESS_ROOT = Path(__file__).resolve().parents[2]
+GITHUB_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+REPO_RE = re.compile(
+    r"(?:(?:https?://|ssh://)?(?:[^@/\s]+@)?github\.com[:/])?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE,
+)
+SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGNORECASE)
+SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
+MIN_SECRET_LENGTH = 8
+REDACTED = "[REDACTED]"
 CHECK_POLL_SECONDS = 20
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
 SHORT_SHA = 12
@@ -81,9 +92,16 @@ class LiveGitHub:
             identity: ``author``, ``reviewer``, or ``admin``.
 
         Returns:
-            The environment without any ``E2E_*`` variable and with ``GH_TOKEN`` set.
+            The environment with ``GH_TOKEN`` set to the identity's token. Every inherited variable
+            that carries any identity's token is dropped, under whatever name the operator chose for
+            it, as are ``E2E_*`` and the standard GitHub token variables.
         """
-        env = {k: v for k, v in os.environ.items() if not k.startswith("E2E_")}
+        secrets = {token for token in self.tokens.values() if token}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("E2E_") and k not in GITHUB_TOKEN_VARS and v not in secrets
+        }
         env["GH_TOKEN"] = self.tokens[identity]
         env["GH_PROMPT_DISABLED"] = "1"
         return env
@@ -214,7 +232,16 @@ class LiveGitHub:
         """
         pages = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/check-runs?per_page=100")
         runs = [run for page in pages for run in page.get("check_runs", [])]
-        return [{"name": r["name"], "status": r["status"], "conclusion": r["conclusion"]} for r in runs]
+        return [
+            {
+                "name": r["name"],
+                "status": r["status"],
+                "conclusion": r["conclusion"],
+                "id": r.get("id"),
+                "started_at": r.get("started_at"),
+            }
+            for r in runs
+        ]
 
     def snapshot(self, prs: dict[str, int]) -> JsonObject:
         """Read the live PR, review, and check state of each fixture PR.
@@ -234,6 +261,7 @@ class LiveGitHub:
                 "number": number,
                 "head": head,
                 "base": base,
+                "head_ref": pr["head"].get("ref"),
                 "base_ref": pr["base"]["ref"],
                 "state": pr["state"],
                 "merged": pr.get("merged", False),
@@ -241,8 +269,28 @@ class LiveGitHub:
             }
             reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
             live["reviews"][alias] = [review_view(r) for r in reviews]
-            live["checks"][alias] = self.check_runs(head)
+            # CI that applies to the PR is the latest run of each check on the head and on its test-merge commit.
+            test_merge = pr.get("merge_commit_sha")
+            runs = self.check_runs(head) + (self.check_runs(test_merge) if test_merge and test_merge != head else [])
+            live["checks"][alias] = latest_checks(runs)
         return live
+
+
+def latest_checks(runs: list[JsonObject]) -> list[JsonObject]:
+    """Keep the most recently started run of each check name.
+
+    Returns:
+        One run per name, in order of first appearance.
+    """
+    latest: dict[str, JsonObject] = {}
+    for run in runs:
+        current = latest.get(run["name"])
+        if current is None or (run.get("started_at") or "", run.get("id") or 0) >= (
+            current.get("started_at") or "",
+            current.get("id") or 0,
+        ):
+            latest[run["name"]] = run
+    return list(latest.values())
 
 
 def review_view(review: JsonObject) -> JsonObject:
@@ -378,6 +426,70 @@ class OperatorRepo:
 Target = DisposableRepo | OperatorRepo
 
 
+# Secrets and the host repository --------------------------------------------
+
+
+def collect_secrets(tokens: dict[str, str]) -> list[str]:
+    """Return every secret value known to this run, longest first.
+
+    Returns:
+        The identity tokens and the values of environment variables whose names suggest a credential.
+    """
+    values = {token for token in tokens.values() if token}
+    values |= {v for k, v in os.environ.items() if SECRET_NAME_RE.search(k) and len(v) >= MIN_SECRET_LENGTH}
+    return sorted(values, key=len, reverse=True)
+
+
+def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
+    """Replace known secret values and token-shaped strings in every string of a JSON value.
+
+    Returns:
+        The value with each secret replaced by ``[REDACTED]``.
+    """
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, REDACTED)
+        return SECRET_VALUE_RE.sub(REDACTED, value)
+    if isinstance(value, list):
+        return [redact(item, secrets) for item in cast("list[JsonValue]", value)]
+    if isinstance(value, dict):
+        return {key: redact(item, secrets) for key, item in cast("JsonObject", value).items()}
+    return value
+
+
+def normalize_repo(value: str) -> str | None:
+    """Return the canonical ``owner/name`` of a repository given as ``OWNER/NAME`` or a GitHub URL.
+
+    GitHub treats owners and names case-insensitively, so the canonical form is lower case.
+
+    Returns:
+        The canonical identifier, or ``None`` when the value does not name a GitHub repository.
+    """
+    match = REPO_RE.fullmatch(value.strip())
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else None
+
+
+def host_repositories(declared: str | None) -> set[str]:
+    """Identify the repositories that host this harness checkout.
+
+    Sources are the ``GITHUB_REPOSITORY`` of an Actions run, the ``--host-repo`` the operator
+    declared, and every GitHub remote of the checkout, so a fork or an extra remote counts too.
+
+    Returns:
+        The canonical identifiers; empty when the host cannot be identified.
+    """
+    hosts = {normalize_repo(value) for value in (os.environ.get("GITHUB_REPOSITORY", ""), declared or "")}
+    try:
+        proc = run_process(
+            ["git", "-C", str(HARNESS_ROOT), "config", "--get-regexp", r"^remote\..*\.url$"], check=False
+        )
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        hosts |= {normalize_repo(line.split(None, 1)[1]) for line in proc.stdout.splitlines() if " " in line}
+    return {host for host in hosts if host}
+
+
 # Commands -------------------------------------------------------------------
 
 
@@ -480,8 +592,18 @@ def _make_target(scenario: JsonObject, args: argparse.Namespace, tokens: dict[st
     return DisposableRepo(args.owner, f"pr-loop-e2e-{scenario['id']}-{run_id}", tokens, keep=args.keep)
 
 
-def _execute(scenario: JsonObject, args: argparse.Namespace, target: Target, tmp: Path, report: JsonObject) -> None:
-    """Apply the fixture, run the agent against it, and evaluate the live state into the report."""
+def _execute(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    target: Target,
+    tmp: Path,
+    report: JsonObject,
+    secrets: Sequence[str],
+) -> None:
+    """Apply the fixture, run the agent against it, and record every failed expectation in the report.
+
+    This never decides the outcome: the caller does, once the cleanup has succeeded too.
+    """
     out_dir = Path(args.out) / scenario["id"]
     identities = {i: target.github.login(i) for i in scenario["identities"]}
     if "reviewer" in identities:
@@ -504,7 +626,7 @@ def _execute(scenario: JsonObject, args: argparse.Namespace, target: Target, tmp
     report.update(fixture=state.fixture, prs=state.prs)
     ctx = state.context(target.repo, identities)
     prompt = render_prompt(scenario, ctx)
-    (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+    (out_dir / "prompt.txt").write_text(cast("str", redact(prompt, secrets)), encoding="utf-8")
 
     run_process(
         ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(agent_dir)],
@@ -523,20 +645,27 @@ def _execute(scenario: JsonObject, args: argparse.Namespace, target: Target, tmp
     )
     report["agent_seconds"] = round(time.monotonic() - started)
     report["agent_exit"] = proc.returncode
-    (out_dir / "agent-output.txt").write_text(proc.stdout, encoding="utf-8")
-    (out_dir / "agent-stderr.txt").write_text(proc.stderr, encoding="utf-8")
+    failures: list[str] = report["failures"]
+    if proc.returncode != 0:
+        failures.append(f"the agent exited with status {proc.returncode}")
+    if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
+        for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
+            (out_dir / name).write_text(cast("str", redact(text, secrets)), encoding="utf-8")
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
-    result = parse_result(proc.stdout)
+    targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
+    result = parse_result(proc.stdout, targets)
     report["result"] = result
-    context = {**ctx, "result": index_prs(result, state.prs), "live": live}
-    report["failures"] = evaluate(scenario["expect"], context)
-    report["outcome"] = "fail" if report["failures"] else "pass"
+    context = {**ctx, "result": index_prs(result, state.prs, target.repo), "live": live}
+    failures.extend(evaluate(scenario["expect"], context))
 
 
 def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str) -> JsonObject:
     """Run one scenario live and write its report.
+
+    The outcome is ``pass`` only when the agent exited cleanly, every expectation held, and the
+    target was cleaned up; any failure to run or to clean up leaves ``error`` (or ``fail``).
 
     Args:
         scenario: The scenario definition.
@@ -545,19 +674,23 @@ def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[st
         run_id: Unique ID of this run.
 
     Returns:
-        The report, also written to ``<out>/<scenario id>/report.json``.
+        The redacted report, also written to ``<out>/<scenario id>/report.json``.
     """
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
     out_dir = Path(args.out) / scenario["id"]
     out_dir.mkdir(parents=True, exist_ok=True)
+    secrets = collect_secrets(tokens)
     target = _make_target(scenario, args, tokens, run_id)
     report["repo"] = target.repo
     try:
         with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
-            _execute(scenario, args, target, Path(tmp), report)
+            _execute(scenario, args, target, Path(tmp), report, secrets)
     except Exception as exc:  # ruff: ignore[blind-except]
         # Record every failure, including cleanup, in the report instead of aborting the run.
         report["failures"].append(f"{type(exc).__name__}: {exc}")
+    else:
+        report["outcome"] = "fail" if report["failures"] else "pass"
+    report = cast("JsonObject", redact(report, secrets))
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
 
@@ -572,6 +705,22 @@ def _collect_tokens(args: argparse.Namespace, scenarios: list[JsonObject]) -> di
     return tokens
 
 
+def _host_guard(args: argparse.Namespace) -> str:
+    """Return why ``--repo`` may not be used as the fixture target, or an empty string when it may."""
+    target = normalize_repo(args.repo)
+    if target is None:
+        return "--repo must be OWNER/NAME"
+    hosts = host_repositories(args.host_repo)
+    if not hosts:
+        return (
+            "cannot identify the repository that hosts the harness (no GITHUB_REPOSITORY, no GitHub remote); "
+            "pass --host-repo OWNER/NAME to declare it"
+        )
+    if target in hosts:
+        return "refusing to run fixtures in the repository that hosts the harness"
+    return ""
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Run scenarios live and print one outcome line per scenario.
 
@@ -581,8 +730,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if bool(args.owner) == bool(args.repo):
         log("pass exactly one of --owner (disposable repositories) or --repo (operator-provided repository)")
         return 2
-    if args.repo and args.repo == os.environ.get("GITHUB_REPOSITORY"):
-        log("refusing to run fixtures in the repository that hosts the harness")
+    if args.repo and (problem := _host_guard(args)):
+        log(problem)
         return 2
     scenarios = load_all(args.scenario)
     tokens = _collect_tokens(args, scenarios)
@@ -630,7 +779,17 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument(
                 "--admin-token-env", default="E2E_ADMIN_TOKEN", help="optional; defaults to the author token"
             )
-            p.add_argument("--out", default="e2e-results", help="directory for prompts, transcripts, and reports")
+            p.add_argument(
+                "--host-repo",
+                help="OWNER/NAME of the repository hosting this harness, refused as --repo (default: GITHUB_REPOSITORY "
+                "and the checkout's GitHub remotes; --repo requires the host to be identifiable)",
+            )
+            p.add_argument("--out", default="e2e-results", help="directory for prompts and redacted reports")
+            p.add_argument(
+                "--save-transcripts",
+                action="store_true",
+                help="also store the agent's stdout/stderr (known secret values redacted); off by default",
+            )
             p.add_argument("--keep", action="store_true", help="keep repositories/branches for debugging")
     args = parser.parse_args(argv)
     return args.func(args)

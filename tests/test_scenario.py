@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
     from result import JsonObject
 
+NO_COMMAND: list[str] = []
+
 
 def minimal() -> JsonObject:
     """Return a small valid scenario that exercises every fixture operation."""
@@ -133,6 +135,108 @@ class TestValidate:
         assert any(message in problem for problem in validate(mutated(path, value)))
 
     @pytest.mark.parametrize(
+        ("path", "value"),
+        [
+            ("fixture.0.branch", ""),
+            ("fixture.0.files", {}),
+            ("fixture.0.files", ["a.txt"]),
+            ("fixture.0.files", {"a.txt": 1}),
+            ("fixture.0.files", {"": "x"}),
+            ("fixture.0.message", 3),
+            ("fixture.0.record", "bad name"),
+            ("fixture.0.record", ""),
+            ("fixture.1.branches", []),
+            ("fixture.1.branches", "main"),
+            ("fixture.1.branches", [3]),
+            ("fixture.2.name", 5),
+            ("fixture.2.from", ""),
+            ("fixture.5.alias", ""),
+            ("fixture.5.head", None),
+            ("fixture.5.base", 1),
+            ("fixture.5.title", None),
+            ("fixture.5.body", 1),
+            ("fixture.6.pr", ["pr"]),
+            ("fixture.6.identity", ""),
+            ("fixture.6.event", 3),
+            ("fixture.6.commit", ""),
+            ("fixture.6.body", None),
+            ("fixture.6.comments", "x"),
+            ("fixture.6.comments", [1]),
+            ("fixture.7.conclusion", ""),
+            ("fixture.7.timeout_seconds", 0),
+            ("fixture.7.timeout_seconds", True),
+            ("fixture.7.timeout_seconds", "9"),
+        ],
+    )
+    def test_each_invalid_field_value_is_rejected_on_its_own(self, path: str, value: object) -> None:
+        """Every field the live run reads is type-checked, so no definition fails after the repository exists."""
+        assert any("has an invalid value" in problem for problem in validate(mutated(path, value)))
+
+    @pytest.mark.parametrize(
+        ("path", "value", "message"),
+        [
+            ("fixture.1.branches", ["main", "ghost"], "unknown branch 'ghost' in push"),
+            ("fixture.2.name", "main", "branch 'main' is already defined"),
+            ("fixture.0", "commit", "fixture[0]: must be an object"),
+            ("fixture.0.op", ["commit"], "unknown op"),
+            ("fixture", {}, "fixture must be a list"),
+            ("input", [], "input must be an object"),
+            ("expect", "x", "expect must be an object"),
+            ("identities", [], "identities must be a non-empty list"),
+            ("identities", "author", "identities must be a non-empty list"),
+            ("id", "", "id must be a non-empty string"),
+            ("input.prompt", "", "input.prompt must be a non-empty string"),
+            ("input.prompt", 5, "input.prompt must be a non-empty string"),
+            ("input.prompt", "x ${fixture.later}", "input: unknown fixture value fixture.later"),
+            ("input.prompt", "x ${branch.ghost}", "input: unknown branch in branch.ghost"),
+            ("input.prompt", "x ${identity.stranger}", "input: unknown identity in identity.stranger"),
+            ("input.prompt", "x ${mystery.value}", "input: unknown reference root in mystery.value"),
+            ("input.prs", "pr", "input.prs must list created PR aliases"),
+            ("expect.checks", {}, "expect.checks must be a list of objects"),
+            ("expect.checks", ["x"], "expect.checks must be a list of objects"),
+            ("expect.checks.0.path", "", "needs path, op in"),
+            ("expect.checks.0.value", "$branch.ghost", "unknown branch in branch.ghost"),
+            ("expect.checks.0.value", "$branch", "unknown branch in branch"),
+            ("expect.checks.0.value", "$live.bogus.pr", "live references are"),
+            ("dry_run_checks", {}, "dry_run_checks must be a list of objects"),
+            ("dry_run_checks", [1], "dry_run_checks must be a list of objects"),
+            ("dry_run_checks", [{"commit": "$fixture.head", "command": ["true"]}], "dry_run_checks[0]: needs"),
+            (
+                "dry_run_checks",
+                [{"commit": "$fixture.head", "command": NO_COMMAND, "expect": "pass"}],
+                "dry_run_checks[0]",
+            ),
+            ("dry_run_checks", [{"commit": "$fixture.head", "command": ["true"], "expect": "maybe"}], "needs"),
+            ("dry_run_checks", [{"commit": "$fixture.never", "command": ["true"], "expect": "pass"}], "needs"),
+            ("dry_run_checks", [{"commit": 1, "command": ["true"], "expect": "pass"}], "needs"),
+        ],
+    )
+    def test_structural_problems_are_reported(self, path: str, value: object, message: str) -> None:
+        """Shape, branch, prompt-reference, and local-check problems each name the defect."""
+        scenario = mutated(path, value) if "." in path else {**minimal(), path: value}
+        assert any(message in problem for problem in validate(scenario)), validate(scenario)
+
+    def test_valid_local_checks_and_prompt_references_are_accepted(self) -> None:
+        """A recorded commit with a command, and every reference root a prompt may use, validate."""
+        scenario = minimal()
+        scenario["dry_run_checks"] = [{"commit": "$fixture.head", "command": ["true"], "expect": "fail"}]
+        scenario["input"]["prompt"] = (
+            "${repo} ${pr_url.pr} ${pr_number.pr} ${branch.feature} ${identity.author} ${fixture.head}"
+        )
+        assert validate(scenario) == []
+
+    def test_bundled_scenario_with_unrunnable_definition_is_rejected(self) -> None:
+        """An undefined push branch, or a missing prompt, is caught by validate (not after the repo is created)."""
+        bundled = load_all(["failed-ci"])[0]
+        assert validate(bundled) == []
+        pushing = copy.deepcopy(bundled)
+        pushing["fixture"].append({"op": "push", "branches": ["undefined-branch"]})
+        assert any("unknown branch 'undefined-branch' in push" in p for p in validate(pushing))
+        promptless = copy.deepcopy(bundled)
+        del promptless["input"]["prompt"]
+        assert any("input.prompt" in p for p in validate(promptless))
+
+    @pytest.mark.parametrize(
         "ref",
         [
             "$fixture.unknown",
@@ -151,7 +255,10 @@ class TestValidate:
         assert problems
         assert all(p.startswith("expect.checks[0]") for p in problems)
 
-    @pytest.mark.parametrize("ref", ["$result.status", "$result.prs.pr.x", "$live.checks.pr", "$identity.author"])
+    @pytest.mark.parametrize(
+        "ref",
+        ["$result.status", "$result.prs.pr.x", "$live.checks.pr", "$live.ci.pr", "$identity.author", "$branch.feature"],
+    )
     def test_good_references_are_accepted(self, ref: str) -> None:
         """Result, live, and identity references that resolve produce no problems."""
         assert validate(mutated("expect.checks.0.value", ref)) == []

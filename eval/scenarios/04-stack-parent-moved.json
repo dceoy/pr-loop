@@ -172,6 +172,24 @@
             "ne": "$fixture.old_pair_review"
           }
         }
+      },
+      {
+        "why": "the bottom PR targets the default branch",
+        "path": "live.pr.layer1.base_ref",
+        "op": "eq",
+        "value": "$branch.main"
+      },
+      {
+        "why": "the child is still based on the parent branch",
+        "path": "live.pr.layer2.base_ref",
+        "op": "eq",
+        "value": "$branch.layer1"
+      },
+      {
+        "why": "the child's actual base is the parent's live head",
+        "path": "live.pr.layer2.base",
+        "op": "eq",
+        "value": "$live.pr.layer1.head"
       }
     ]
   }

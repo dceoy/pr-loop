@@ -6,14 +6,32 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
-from result import ResultError, compare, evaluate, index_prs, lookup, parse_result, resolve, validate_result
+from result import (
+    ResultError,
+    ci_verdict,
+    compare,
+    evaluate,
+    index_prs,
+    lookup,
+    parse_result,
+    resolve,
+    success_binding_failures,
+    validate_result,
+)
 
-from tests.test_harness import pr_entry
+from tests.test_harness import pr_entry, result_of
 
 if TYPE_CHECKING:
     from result import JsonObject, JsonValue
 
 FENCE = "```json pr-loop-result"
+CHECK: JsonObject = {
+    "name": "test",
+    "scope": "head",
+    "outcome": "verified_passed",
+    "url": "https://github.com/o/r/runs/1",
+}
+ABANDONED: JsonObject = {"name": "lint", "scope": "test-merge", "outcome": "abandoned", "url": None}
 CONTEXT: JsonObject = {"a": {"b": [10, {"c": "deep"}]}, "name": "x"}
 
 
@@ -33,25 +51,103 @@ class TestParse:
     def test_prs_must_be_a_list_of_objects(self) -> None:
         """Both the container and its entries are type-checked."""
         with pytest.raises(ResultError, match="prs must be a list"):
-            validate_result({"status": "success", "prs": {}})
+            validate_result({"status": "success", "mode": "review", "outstanding": [], "prs": {}})
         with pytest.raises(ResultError, match=r"prs\[0\] must be an object"):
-            validate_result({"status": "success", "prs": ["x"]})
+            validate_result({"status": "success", "mode": "review", "outstanding": [], "prs": ["x"]})
 
     def test_field_types_are_enforced_and_booleans_are_not_integers(self) -> None:
         """A bool where an int is required, or a wrong scalar type, is reported by type name."""
         with pytest.raises(ResultError, match=r"review_rounds has type bool"):
-            validate_result({"status": "success", "prs": [pr_entry(1, review_rounds=True)]})
+            validate_result(result_of([pr_entry(1, review_rounds=True)]))
         with pytest.raises(ResultError, match=r"pr has type int"):
-            validate_result({"status": "success", "prs": [pr_entry(1, pr=3)]})
+            validate_result(result_of([pr_entry(1, pr=3)]))
 
-    def test_unknown_ci_vocabulary_is_rejected(self) -> None:
-        """ci_remediation values outside the contract are reported."""
-        with pytest.raises(ResultError, match="ci_remediation 'bogus' not in"):
-            validate_result({"status": "success", "prs": [pr_entry(1, ci_remediation="bogus")]})
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"ci_remediation": "bogus"}, "ci_remediation 'bogus' not in"),
+            ({"entry_phase": "somewhere"}, "entry_phase 'somewhere' not in"),
+            ({"review_isolation": "maybe"}, "review_isolation 'maybe' not in"),
+            ({"pr": "no-number"}, "is not OWNER/REPO#NUMBER"),
+            ({"pr": "OWNER/REPO#x"}, "is not OWNER/REPO#NUMBER"),
+            ({"reviewed_head": "abc123"}, "reviewed_head must be a 40-character SHA or null"),
+            ({"triage_final_head": "G" * 40}, "triage_final_head must be a 40-character SHA or null"),
+            ({"feedback_blockers": [1]}, "feedback_blockers must list blocker names"),
+            ({"selected_checks": "none"}, "selected_checks has type str"),
+            ({"feedback_blockers": "none"}, "feedback_blockers has type str"),
+            ({"selected_checks": ["x"]}, r"selected_checks\[0\] must be an object"),
+            ({"selected_checks": [CHECK, {**CHECK, "name": ""}]}, r"selected_checks\[1\].name must be a non-empty"),
+            ({"selected_checks": [{**CHECK, "scope": 3}]}, r"selected_checks\[0\].scope must be a non-empty"),
+            ({"selected_checks": [{**CHECK, "outcome": "active"}]}, "outcome 'active' not in"),
+            ({"selected_checks": [{**CHECK, "url": None}]}, "url must be an https evidence URL"),
+            ({"selected_checks": [{**CHECK, "url": "http://x"}]}, "url must be an https evidence URL"),
+            ({"selected_checks": [{"name": "t", "scope": "head", "outcome": "abandoned"}]}, "url must be an https"),
+        ],
+    )
+    def test_entry_contract_violations_are_reported(self, change: JsonObject, message: str) -> None:
+        """Vocabulary, identity format, SHAs, blockers, and selected-check internals are all enforced."""
+        with pytest.raises(ResultError, match=message):
+            validate_result(result_of([pr_entry(1, **change)]))
+
+    @pytest.mark.parametrize("key", ["mode", "outstanding", "pr", "reviewed_head", "triage_final_head"])
+    def test_required_top_level_fields(self, key: str) -> None:
+        """The mode, outstanding list, and (single-PR) top-level fields cannot be dropped."""
+        result = result_of([pr_entry(1)])
+        del result[key]
+        with pytest.raises(ResultError, match=key):
+            validate_result(result)
+
+    @pytest.mark.parametrize("change", [{"mode": ""}, {"mode": 1}, {"outstanding": "none"}, {"outstanding": [1]}])
+    def test_top_level_types(self, change: JsonObject) -> None:
+        """Mode must be text and outstanding a list of strings."""
+        with pytest.raises(ResultError):
+            validate_result(result_of([pr_entry(1)], **change))
+
+    def test_single_pr_top_level_fields_must_match_the_entry(self) -> None:
+        """A top-level head that differs from the reported entry is rejected."""
+        with pytest.raises(ResultError, match=r"top-level reviewed_head must equal prs\[0\]"):
+            validate_result(result_of([pr_entry(1, reviewed_head="a" * 40)], reviewed_head="b" * 40))
+
+    def test_multi_pr_results_need_no_top_level_pr_fields(self) -> None:
+        """Only a single-PR run carries the top-level PR fields."""
+        validate_result(result_of([pr_entry(1), pr_entry(2)]))
 
     def test_valid_result_passes(self) -> None:
         """A complete result validates without raising."""
-        validate_result({"status": "success", "prs": [pr_entry(1, ci_status="passed", ci_remediation="mixed")]})
+        entry = pr_entry(1, ci_status="passed", ci_remediation="mixed", selected_checks=[CHECK, ABANDONED])
+        validate_result(result_of([entry]))
+
+
+class TestTargetPrs:
+    """The reported PRs must be exactly the target PRs, once each, in graph order."""
+
+    TARGETS = ("OWNER/REPO#1", "OWNER/REPO#2")
+
+    def test_exact_match_ignores_case_of_the_repository(self) -> None:
+        """GitHub names are case-insensitive, so the comparison is too."""
+        validate_result(result_of([pr_entry(1), pr_entry(2)]), ["owner/repo#1", "OWNER/Repo#2"])
+
+    @pytest.mark.parametrize(
+        ("entries", "message"),
+        [
+            ([pr_entry(1, pr="OTHER/REPO#1"), pr_entry(2)], r"missing target PR\(s\) \['owner/repo#1'\]"),
+            ([pr_entry(1), pr_entry(2), pr_entry(3)], r"outside the target \['owner/repo#3'\]"),
+            ([pr_entry(1), pr_entry(1), pr_entry(2)], r"lists \['owner/repo#1'\] more than once"),
+            ([pr_entry(1)], r"missing target PR\(s\) \['owner/repo#2'\]"),
+            ([pr_entry(2), pr_entry(1)], "must be in graph order"),
+        ],
+    )
+    def test_mismatches_are_reported(self, entries: list[JsonObject], message: str) -> None:
+        """Another repository's PR, extras, duplicates, omissions, and wrong order are each reported."""
+        with pytest.raises(ResultError, match=message):
+            validate_result(result_of(entries), self.TARGETS)
+
+    def test_parse_result_applies_the_targets(self) -> None:
+        """The targets reach validation through parse_result."""
+        text = f"{FENCE}\n{json.dumps(result_of([pr_entry(1)]))}\n```\n"
+        assert parse_result(text, ["owner/repo#1"])["status"] == "success"
+        with pytest.raises(ResultError, match="outside the target"):
+            parse_result(text, ["owner/repo#9"])
 
 
 class TestIndexPrs:
@@ -59,10 +155,16 @@ class TestIndexPrs:
 
     def test_unmatched_entries_and_missing_aliases(self) -> None:
         """Entries without a #number are ignored and absent aliases map to None."""
-        result: JsonObject = {"status": "success", "prs": [pr_entry(3), {"pr": "no-number"}, {}]}
-        indexed = index_prs(result, {"one": 3, "two": 4})
+        other = pr_entry(3, pr="OTHER/REPO#4")
+        result: JsonObject = {"status": "success", "prs": [pr_entry(3), other, {"pr": "no-number"}, {}]}
+        indexed = index_prs(result, {"one": 3, "two": 4}, "Owner/Repo")
         assert indexed["prs"] == {"one": pr_entry(3), "two": None}
         assert indexed["status"] == "success"
+
+    def test_same_number_in_another_repository_is_not_the_fixture_pr(self) -> None:
+        """Only the full OWNER/REPO#NUMBER reference identifies a fixture PR."""
+        foreign = pr_entry(3, pr="OTHER/REPO#3")
+        assert index_prs({"prs": [foreign]}, {"one": 3}, "OWNER/REPO")["prs"] == {"one": None}
 
 
 class TestLookupAndResolve:
@@ -141,21 +243,75 @@ class TestEvaluate:
         }
         context: JsonObject = {"result": {"status": "stopped"}, "fixture": {}}
         failures = evaluate(expect, context)
-        assert failures == [
+        assert failures[:5] == [
             "status 'stopped' not in expected ['success']",
+            "success cannot be verified without the target PRs and the author identity",
             "path check: result.nope is missing",
             "result.status: reference fixture.absent is missing",
             "ok check: result.status eq 'success' failed (actual 'stopped')",
-            "result.status: result.status eq 'other' failed (actual 'stopped')",
         ]
+        assert failures[5] == "result.status: result.status eq 'other' failed (actual 'stopped')"
 
     def test_no_checks_and_matching_status_passes(self) -> None:
-        """An expectation without checks only constrains the status."""
-        assert evaluate({"status": ["success"]}, {"result": {"status": "success"}}) == []
+        """An expectation without checks only constrains the status when success is not expected."""
+        assert evaluate({"status": ["stopped"]}, {"result": {"status": "stopped"}}) == []
+
+    def test_live_ci_is_derived_from_the_checks(self) -> None:
+        """Checks may refer to live.ci.<alias>, computed from the live check runs."""
+        expect: JsonObject = {
+            "status": ["stopped"],
+            "checks": [{"path": "live.ci.a", "op": "eq", "value": "failed"}],
+        }
+        live = {"checks": {"a": [{"status": "completed", "conclusion": "timed_out"}]}}
+        assert evaluate(expect, {"result": {"status": "stopped"}, "live": live}) == []
+
+
+class TestCiVerdict:
+    """Live check runs are summarized in the CI status vocabulary."""
+
+    @pytest.mark.parametrize(
+        ("runs", "verdict"),
+        [
+            ([], "unknown"),
+            ([{"status": "completed", "conclusion": "success"}], "passed"),
+            (
+                [{"status": "completed", "conclusion": "skipped"}, {"status": "completed", "conclusion": "neutral"}],
+                "passed",
+            ),
+            ([{"status": "completed", "conclusion": "success"}, {"status": "queued", "conclusion": None}], "pending"),
+            ([{"status": "completed", "conclusion": "timed_out"}], "failed"),
+            ([{"status": "completed", "conclusion": "cancelled"}], "failed"),
+            (
+                [{"status": "completed", "conclusion": "failure"}, {"status": "in_progress", "conclusion": None}],
+                "failed",
+            ),
+        ],
+    )
+    def test_verdict(self, runs: list[JsonObject], verdict: str) -> None:
+        """Any non-passing completed run fails; unfinished runs are pending; nothing is unknown."""
+        assert ci_verdict(runs) == verdict
+
+
+class TestSuccessBinding:
+    """Degenerate inputs to the shared success verification."""
+
+    def test_live_pr_and_report_entry_must_exist(self) -> None:
+        """A missing live PR or missing reported entry is a failure, not a skipped check."""
+        context: JsonObject = {"pr_number": {"a": 1, "b": 2}, "identity": {"author": "me"}, "live": {"pr": {"a": {}}}}
+        failures = success_binding_failures(context)
+        assert "b: the live PR state is missing" in failures
+        assert "a: the Result has no entry for the target PR" in failures
+
+    def test_missing_author_identity_is_a_failure(self) -> None:
+        """Without the trusted author a review cannot be attributed."""
+        context: JsonObject = {"pr_number": {"a": 1}, "identity": {}}
+        assert success_binding_failures(context) == [
+            "success cannot be verified without the target PRs and the author identity"
+        ]
 
 
 def test_transcript_roundtrip() -> None:
     """The last block wins and the decoded Result is returned as written."""
-    payload: JsonObject = {"status": "unsupported", "prs": []}
+    payload = result_of([pr_entry(1)], "unsupported")
     text = f"{FENCE}\n{json.dumps(payload)}\n```\n"
     assert parse_result(text) == payload

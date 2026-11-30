@@ -17,11 +17,17 @@ if TYPE_CHECKING:
     import pytest
     from result import JsonObject, JsonValue
 
+REVIEW_STATES = {"COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "APPROVE": "APPROVED"}
+PR_URL_RE = re.compile(r"github\.com/([^\s/]+/[^\s/]+)/pull/(\d+)")
 TOKENS = {"author": "tok-author", "reviewer": "tok-reviewer", "admin": "tok-admin"}
 LOGINS = {"tok-author": "author-user", "tok-reviewer": "reviewer-user", "tok-admin": "admin-user"}
 HEAD_SHA = "1" * 40
 BASE_SHA = "2" * 40
-PULL: JsonObject = {"head": {"sha": HEAD_SHA}, "base": {"sha": BASE_SHA, "ref": "main"}, "state": "open"}
+PULL: JsonObject = {
+    "head": {"sha": HEAD_SHA, "ref": "feature"},
+    "base": {"sha": BASE_SHA, "ref": "main"},
+    "state": "open",
+}
 
 
 def completed(
@@ -31,10 +37,17 @@ def completed(
     return subprocess.CompletedProcess(list(cmd), returncode, stdout, stderr)
 
 
+def pr_refs(prompt: str) -> list[str]:
+    """Return the ``OWNER/REPO#NUMBER`` of every PR URL in a prompt, in order."""
+    return [f"{repo}#{number}" for repo, number in PR_URL_RE.findall(prompt)]
+
+
 class FakeGh:
     """Replaces ``e2e.run_process``: serves ``gh api`` from memory and records every command.
 
-    Local git and other commands fall through to the real implementation.
+    Pushed branches, opened PRs, and submitted reviews are remembered, so the live state that
+    ``snapshot`` reads follows what the fixture and the simulated agent did. Local git and other
+    commands fall through to the real implementation.
     """
 
     def __init__(self) -> None:
@@ -53,7 +66,16 @@ class FakeGh:
         self.agent_stdout = ""
         self.agent_stderr = ""
         self.agent_returncode = 0
+        self.agent: Callable[[FakeGh, str], str] | None = None
+        self.agent_env: dict[str, str] = {}
         self.pushes: list[list[str]] = []
+        self.remote_heads: dict[str, str] = {}
+        self.pull_branches: dict[int, tuple[str, str]] = {}
+        self.pull_overrides: dict[int, JsonObject] = {}
+        self.reviews: dict[int, list[JsonObject]] = {}
+        self.checks_by_sha: dict[str, list[JsonObject]] = {}
+        self.behind_by = 0
+        self.fail_method = ""
 
     def __call__(
         self,
@@ -72,14 +94,36 @@ class FakeGh:
             return self._gh(list(cmd), env or {}, input_text)
         if cmd[0] == "git" and "push" in cmd:
             self.pushes.append(list(cmd))
+            self._remember_push(list(cmd), cwd)
             return completed(cmd)
         if cmd[0] == "git" and "clone" in cmd:
             return completed(cmd)
         if cmd[0] == "agent-stub":
-            return completed(cmd, self.agent_returncode, self.agent_stdout, self.agent_stderr)
+            self.agent_env = dict(env or {})
+            stdout = self.agent(self, input_text or "") if self.agent else self.agent_stdout
+            return completed(cmd, self.agent_returncode, stdout, self.agent_stderr)
         return real_run_process(
             cmd, cwd=cwd, env=env, input_text=input_text, timeout=timeout, check=check, capture=capture
         )
+
+    def _remember_push(self, cmd: list[str], cwd: Path | None) -> None:
+        url = next((i for i, part in enumerate(cmd) if part.startswith("https://github.com/")), len(cmd))
+        for refspec in cmd[url + 1 :]:
+            proc = real_run_process(["git", "rev-parse", refspec], cwd=cwd, check=False)
+            if proc.returncode == 0:
+                self.remote_heads[refspec.removeprefix("refs/heads/")] = proc.stdout.strip()
+
+    def add_review(self, number: int, login: str, state: str, commit: str, body: str) -> int:
+        """Record a review on a PR as the simulated agent would publish it.
+
+        Returns:
+            The review ID.
+        """
+        self.review_count += 1
+        review_id = 100 + self.review_count
+        review = {"id": review_id, "user": {"login": login}, "state": state, "commit_id": commit, "body": body}
+        self.reviews.setdefault(number, []).append(review)
+        return review_id
 
     @staticmethod
     def failing_with_stdout(cmd: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -91,7 +135,7 @@ class FakeGh:
         payload: JsonValue = json.loads(input_text) if input_text is not None else None
         token = env["GH_TOKEN"]
         self.requests.append((method, path, payload, token))
-        if self.fail_path and self.fail_path in path:
+        if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
             return completed(cmd, 1, "", "boom\n")
         body = self._route(method, path, token)
         if "--paginate" in cmd:
@@ -106,10 +150,10 @@ class FakeGh:
             ("POST", r"/pulls$", self._open_pr),
             ("POST", r"/reviews$", self._submit_review),
             ("GET", r"/reviews\?", self._reviews),
-            ("GET", r"/compare/", lambda _path, _tok: {"behind_by": 0}),
+            ("GET", r"/compare/", lambda _path, _tok: {"behind_by": self.behind_by}),
             ("GET", r"/check-runs", self._check_runs),
             ("GET", r"/git/matching-refs/", lambda _path, _tok: self.refs),
-            ("GET", r"/pulls/\d+$", lambda _path, _tok: PULL),
+            ("GET", r"/pulls/\d+$", self._pull),
         ]
         for verb, pattern, handler in routes:
             if method == verb and re.search(pattern, path):
@@ -118,17 +162,42 @@ class FakeGh:
 
     def _open_pr(self, _path: str, _token: str) -> JsonValue:
         self.pr_count += 1
+        payload = self.requests[-1][2]
+        if "head" in payload:
+            self.pull_branches[self.pr_count] = (payload["head"], payload["base"])
         return {"number": self.pr_count}
 
-    def _submit_review(self, _path: str, _token: str) -> JsonValue:
-        self.review_count += 1
-        return {"id": 100 + self.review_count}
+    def _submit_review(self, path: str, token: str) -> JsonValue:
+        payload = self.requests[-1][2]
+        number = int(path.split("/")[-2])
+        review_id = self.add_review(
+            number, LOGINS[token], REVIEW_STATES[payload["event"]], payload["commit_id"], payload["body"]
+        )
+        return {"id": review_id}
 
-    @staticmethod
-    def _reviews(_path: str, _token: str) -> JsonValue:
+    def _pull(self, path: str, _token: str) -> JsonValue:
+        number = int(path.rsplit("/", 1)[1])
+        if number not in self.pull_branches:
+            return PULL
+        head, base = self.pull_branches[number]
+        pull: JsonObject = {
+            "head": {"sha": self.remote_heads[head], "ref": head},
+            "base": {"sha": self.remote_heads[base], "ref": base},
+            "state": "open",
+            "merged": False,
+        }
+        return {**pull, **self.pull_overrides.get(number, {})}
+
+    def _reviews(self, path: str, _token: str) -> JsonValue:
+        number = int(path.split("/")[-2])
+        if number in self.reviews:
+            return self.reviews[number]
         return [{"id": 1, "user": {"login": "reviewer-user"}, "state": "APPROVED", "commit_id": HEAD_SHA, "body": None}]
 
-    def _check_runs(self, _path: str, _token: str) -> JsonValue:
+    def _check_runs(self, path: str, _token: str) -> JsonValue:
+        sha = path.split("/commits/")[1].split("/", maxsplit=1)[0]
+        if sha in self.checks_by_sha:
+            return {"check_runs": self.checks_by_sha[sha]}
         runs = self.check_run_batches.pop(0) if len(self.check_run_batches) > 1 else self.check_run_batches[0]
         return {"check_runs": runs}
 

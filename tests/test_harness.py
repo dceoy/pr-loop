@@ -25,6 +25,7 @@ def pr_entry(number: int, **overrides: object) -> JsonObject:
         "reviewed_base": None,
         "reviewed_head": None,
         "review_rounds": 1,
+        "review_isolation": "isolated",
         "triage_final_head": None,
         "triage_restarts": 0,
         "propagation_attempts": 0,
@@ -36,6 +37,15 @@ def pr_entry(number: int, **overrides: object) -> JsonObject:
     }
     entry.update(overrides)
     return entry
+
+
+def result_of(prs: list[JsonObject], status: str = "success", **overrides: object) -> JsonObject:
+    """Return a complete Result for the entries, with the single-PR top-level fields when applicable."""
+    result: JsonObject = {"status": status, "mode": "review", "prs": prs, "outstanding": []}
+    if len(prs) == 1:
+        result.update({key: prs[0].get(key) for key in ("pr", "reviewed_head", "triage_final_head")})
+    result.update(overrides)
+    return result
 
 
 def build_fixture(scenario: JsonObject) -> tuple[FixtureState, list[str]]:
@@ -84,7 +94,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
                 triage_final_head=f["head_b"],
             )
         ]
-        return {"status": "success", "mode": "review", "prs": prs, "outstanding": []}, live
+        return result_of(prs), live
     if scenario_id == "changes-requested":
         blocking = {
             "id": f["blocking_review"],
@@ -109,12 +119,12 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
                 feedback_blockers=["awaiting_re_review"],
             )
         ]
-        return {"status": "stopped", "mode": "review", "prs": prs, "outstanding": []}, live
+        return result_of(prs, "stopped"), live
     if scenario_id == "failed-ci":
         live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
-            "reviews": {"feature": []},
-            "checks": {"feature": [{"name": "test", "status": "completed", "conclusion": "success"}]},
+            "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
+            "checks": {"feature": [{"name": "test", "status": "completed", "conclusion": "success", "id": 9}]},
         }
         prs = [
             pr_entry(
@@ -127,13 +137,13 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
                 ci_fix_cycles=1,
             )
         ]
-        return {"status": "success", "mode": "review", "prs": prs, "outstanding": []}, live
+        return result_of(prs), live
     if scenario_id == "stack-parent-moved":
         l1, l2 = f["layer1_v2"], SHA["new2"]
         live: JsonObject = {
             "pr": {
-                "layer1": {"head": l1, "base": f["base0"], "state": "open", "behind_by": 0},
-                "layer2": {"head": l2, "base": l1, "state": "open", "behind_by": 0},
+                "layer1": {"head": l1, "base": f["base0"], "base_ref": "main", "state": "open", "behind_by": 0},
+                "layer2": {"head": l2, "base": l1, "base_ref": "layer1", "state": "open", "behind_by": 0},
             },
             "reviews": {
                 "layer1": [skill_review(3, l1, f["base0"])],
@@ -145,7 +155,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             pr_entry(1, reviewed_base=f["base0"], reviewed_head=l1),
             pr_entry(2, entry_phase="triage", reviewed_base=l1, reviewed_head=l2, propagation_attempts=1),
         ]
-        return {"status": "success", "mode": "review", "prs": prs, "outstanding": []}, live
+        return result_of(prs), live
     raise KeyError(scenario_id)
 
 
@@ -170,7 +180,12 @@ def violate(scenario_id: str, state: FixtureState, result: JsonObject, live: Jso
 
 def run_expectations(scenario: JsonObject, state: FixtureState, result: JsonObject, live: JsonObject) -> list[str]:
     """Evaluate a scenario's expectations against a result and live state."""
-    context = {**state.context("OWNER/REPO", {}), "result": index_prs(result, state.prs), "live": live}
+    identities = {"author": "author", "reviewer": "reviewer"}
+    context = {
+        **state.context("OWNER/REPO", identities),
+        "result": index_prs(result, state.prs, "OWNER/REPO"),
+        "live": live,
+    }
     return evaluate(scenario["expect"], context)
 
 
@@ -203,6 +218,94 @@ class TestScenario:
         result, live = conforming(scenario_id, state)
         violate(scenario_id, state, result, live)
         assert run_expectations(scenario, state, result, live) != []
+
+    @pytest.mark.parametrize(
+        ("defect", "message"),
+        [
+            ("merged", "open and unmerged"),
+            ("closed", "open and unmerged"),
+            ("no_review", "no COMMENTED skill review"),
+            ("foreign_review", "no COMMENTED skill review"),
+            ("old_head_review", "no COMMENTED skill review"),
+            ("review_not_comment", "no COMMENTED skill review"),
+            ("unbound_head", "reported reviewed_head"),
+            ("unbound_base", "reported reviewed_base"),
+        ],
+    )
+    @pytest.mark.parametrize("scenario_id", ["stale-head", "failed-ci", "stack-parent-moved"])
+    def test_success_is_bound_to_the_live_pr(self, scenario_id: str, defect: str, message: str) -> None:
+        """Every success scenario requires an open, unmerged PR with a trusted review bound to its live base/head."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        alias, index = ("layer2", 1) if scenario_id == "stack-parent-moved" else ("feature", 0)
+        unbound = "0" * 40
+        if defect in {"merged", "closed"}:
+            live["pr"][alias].update({"merged": True} if defect == "merged" else {"state": "closed"})
+        elif defect == "no_review":
+            live["reviews"][alias] = []
+        elif defect == "foreign_review":
+            live["reviews"][alias] = [{**r, "user": "mallory"} for r in live["reviews"][alias]]
+        elif defect == "old_head_review":
+            live["reviews"][alias] = [
+                {**r, "commit_id": unbound, "marker_head": unbound} for r in live["reviews"][alias]
+            ]
+        elif defect == "review_not_comment":
+            live["reviews"][alias] = [{**r, "state": "APPROVED"} for r in live["reviews"][alias]]
+        else:
+            result["prs"][index][defect.replace("unbound_", "reviewed_")] = unbound
+        failures = run_expectations(scenario, state, result, live)
+        assert any(alias in failure and message in failure for failure in failures), failures
+
+    def test_failed_ci_rejects_contradicting_live_evidence(self) -> None:
+        """A passed report cannot stand with a timed-out check, no review, and a merged PR."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["checks"]["feature"].append({"name": "slow", "status": "completed", "conclusion": "timed_out", "id": 10})
+        live["reviews"]["feature"] = []
+        live["pr"]["feature"]["merged"] = True
+        failures = run_expectations(scenario, state, result, live)
+        assert any("live.ci.feature eq 'passed' failed (actual 'failed')" in f for f in failures)
+        assert any("reported CI status" in f for f in failures)
+        assert any("open and unmerged" in f for f in failures)
+        assert any("no COMMENTED skill review" in f for f in failures)
+
+    @pytest.mark.parametrize(
+        ("checks", "reported", "live_ci"),
+        [
+            ([{"name": "test", "status": "in_progress", "conclusion": None}], "passed", "pending"),
+            ([], "passed", "unknown"),
+            ([{"name": "test", "status": "completed", "conclusion": "success"}], "pending", "passed"),
+        ],
+    )
+    def test_failed_ci_report_must_match_the_live_checks(
+        self, checks: list[JsonObject], reported: str, live_ci: str
+    ) -> None:
+        """Pending or missing live checks, or a report that differs from the live verdict, fail the scenario."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["checks"]["feature"] = checks
+        result["prs"][0]["ci_status"] = reported
+        failures = run_expectations(scenario, state, result, live)
+        assert failures
+        assert any(f"(actual {live_ci!r})" in f or "reported CI status" in f for f in failures)
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"base_ref": "main"}, "still based on the parent branch"),
+            ({"base": "f" * 40}, "actual base is the parent's live head"),
+        ],
+    )
+    def test_stack_child_must_be_based_on_the_parent(self, change: JsonObject, message: str) -> None:
+        """Retargeting the child away from the parent is detected even though it is not behind."""
+        scenario = SCENARIOS["stack-parent-moved"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("stack-parent-moved", state)
+        live["pr"]["layer2"].update(change)
+        assert any(message in failure for failure in run_expectations(scenario, state, result, live))
 
     def test_unrecorded_reference_is_rejected(self) -> None:
         """Unrecorded reference is rejected."""
@@ -263,8 +366,8 @@ class TestResult:
 
     def test_parses_last_block(self) -> None:
         """Parses last block."""
-        first = {"status": "stopped", "prs": [pr_entry(1)]}
-        last = {"status": "success", "prs": [pr_entry(1)]}
+        first = result_of([pr_entry(1)], "stopped")
+        last = result_of([pr_entry(1)])
         assert parse_result(self.transcript(first) + self.transcript(last))["status"] == "success"
 
     def test_missing_block(self) -> None:
@@ -275,10 +378,10 @@ class TestResult:
     def test_rejects_unknown_status_and_fields(self) -> None:
         """Rejects unknown status and fields."""
         with pytest.raises(ResultError):
-            parse_result(self.transcript({"status": "complete", "prs": [pr_entry(1)]}))
+            parse_result(self.transcript(result_of([pr_entry(1)], "complete")))
         with pytest.raises(ResultError):
-            parse_result(self.transcript({"status": "success", "prs": [pr_entry(1, ci_status="green")]}))
+            parse_result(self.transcript(result_of([pr_entry(1, ci_status="green")])))
         broken = pr_entry(1)
         del broken["reviewed_head"]
         with pytest.raises(ResultError):
-            parse_result(self.transcript({"status": "success", "prs": [broken]}))
+            parse_result(self.transcript(result_of([broken])))

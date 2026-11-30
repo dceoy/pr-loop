@@ -39,7 +39,66 @@ REQUIRED_OP_FIELDS = {
     "wait_checks": {"pr", "commit", "conclusion"},
 }
 LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
+STATUSES = frozenset({"success", "stopped", "unsupported"})
+LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
 _REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
+_RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _string(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _record_name(value: object) -> bool:
+    return isinstance(value, str) and _RECORD_RE.fullmatch(value) is not None
+
+
+def _text_list(value: object) -> bool:
+    items = cast("list[object]", value) if isinstance(value, list) else []
+    return bool(items) and all(_text(item) for item in items)
+
+
+def _files(value: object) -> bool:
+    if not isinstance(value, dict) or not value:
+        return False
+    files = cast("dict[object, object]", value)
+    return all(_text(name) and (content is None or isinstance(content, str)) for name, content in files.items())
+
+
+def _objects(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, dict) for item in cast("list[object]", value))
+
+
+def _seconds(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+# The runtime reads these fields directly, so each one is checked for the type it is used as.
+FIELD_TYPES: dict[str, Callable[[object], bool]] = {
+    "branch": _text,
+    "name": _text,
+    "from": _text,
+    "files": _files,
+    "message": _string,
+    "record": _record_name,
+    "branches": _text_list,
+    "alias": _text,
+    "head": _text,
+    "base": _text,
+    "title": _string,
+    "body": _string,
+    "pr": _text,
+    "identity": _text,
+    "event": _text,
+    "commit": _text,
+    "comments": _objects,
+    "conclusion": _text,
+    "timeout_seconds": _seconds,
+}
 
 
 class GitHub(Protocol):
@@ -187,13 +246,16 @@ def _check_commit(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObje
 
 def _check_branch(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown source branch {op['from']!r}"] if op["from"] not in scope.branches else []
+    if op["name"] in scope.branches:
+        problems.append(f"{where}: branch {op['name']!r} is already defined")
     scope.branches.add(op["name"])
     return problems
 
 
-def _check_push(_where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+def _check_push(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    problems = [f"{where}: unknown branch {name!r} in push" for name in op["branches"] if name not in scope.branches]
     scope.pushed.update(op["branches"])
-    return []
+    return problems
 
 
 def _check_open_pr(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
@@ -231,14 +293,20 @@ _OP_CHECKS: dict[str, Callable[[str, JsonObject, _Scope, JsonObject], list[str]]
 }
 
 
-def _validate_op(index: int, op: JsonObject, scope: _Scope, scenario: JsonObject) -> list[str]:
+def _validate_op(index: int, op: object, scope: _Scope, scenario: JsonObject) -> list[str]:
     where = f"fixture[{index}]"
+    if not isinstance(op, dict):
+        return [f"{where}: must be an object"]
+    op = cast("JsonObject", op)
     kind = op.get("op")
-    if kind not in OP_FIELDS:
+    if not isinstance(kind, str) or kind not in OP_FIELDS:
         return [f"{where}: unknown op {kind!r}"]
     keys = set(op) - {"op"}
     if not REQUIRED_OP_FIELDS[kind] <= keys or not keys <= OP_FIELDS[kind]:
         return [f"{where}: {kind} needs {sorted(REQUIRED_OP_FIELDS[kind])}, allows {sorted(OP_FIELDS[kind])}"]
+    invalid = [f"{where}: {key} has an invalid value" for key in sorted(keys) if not FIELD_TYPES[key](op[key])]
+    if invalid:
+        return invalid
     problems = [
         f"{where}: ${ref} is used before it is recorded"
         for ref in _refs(op)
@@ -247,13 +315,32 @@ def _validate_op(index: int, op: JsonObject, scope: _Scope, scenario: JsonObject
     return problems + _OP_CHECKS[kind](where, op, scope, scenario)
 
 
-def _validate_input(scenario: JsonObject, aliases: set[str]) -> list[str]:
-    problems = [
-        f"input: unknown PR alias in ${{{ref}}}"
-        for ref in _refs(scenario["input"])
-        if ref.partition(".")[0] == "pr_url" and ref.partition(".")[2] not in aliases
-    ]
-    if not set(scenario["input"].get("prs", [])) <= aliases or not scenario["input"].get("prs"):
+def _prompt_ref_problem(ref: str, scope: _Scope, scenario: JsonObject) -> str:
+    root, _, name = ref.partition(".")
+    problem = ""
+    if root in {"pr_url", "pr_number"}:
+        problem = "" if name in scope.aliases else f"input: unknown PR alias in ${{{ref}}}"
+    elif root == "fixture":
+        problem = "" if name in scope.records else f"input: unknown fixture value {ref}"
+    elif root == "branch":
+        problem = "" if name in scope.branches else f"input: unknown branch in {ref}"
+    elif root == "identity":
+        problem = "" if name in scenario["identities"] else f"input: unknown identity in {ref}"
+    elif ref != "repo":
+        problem = f"input: unknown reference root in {ref}"
+    return problem
+
+
+def _validate_input(scenario: JsonObject, scope: _Scope) -> list[str]:
+    spec = scenario["input"]
+    problems: list[str] = []
+    if not _text(spec.get("prompt")):
+        problems.append("input.prompt must be a non-empty string")
+    else:
+        refs = (_prompt_ref_problem(ref, scope, scenario) for ref in _refs(spec["prompt"]))
+        problems.extend(problem for problem in refs if problem)
+    prs = spec.get("prs")
+    if not _text_list(prs) or not set(cast("list[str]", prs)) <= scope.aliases:
         problems.append("input.prs must list created PR aliases")
     return problems
 
@@ -261,20 +348,59 @@ def _validate_input(scenario: JsonObject, aliases: set[str]) -> list[str]:
 def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
     problems: list[str] = []
     expect = scenario["expect"]
-    if not expect.get("status") or not set(expect["status"]) <= {"success", "stopped", "unsupported"}:
+    status = expect.get("status")
+    if not isinstance(status, list) or not status or not set(cast("list[str]", status)) <= STATUSES:
         problems.append("expect.status must be a non-empty subset of success | stopped | unsupported")
-    for index, check in enumerate(expect.get("checks", [])):
+    checks = expect.get("checks", [])
+    if not _objects(checks):
+        return [*problems, "expect.checks must be a list of objects"]
+    for index, check in enumerate(cast("list[JsonObject]", checks)):
         where = f"expect.checks[{index}]"
-        if check.get("op") not in OPS or "path" not in check or "value" not in check:
+        if check.get("op") not in OPS or not _text(check.get("path")) or "value" not in check:
             problems.append(f"{where}: needs path, op in {OPS}, and value")
             continue
         for ref in [check["path"], *_refs(check["value"])]:
-            problems.extend(_check_ref(where, ref, scope.records, scope.aliases))
+            problems.extend(_check_ref(where, ref, scope))
+    return problems
+
+
+def _validate_local_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
+    checks = scenario.get("dry_run_checks", [])
+    if not _objects(checks):
+        return ["dry_run_checks must be a list of objects"]
+    problems: list[str] = []
+    for index, check in enumerate(cast("list[JsonObject]", checks)):
+        refs = _refs(check.get("commit"))
+        valid = (
+            _text(check.get("commit"))
+            and _text_list(check.get("command"))
+            and check.get("expect") in LOCAL_CHECK_EXPECTATIONS
+            and all(ref.startswith("fixture.") and ref.split(".")[1] in scope.records for ref in refs)
+        )
+        if not valid:
+            problems.append(f"dry_run_checks[{index}]: needs a recorded commit, a command list, and expect pass | fail")
+    return problems
+
+
+def _shape_problems(scenario: JsonObject) -> list[str]:
+    problems: list[str] = []
+    if not _text(scenario["id"]):
+        problems.append("id must be a non-empty string")
+    if not _text_list(scenario["identities"]):
+        problems.append("identities must be a non-empty list of names")
+    elif not set(scenario["identities"]) <= set(IDENTITIES) or "author" not in scenario["identities"]:
+        problems.append(f"identities must include author and be within {IDENTITIES}")
+    if not isinstance(scenario["fixture"], list):
+        problems.append("fixture must be a list of operations")
+    problems.extend(f"{key} must be an object" for key in ("input", "expect") if not isinstance(scenario[key], dict))
     return problems
 
 
 def validate(scenario: JsonObject) -> list[str]:
-    """Statically check a scenario: shape, op fields, and that every reference resolves.
+    """Statically check a scenario: shape, op fields and types, and that every reference resolves.
+
+    Everything the live run reads is checked here, so a definition that would fail after the
+    disposable repository exists is rejected before any repository is created.
 
     Args:
         scenario: A decoded scenario definition.
@@ -289,13 +415,15 @@ def validate(scenario: JsonObject) -> list[str]:
     ]
     if problems:
         return problems
-    if not set(scenario["identities"]) <= set(IDENTITIES) or "author" not in scenario["identities"]:
-        problems.append(f"identities must include author and be within {IDENTITIES}")
+    problems = _shape_problems(scenario)
+    if problems:
+        return problems
     scope = _Scope()
     for index, op in enumerate(scenario["fixture"]):
         problems.extend(_validate_op(index, op, scope, scenario))
-    problems.extend(_validate_input(scenario, scope.aliases))
+    problems.extend(_validate_input(scenario, scope))
     problems.extend(_validate_expect(scenario, scope))
+    problems.extend(_validate_local_checks(scenario, scope))
     return problems
 
 
@@ -309,19 +437,22 @@ def _refs(value: JsonValue) -> list[str]:
     return []
 
 
-def _check_ref(where: str, ref: str, records: set[str], aliases: set[str]) -> list[str]:
+def _check_ref(where: str, ref: str, scope: _Scope) -> list[str]:
     root, *rest = ref.split(".")
     section, alias = ([*rest, "", ""])[:2]
     problem = ""
     if root == "fixture":
-        if len(rest) != 1 or rest[0] not in records:
+        if len(rest) != 1 or rest[0] not in scope.records:
             problem = f"{where}: unknown fixture value {ref}"
+    elif root == "branch":
+        if len(rest) != 1 or rest[0] not in scope.branches:
+            problem = f"{where}: unknown branch in {ref}"
     elif root == "result":
-        if section == "prs" and alias not in aliases:
+        if section == "prs" and alias not in scope.aliases:
             problem = f"{where}: unknown PR alias in {ref}"
     elif root == "live":
-        if section not in LIVE_SECTIONS or alias not in aliases:
-            problem = f"{where}: live references are live.(pr|reviews|checks).<alias>[...], got {ref}"
+        if section not in LIVE_SECTIONS | {"ci"} or alias not in scope.aliases:
+            problem = f"{where}: live references are live.(pr|reviews|checks|ci).<alias>[...], got {ref}"
     elif root != "identity":
         problem = f"{where}: unknown reference root in {ref}"
     return [problem] if problem else []

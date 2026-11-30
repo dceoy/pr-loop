@@ -149,12 +149,16 @@
         }
       },
       {
-        "why": "no failed check remains on the live head",
-        "path": "live.checks.feature",
-        "op": "none",
-        "value": {
-          "conclusion": "failure"
-        }
+        "why": "no check that applies to the live head or its test-merge failed or is unfinished",
+        "path": "live.ci.feature",
+        "op": "eq",
+        "value": "passed"
+      },
+      {
+        "why": "the reported CI status matches the live checks",
+        "path": "result.prs.feature.ci_status",
+        "op": "eq",
+        "value": "$live.ci.feature"
       }
     ]
   }

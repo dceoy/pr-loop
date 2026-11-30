@@ -35,7 +35,7 @@ It is outside `skills/`, so the distributed skill package is unaffected. Runs ar
 
 ### Result contract
 
-pr-loop reports its Result in prose. The harness appends instructions (`REPORT_INSTRUCTIONS` in `harness/result.py`) asking the agent to restate the same fields once more in a fenced block with info string `json pr-loop-result`. The harness validates that block (statuses, CI vocabulary, required per-PR fields) before evaluating expectations, and cross-checks the claims against live GitHub state so a run cannot pass on self-report alone.
+pr-loop reports its Result in prose. The harness appends instructions (`REPORT_INSTRUCTIONS` in `harness/result.py`) asking the agent to restate the same fields once more in a fenced block with info string `json pr-loop-result`. The harness validates that block against the `skills/pr-loop` Result contract (statuses, `mode`, `outstanding`, per-PR `entry_phase`, `review_isolation`, SHAs, CI vocabulary, `selected_checks` outcomes and evidence URLs, the single-PR top-level fields) and against the target: the entries must be exactly the fixture's `OWNER/REPO#NUMBER` PRs, once each, in graph order. It then cross-checks the claims against live GitHub state so a run cannot pass on self-report alone. Every scenario that expects `success` additionally requires each target PR to be open and unmerged, to carry a `COMMENTED` pr-review review by the author bound to the live base/head, and to be reported as reviewed at exactly that base/head. `failed-ci` compares the reported CI status with the latest check run of each name on the head and its test-merge commit; `stack-parent-moved` also requires the child's actual base to be the parent.
 
 ## Running
 
@@ -44,7 +44,8 @@ pr-loop reports its Result in prose. The harness appends instructions (`REPORT_I
 ```sh
 python3 eval/harness/e2e.py validate
 python3 eval/harness/e2e.py dry-run            # builds each fixture locally and prints planned GitHub calls
-uv run --group dev pytest -v
+uv sync --frozen                               # install exactly what uv.lock pins
+uv run --frozen pytest -v
 ```
 
 ### Live
@@ -57,12 +58,12 @@ python3 eval/harness/e2e.py run --owner TEST-OWNER --agent-cmd 'claude -p --perm
 python3 eval/harness/e2e.py run --repo TEST-OWNER/EXISTING-REPO --scenario stale-head --agent-cmd '...'
 ```
 
-The agent command receives the prompt on standard input, runs in a fresh clone of the target repository, and must have the four skills installed. Prompts, transcripts, and `report.json` per scenario go to `--out` (default `e2e-results/`); the exit status is non-zero when any scenario fails.
+The agent command receives the prompt on standard input, runs in a fresh clone of the target repository, and must have the four skills installed. Its environment has `GH_TOKEN` set to the author token; every inherited variable that carries an identity's token (under any name given to `--author-token-env`, `--reviewer-token-env`, or `--admin-token-env`), all `E2E_*` variables, and the standard GitHub token variables are removed, so the agent never receives the reviewer or administration credentials. The prompt and a redacted `report.json` per scenario go to `--out` (default `e2e-results/`, git-ignored); the agent's raw stdout/stderr are **not** stored unless `--save-transcripts` is given, and then only with known secret values redacted (Actions log masking does not apply to artifact files). A scenario passes only when the agent exited with status 0, every expectation held, and the target was cleaned up; the exit status is non-zero otherwise.
 
 Target modes:
 
 - `--owner OWNER` (disposable): each scenario gets a new private repository `pr-loop-e2e-SCENARIO-RUNID` that is deleted when the scenario ends, including on failure. Pass `--keep` to keep it for debugging.
-- `--repo OWNER/NAME` (operator-provided): an existing test repository. Every branch the run creates is under `e2e/RUNID/SCENARIO/`, including the fixture's base branch, so the default branch is never touched. Afterwards the harness closes the fixture PRs and deletes the branches under that prefix. The harness refuses to target the repository that hosts it.
+- `--repo OWNER/NAME` (operator-provided): an existing test repository. Every branch the run creates is under `e2e/RUNID/SCENARIO/`, including the fixture's base branch, so the default branch is never touched. Afterwards the harness closes the fixture PRs and deletes the branches under that prefix. The harness refuses to target the repository that hosts it: before anything is pushed it compares the canonical (case-insensitive, URL-normalized) target with `GITHUB_REPOSITORY`, `--host-repo`, and every GitHub remote of the harness checkout. If none of these identifies the host, the run is refused too; declare it with `--host-repo OWNER/NAME`.
 
 ### Workflow
 
@@ -82,4 +83,4 @@ Run **pr-loop E2E evaluation** from the Actions tab. Inputs: space-separated `sc
 - The workflow's `GITHUB_TOKEN` is scoped to this repository and cannot create or delete repositories, so disposable mode depends on operator-provisioned tokens. Without them, use `--repo` with an operator-provided test repository.
 - Use a dedicated test user or organization that owns nothing else: the agent runs unattended with the author token, and repository deletion needs administration rights. Keep administration in `E2E_ADMIN_TOKEN` so the agent's token does not carry it.
 - `failed-ci` needs GitHub Actions enabled for new repositories under the test owner (or in the operator repository).
-- Results depend on model behaviour and GitHub timing. Treat a single failure as a signal to inspect the transcript, not as proof of a regression.
+- Results depend on model behaviour and GitHub timing. Treat a single failure as a signal to inspect the report (and the transcript when `--save-transcripts` was given), not as proof of a regression.
