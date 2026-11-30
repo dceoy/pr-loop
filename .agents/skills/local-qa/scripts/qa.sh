@@ -8,6 +8,9 @@ export UV_EXCLUDE_NEWER="${COOLDOWN_DAYS} days"
 export NPM_CONFIG_MIN_RELEASE_AGE="${COOLDOWN_DAYS}"
 export PNPM_CONFIG_MINIMUM_RELEASE_AGE=$((COOLDOWN_DAYS * 24 * 60))
 
+# Duplicated constants and result vocabulary
+python3 .agents/skills/local-qa/scripts/check-consistency.py
+
 # Markdown
 npx -y oxfmt --write '**/*.md'
 if [[ -f .markdownlint-cli2.jsonc ]]; then
