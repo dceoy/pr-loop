@@ -71,6 +71,30 @@ jobs:
         run: |
           uv run --frozen python eval/harness/e2e.py validate
           uv run --frozen pytest -v
+  tla-model-check:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TLA_TOOLS_VERSION: v1.7.4
+      TLA_TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify the pinned TLA+ tools
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_TOOLS_VERSION}/tla2tools.jar"
+          echo "${TLA_TOOLS_SHA256}  ${RUNNER_TEMP}/tla2tools.jar" | sha256sum -c -
+      - name: Check the pr-loop protocol model with TLC
+        working-directory: spec
+        run: |
+          java -version
+          java -XX:+UseParallelGC -cp "${RUNNER_TEMP}/tla2tools.jar" tlc2.TLC \
+            -workers auto -cleanup -metadir "${RUNNER_TEMP}/tlc-states" PrLoop.tla
   python-lint-and-scan:
     permissions:
       contents: read
@@ -95,6 +119,7 @@ jobs:
       - e2e-harness-selftest
       - python-lint-and-scan
       - python-test
+      - tla-model-check
     permissions:
       contents: write
       pull-requests: write
