@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Cross-check constants and vocabulary duplicated across the pr-loop docs.
+
+The README, the four SKILL.md files, their references, and the reusable review
+workflow restate the same loop bounds, result statuses, enumerations, and
+review markers. Nothing else keeps those copies in sync, so a one-sided edit
+silently desynchronizes the spec. This script pins the canonical values and
+fails when any copy disagrees, when a required copy disappears, or when an
+unregistered snake_case term appears.
+
+To change a canonical value, update every copy and the table below in the same
+commit. To permit a legitimate one-off mention, add a narrow entry to
+CONSTANT_ALLOWLIST or EXTERNAL_TERMS instead of loosening a pattern.
+
+Exit status: 0 when consistent, 1 when any check fails.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+README = "README.md"
+ISSUE_TO_PR = "skills/issue-to-pr/SKILL.md"
+MULTI_PR = "skills/issue-to-pr/references/multi-pr.md"
+PR_REVIEW = "skills/pr-review/SKILL.md"
+POSTING = "skills/pr-review/references/github-posting.md"
+TRIAGE = "skills/pr-feedback-triage/SKILL.md"
+PR_LOOP = "skills/pr-loop/SKILL.md"
+REVIEW_WORKFLOW = ".github/workflows/claude-code-review.yml"
+
+SKILLS = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
+
+NUMBER_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+NUM = r"([0-9]+|" + "|".join(NUMBER_WORDS) + r")"
+
+
+@dataclass(frozen=True)
+class Constant:
+    name: str
+    value: int
+    pattern: str
+    required: tuple[str, ...]
+
+
+# Every match of a pattern in any scanned document must equal the value, and
+# each required document must contain at least one match.
+CONSTANTS = (
+    Constant(
+        "pr-loop review rounds per PR",
+        3,
+        rf"\b{NUM}\s+(?:review\s+)?rounds\s+per\s+PR",
+        (README, PR_LOOP),
+    ),
+    Constant(
+        "pr-loop multi-PR graph passes",
+        3,
+        rf"\b{NUM}\s+(?:full-)?graph\s+passes",
+        (README, PR_LOOP),
+    ),
+    Constant(
+        "pr-feedback-triage state-change restarts per PR",
+        9,
+        rf"\b{NUM}\s+(?:actual\s+)?(?:state-change\s+)?restarts\b",
+        (README, PR_LOOP, TRIAGE),
+    ),
+    Constant(
+        "pr-feedback-triage CI-related fix/push cycles per PR",
+        3,
+        rf"\b{NUM}\s+CI-related\s+fix/push\s+cycles",
+        (PR_LOOP, TRIAGE),
+    ),
+    Constant(
+        "selected-CI verification wait in minutes per published fix/head",
+        15,
+        rf"\b{NUM}\s+minutes\b",
+        (README, PR_LOOP, TRIAGE),
+    ),
+    Constant(
+        "selected-CI polling interval in seconds",
+        30,
+        rf"\b{NUM}\s+seconds\b",
+        (TRIAGE,),
+    ),
+    Constant(
+        "issue-to-pr default PR cap",
+        5,
+        rf"(?:cap\s+on\s+PR\s+count\s+\(default\s+{NUM}|at\s+most\s+{NUM}\s+PRs)",
+        (ISSUE_TO_PR, MULTI_PR),
+    ),
+)
+
+# (constant name, document, substring of the matching line) for legitimate
+# mentions of the same phrase with a different number.
+CONSTANT_ALLOWLIST: set[tuple[str, str, str]] = set()
+
+# Canonical terminal statuses returned by each skill.
+STATUSES = {
+    "issue-to-pr": ("complete", "stopped", "unsupported", "blocked"),
+    "pr-review": ("reviewed", "unsupported", "failed"),
+    "pr-feedback-triage": ("complete", "stopped", "unsupported"),
+    "pr-loop": ("success", "stopped", "unsupported"),
+}
+
+CI_STATUS = ("passed", "failed", "pending", "unknown")
+CI_REMEDIATION = ("not_needed", "verified_passed", "abandoned", "mixed", "incomplete")
+SELECTED_TARGET_OUTCOMES = ("verified_passed", "abandoned")
+
+# snake_case terms owned by pr-loop skills, mapped to the document that
+# defines them. Any other snake_case term in a code span or text block fails.
+VOCABULARY = {
+    "awaiting_re_review": TRIAGE,
+    "expected_head": TRIAGE,
+    "limit_exhausted": TRIAGE,
+    "not_needed": TRIAGE,
+    "verified_passed": TRIAGE,
+}
+
+# snake_case identifiers defined by GitHub, not by these skills.
+EXTERNAL_TERMS = {
+    "action_required",
+    "merge_commit_sha",
+    "pull_request",
+    "startup_failure",
+    "timed_out",
+}
+
+# Canonical comment markers, mapped to the files that must carry them. The
+# reusable review workflow verifies the pr-review markers, so it must agree
+# with the posting reference.
+MARKERS = {
+    "<!-- pr-review-skill -->": (POSTING, REVIEW_WORKFLOW),
+    "<!-- pr-review-skill-run: ": (POSTING, REVIEW_WORKFLOW),
+    "<!-- pr-review-skill-base: ": (POSTING, REVIEW_WORKFLOW),
+    "<!-- pr-feedback-triage-skill -->": (TRIAGE,),
+}
+MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
+
+STATUS_TOKEN_RE = re.compile(r"(?<![A-Z_])STATUS: ([a-z_]+(?: \| [a-z_]+)*)")
+RETURN_TOKEN_RE = re.compile(r"\b[Rr]eturns? (?:only )?`(?:STATUS: )?([a-z_]+(?: \| [a-z_]+)*)`")
+SKILL_NAME_RE = re.compile(r"`(" + "|".join(SKILLS) + r")`")
+SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
+CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.M | re.S)
+
+
+class Checker:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.errors: list[str] = []
+        self.docs = [README] + sorted(
+            str(p.relative_to(root))
+            for pattern in ("skills/*/SKILL.md", "skills/*/references/*.md")
+            for p in root.glob(pattern)
+        )
+        self._text: dict[str, str] = {}
+
+    def text(self, path: str) -> str:
+        if path not in self._text:
+            file = self.root / path
+            if not file.is_file():
+                self.fail(path, 0, "required file is missing")
+                self._text[path] = ""
+            else:
+                # Strip bold markers so `**3 rounds**` and `3 rounds` match alike.
+                self._text[path] = file.read_text(encoding="utf-8").replace("**", "")
+        return self._text[path]
+
+    def fail(self, path: str, line: int, message: str) -> None:
+        where = f"{path}:{line}" if line else path
+        self.errors.append(f"{where}: {message}")
+
+    @staticmethod
+    def line_of(text: str, offset: int) -> int:
+        return text.count("\n", 0, offset) + 1
+
+    @staticmethod
+    def line_text(text: str, offset: int) -> str:
+        start = text.rfind("\n", 0, offset) + 1
+        end = text.find("\n", offset)
+        return text[start : end if end != -1 else len(text)]
+
+    @staticmethod
+    def skill_of(path: str) -> str | None:
+        parts = Path(path).parts
+        return parts[1] if len(parts) > 2 and parts[0] == "skills" else None
+
+    # Constants -------------------------------------------------------------
+
+    def check_constants(self) -> None:
+        for const in CONSTANTS:
+            regex = re.compile(const.pattern)
+            seen: set[str] = set()
+            for path in self.docs:
+                text = self.text(path)
+                for match in regex.finditer(text):
+                    line = self.line_text(text, match.start())
+                    if any(
+                        name == const.name and doc == path and needle in line
+                        for name, doc, needle in CONSTANT_ALLOWLIST
+                    ):
+                        continue
+                    seen.add(path)
+                    raw = next(g for g in match.groups() if g is not None)
+                    value = int(raw) if raw.isdigit() else NUMBER_WORDS[raw]
+                    if value != const.value:
+                        self.fail(
+                            path,
+                            self.line_of(text, match.start()),
+                            f"{const.name} is {value} in {match.group(0)!r}; "
+                            f"canonical value is {const.value}",
+                        )
+            for path in const.required:
+                if path not in seen:
+                    self.fail(path, 0, f"missing a statement of {const.name} ({const.value})")
+
+    # Result statuses -------------------------------------------------------
+
+    def declared_statuses(self, skill: str) -> set[str]:
+        text = self.text(f"skills/{skill}/SKILL.md")
+        result = text.split("\n## Result\n", 1)
+        if len(result) != 2:
+            self.fail(f"skills/{skill}/SKILL.md", 0, "missing a '## Result' section")
+            return set()
+        section = result[1].split("\n## ", 1)[0]
+        values: set[str] = set()
+        for regex in (STATUS_TOKEN_RE, RETURN_TOKEN_RE):
+            for match in regex.finditer(section):
+                values.update(match.group(1).split(" | "))
+        return values
+
+    def check_statuses(self) -> None:
+        for skill, canonical in STATUSES.items():
+            declared = self.declared_statuses(skill)
+            if declared != set(canonical):
+                self.fail(
+                    f"skills/{skill}/SKILL.md",
+                    0,
+                    f"Result statuses {sorted(declared)} differ from canonical {sorted(canonical)}",
+                )
+
+        everything = set().union(*map(set, STATUSES.values()))
+        for path in self.docs:
+            owner = self.skill_of(path)
+            text = self.text(path)
+            for regex in (STATUS_TOKEN_RE, RETURN_TOKEN_RE):
+                for match in regex.finditer(text):
+                    line = self.line_text(text, match.start())
+                    named = set(SKILL_NAME_RE.findall(line)) - {owner}
+                    if owner == "pr-loop" and named:
+                        # A composite step quoting a child skill's status.
+                        allowed = set().union(*(set(STATUSES[s]) for s in named))
+                        context = f"{', '.join(sorted(named))} statuses"
+                    elif owner:
+                        allowed = set(STATUSES[owner])
+                        context = f"{owner} statuses"
+                    else:
+                        allowed = everything
+                        context = "any skill status"
+                    for value in match.group(1).split(" | "):
+                        if value not in allowed:
+                            self.fail(
+                                path,
+                                self.line_of(text, match.start()),
+                                f"status {value!r} is not one of the {context} {sorted(allowed)}",
+                            )
+
+    # Enumerations ----------------------------------------------------------
+
+    def expect_set(self, path: str, pattern: str, canonical: tuple[str, ...], label: str, sep: str) -> None:
+        text = self.text(path)
+        matches = list(re.finditer(pattern, text, re.M))
+        if not matches:
+            self.fail(path, 0, f"missing the {label} enumeration")
+        for match in matches:
+            group = match.group(1)
+            if "`" in group:
+                values = re.findall(r"`([a-z_]+)`", group)
+            else:
+                values = [v.strip() for v in group.split(sep)]
+            if set(values) != set(canonical) or len(values) != len(canonical):
+                self.fail(
+                    path,
+                    self.line_of(text, match.start()),
+                    f"{label} values {values} differ from canonical {list(canonical)}",
+                )
+
+    def check_enumerations(self) -> None:
+        self.expect_set(TRIAGE, r"^CI_STATUS: (.+)$", CI_STATUS, "CI_STATUS", "|")
+        self.expect_set(TRIAGE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
+        self.expect_set(README, r"CI status \(([a-z/]+)\)", CI_STATUS, "CI status", "/")
+        self.expect_set(TRIAGE, r"^CI_REMEDIATION: (.+)$", CI_REMEDIATION, "CI_REMEDIATION", "|")
+        for path in (TRIAGE, PR_LOOP):
+            self.expect_set(
+                path,
+                r"terminal (?:outcome \()?(`[a-z_]+` or (?:explicitly )?`[a-z_]+`)",
+                SELECTED_TARGET_OUTCOMES,
+                "selected-CI terminal outcome",
+                " or ",
+            )
+
+    # Vocabulary ------------------------------------------------------------
+
+    def check_vocabulary(self) -> None:
+        for path in self.docs:
+            text = self.text(path)
+            spans = [(m.start(1), m.group(1)) for m in CODE_SPAN_RE.finditer(text)]
+            spans += [(m.start(1), m.group(1)) for m in TEXT_FENCE_RE.finditer(text)]
+            for offset, span in spans:
+                for match in SNAKE_RE.finditer(span):
+                    term = match.group(0)
+                    if term in VOCABULARY or term in EXTERNAL_TERMS:
+                        continue
+                    self.fail(
+                        path,
+                        self.line_of(text, offset + match.start()),
+                        f"unregistered term {term!r}; fix the spelling or register it "
+                        "in VOCABULARY (pr-loop term) or EXTERNAL_TERMS (GitHub term)",
+                    )
+        for term, owner in VOCABULARY.items():
+            if not re.search(rf"\b{re.escape(term)}\b", self.text(owner)):
+                self.fail(owner, 0, f"does not define registered term {term!r}")
+
+    # Markers ---------------------------------------------------------------
+
+    def check_markers(self) -> None:
+        for path in self.docs + [REVIEW_WORKFLOW]:
+            text = self.text(path)
+            for match in MARKER_RE.finditer(text):
+                if match.group(0) not in MARKERS:
+                    self.fail(
+                        path,
+                        self.line_of(text, match.start()),
+                        f"unknown review marker {match.group(0)!r}; canonical markers are {sorted(MARKERS)}",
+                    )
+        for marker, paths in MARKERS.items():
+            for path in paths:
+                if marker not in self.text(path):
+                    self.fail(path, 0, f"missing review marker {marker!r}")
+
+    def run(self) -> int:
+        self.check_constants()
+        self.check_statuses()
+        self.check_enumerations()
+        self.check_vocabulary()
+        self.check_markers()
+        for error in self.errors:
+            print(f"consistency: {error}", file=sys.stderr)
+        if self.errors:
+            print(f"consistency: {len(self.errors)} problem(s) found", file=sys.stderr)
+            return 1
+        print(f"consistency: OK ({len(self.docs) + 1} files checked)")
+        return 0
+
+
+def main() -> int:
+    root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return Checker(Path(root)).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

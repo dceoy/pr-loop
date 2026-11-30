@@ -19,4 +19,5 @@ Run `scripts/qa.sh` relative to this skill's directory, not the shell's current 
 - If multiple tools are missing, repeat install -> rerun until QA completes or you hit a blocker.
 - If installation fails or requires unavailable privileges, report what was attempted, the exact failure, and stop.
 - If QA fails for another reason, fix the root cause and rerun until QA passes or a blocker is reached. Do not bypass or weaken checks.
+- `scripts/qa.sh` first runs `scripts/check-consistency.py`, which cross-checks constants, result statuses, vocabulary, and markers duplicated across `README.md`, `skills/`, and the reusable review workflow. On failure, update every copy (and the script's canonical table when the value change is intended); do not edit only one side.
 - Do not run unrelated commands; only run commands needed for QA, fixes, and missing-tool installation.
