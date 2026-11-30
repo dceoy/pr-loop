@@ -30,6 +30,9 @@ VALIDATION = "skills/pr-review/references/finding-validation.md"
 PR_REVIEW = "skills/pr-review/SKILL.md"
 POSTING = "skills/pr-review/references/github-posting.md"
 TRIAGE = "skills/pr-feedback-triage/SKILL.md"
+TRIAGE_FEEDBACK = "skills/pr-feedback-triage/references/feedback-replies.md"
+TRIAGE_CI_EVIDENCE = "skills/pr-feedback-triage/references/ci-evidence.md"
+TRIAGE_CI_REMEDIATION = "skills/pr-feedback-triage/references/ci-remediation.md"
 PR_LOOP = "skills/pr-loop/SKILL.md"
 REVIEW_WORKFLOW = ".github/workflows/claude-code-review.yml"
 
@@ -95,7 +98,7 @@ CONSTANTS = (
         "selected-CI polling interval in seconds",
         30,
         rf"\b{NUM}\s+seconds\b",
-        (TRIAGE,),
+        (TRIAGE_CI_REMEDIATION,),
     ),
     Constant(
         "issue-to-pr default PR cap",
@@ -149,7 +152,7 @@ MARKERS = {
     "<!-- pr-review-skill -->": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-review-skill-run: ": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-review-skill-base: ": (POSTING, REVIEW_WORKFLOW),
-    "<!-- pr-feedback-triage-skill -->": (TRIAGE,),
+    "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
 }
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
@@ -312,10 +315,10 @@ class Checker:
 
     def check_enumerations(self) -> None:
         self.expect_set(TRIAGE, r"^CI_STATUS: (.+)$", CI_STATUS, "CI_STATUS", "|")
-        self.expect_set(TRIAGE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
+        self.expect_set(TRIAGE_CI_EVIDENCE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
         self.expect_set(README, r"CI status \(([a-z/]+)\)", CI_STATUS, "CI status", "/")
         self.expect_set(TRIAGE, r"^CI_REMEDIATION: (.+)$", CI_REMEDIATION, "CI_REMEDIATION", "|")
-        for path in (TRIAGE, PR_LOOP):
+        for path in (TRIAGE_CI_REMEDIATION, PR_LOOP):
             self.expect_set(
                 path,
                 r"terminal (?:outcome \()?(`[a-z_]+` or (?:explicitly )?`[a-z_]+`)",
