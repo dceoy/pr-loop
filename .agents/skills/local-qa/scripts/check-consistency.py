@@ -127,6 +127,7 @@ VOCABULARY = {
     "expected_head": TRIAGE,
     "limit_exhausted": TRIAGE,
     "not_needed": TRIAGE,
+    "review_isolation": PR_LOOP,
     "verified_passed": TRIAGE,
 }
 
