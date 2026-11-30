@@ -1,0 +1,42 @@
+---
+name: Model impact
+# The declaration check must run for every PR base, including stacked PRs
+# that target a parent branch. ci.yml (whose other jobs stay main-only) runs
+# it for PRs into main, where dependabot-auto-merge needs it; this workflow
+# runs the same steps for every other base. Keep the two copies identical.
+on:
+  pull_request:
+    branches-ignore:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+permissions: {}
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+    working-directory: .
+jobs:
+  model-impact-declaration:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Self-test the declaration checker
+        run: python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
+      - name: Require a Model-Impact declaration for prose or model changes
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 .agents/skills/local-qa/scripts/check-model-impact.py \
+            --base "${BASE_SHA}" --head "${HEAD_SHA}"

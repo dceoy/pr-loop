@@ -133,7 +133,21 @@ MODEL_CONSTANTS = {
 }
 MODEL_ONLY_CONSTANTS = {"MaxEnvEvents"}
 CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.M)
-TLA_TERMINAL_RE = re.compile(r"^Terminal\s*==\s*\{([^}]*)\}", re.M)
+# The whole right-hand side of the Terminal definition: everything up to a
+# blank line, the next definition, a module separator, or a section keyword.
+# A continuation line at column 0 (say "\cup {...}") stays in the match.
+TLA_TERMINAL_RE = re.compile(
+    r"^Terminal[ \t]*==(.*?)"
+    r"(?=\n[ \t]*\n|\n(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?[ \t]*==|-{4,}|={4,}"
+    r"|(?:CONSTANTS?|VARIABLES?|ASSUME|THEOREM|LOCAL|INSTANCE)\b)|\Z)",
+    re.M | re.S,
+)
+TLA_COMMENT_RE = re.compile(r"\(\*.*?\*\)|\\\*[^\n]*", re.S)
+# Without comments, the right-hand side must be exactly one set literal of
+# plain strings. Any other expression, such as a union, a defined name, or a
+# non-string element, cannot be interpreted and fails.
+TLA_SET_LITERAL_RE = re.compile(r'\s*\{\s*((?:"[^"\\\n]*"\s*,\s*)*"[^"\\\n]*")?\s*\}\s*')
+TLA_STRING_RE = re.compile(r'"([^"\\\n]*)"')
 
 # Canonical terminal statuses returned by each skill.
 STATUSES = {
@@ -479,7 +493,16 @@ class Checker:
         if not match:
             self.fail(SPEC_TLA, 0, "missing the 'Terminal == {...}' definition")
             return
-        terminal = re.findall(r'"([a-z_]+)"', match.group(1))
+        literal = TLA_SET_LITERAL_RE.fullmatch(TLA_COMMENT_RE.sub(" ", match.group(1)))
+        if not literal:
+            self.fail(
+                SPEC_TLA,
+                self.line_of(tla, match.start()),
+                f"cannot interpret 'Terminal =={match.group(1).rstrip()}'; "
+                "it must be a single set literal of strings such as {\"success\", \"stopped\"}",
+            )
+            return
+        terminal = TLA_STRING_RE.findall(literal.group(1) or "")
         canonical = STATUSES["pr-loop"]
         if set(terminal) != set(canonical) or len(terminal) != len(canonical):
             self.fail(

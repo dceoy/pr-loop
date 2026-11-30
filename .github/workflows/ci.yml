@@ -48,11 +48,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Keep these steps identical to model-impact.yml, which runs the same
+      # check for PRs whose base is not main (stacked PRs).
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Self-test the declaration checker
+        run: python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
       - name: Require a Model-Impact declaration for prose or model changes
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -114,8 +118,15 @@ jobs:
         working-directory: spec
         run: |
           java -version
-          java -XX:+UseParallelGC -cp "${RUNNER_TEMP}/tla2tools.jar" tlc2.TLC \
-            -workers auto -cleanup -metadir "${RUNNER_TEMP}/tlc-states" PrLoop.tla
+          # PrLoop.cfg uses the prose bounds; PrLoopBounds.cfg uses small
+          # bounds so that every bound-exhaustion stop branch is reached.
+          for cfg in PrLoop.cfg PrLoopBounds.cfg; do
+            echo "::group::TLC ${cfg}"
+            java -XX:+UseParallelGC -cp "${RUNNER_TEMP}/tla2tools.jar" tlc2.TLC \
+              -workers auto -cleanup -metadir "${RUNNER_TEMP}/tlc-states-${cfg%.cfg}" \
+              -config "${cfg}" PrLoop.tla
+            echo "::endgroup::"
+          done
   python-lint-and-scan:
     permissions:
       contents: read
