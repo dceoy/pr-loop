@@ -175,7 +175,7 @@ class DisposableRepo:
             "has_wiki": False,
             "description": "Disposable pr-loop E2E fixture; deleted after the run",
         }
-        path = "/user/repos" if self.github.login("admin") == self.owner else f"/orgs/{self.owner}/repos"
+        path = "/user/repos" if self.github.login("admin").lower() == self.owner.lower() else f"/orgs/{self.owner}/repos"
         self.github.api("POST", path, payload, identity="admin")
         log(f"created disposable repository {self.repo}")
         return self
