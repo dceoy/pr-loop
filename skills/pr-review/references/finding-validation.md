@@ -10,6 +10,29 @@ Never publish solely because a pattern looks suspicious, violates generic best p
 - `rejected`: a control, counterexample, mistaken assumption, duplicate, pre-existing unrelated behavior, unreachable path, or unsupported impact defeats the claim.
 - `needs-human`: one named external fact remains necessary to resolve material merge risk; use sparingly.
 
+Record an evidence level with every disposition: `evidence: cited | traced | executed`.
+
+## Evidence levels
+
+- `cited`: the claim rests on quoted diff lines, code, documentation, or contracts at the frozen commits.
+- `traced`: a concrete path is followed statically from a reachable entry point through the changed code to the failure, naming the inputs or state at each step.
+- `executed`: a command run against the frozen head demonstrated the failure; the command and its relevant output are recorded.
+
+Levels are ordered `cited` < `traced` < `executed`. Record the highest level actually reached. Never claim `executed` for a command that was not run, failed to start, or failed for a reason other than the claimed defect.
+
+Execution is not mandatory. A finding at `cited` or above remains publishable when it satisfies the disposition and evidence gates; an evidence level supplements those gates and never replaces them.
+
+## Reproduction by execution
+
+For correctness/reliability findings that a focused failing test or repro command can demonstrate within seconds to minutes, attempt reproduction when a safe runtime exists:
+
+- Execute only in a secret-less isolated runtime: a disposable checkout of the frozen head without GitHub/OAuth tokens, cloud credentials, `id-token: write`, or write access to the repository, its branches, or PR state. PR code is untrusted; tool availability alone is not isolation. Never execute PR code in the runtime that holds publication credentials.
+- When no such runtime is available, do not execute; keep the finding at `cited` or `traced`.
+- Preserve the review-only contract: scratch tests and repro scripts stay in the disposable checkout and are never committed, pushed, or proposed as repository changes.
+- Use the repository's declared test tooling and dependencies; skip execution rather than install undeclared tooling or widen runtime access.
+- Attach the failing test or repro command plus its trimmed output (the failing assertion or error and exit status), with secrets and environment-specific values redacted.
+- If the repro does not fail as claimed, treat that as counterevidence and re-examine the finding; do not publish it unchanged at a lower level.
+
 ## Evidence gates
 
 - **Security:** substantiate source/trust boundary/sink and account for existing protections.

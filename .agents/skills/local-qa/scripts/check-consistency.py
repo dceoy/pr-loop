@@ -26,6 +26,7 @@ from pathlib import Path
 README = "README.md"
 ISSUE_TO_PR = "skills/issue-to-pr/SKILL.md"
 MULTI_PR = "skills/issue-to-pr/references/multi-pr.md"
+VALIDATION = "skills/pr-review/references/finding-validation.md"
 PR_REVIEW = "skills/pr-review/SKILL.md"
 POSTING = "skills/pr-review/references/github-posting.md"
 TRIAGE = "skills/pr-feedback-triage/SKILL.md"
@@ -119,6 +120,7 @@ STATUSES = {
 CI_STATUS = ("passed", "failed", "pending", "unknown")
 CI_REMEDIATION = ("not_needed", "verified_passed", "abandoned", "mixed", "incomplete")
 SELECTED_TARGET_OUTCOMES = ("verified_passed", "abandoned")
+EVIDENCE_LEVELS = ("cited", "traced", "executed")
 
 # snake_case terms owned by pr-loop skills, mapped to the document that
 # defines them. Any other snake_case term in a code span or text block fails.
@@ -282,7 +284,15 @@ class Checker:
 
     # Enumerations ----------------------------------------------------------
 
-    def expect_set(self, path: str, pattern: str, canonical: tuple[str, ...], label: str, sep: str) -> None:
+    def expect_set(
+        self,
+        path: str,
+        pattern: str,
+        canonical: tuple[str, ...],
+        label: str,
+        sep: str,
+        values_re: str = r"`([a-z_]+)`",
+    ) -> None:
         text = self.text(path)
         matches = list(re.finditer(pattern, text, re.M))
         if not matches:
@@ -290,7 +300,7 @@ class Checker:
         for match in matches:
             group = match.group(1)
             if "`" in group:
-                values = re.findall(r"`([a-z_]+)`", group)
+                values = re.findall(values_re, group)
             else:
                 values = [v.strip() for v in group.split(sep)]
             if set(values) != set(canonical) or len(values) != len(canonical):
@@ -313,6 +323,15 @@ class Checker:
                 "selected-CI terminal outcome",
                 " or ",
             )
+        self.expect_set(VALIDATION, r"`evidence: ([a-z |]+)`", EVIDENCE_LEVELS, "evidence level", "|")
+        self.expect_set(
+            POSTING,
+            r"((?:`Evidence: [a-z]+`(?:,? or |, ))+`Evidence: [a-z]+`)",
+            EVIDENCE_LEVELS,
+            "evidence level",
+            ",",
+            r"`Evidence: ([a-z]+)`",
+        )
 
     # Vocabulary ------------------------------------------------------------
 
