@@ -128,6 +128,10 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage
 
 See each linked `SKILL.md` for its standalone contract and `skills/pr-loop/SKILL.md` for composite orchestration.
 
+## End-to-end evaluation
+
+[`eval/`](eval/README.md) holds a manually dispatched scenario evaluation that runs `pr-loop` against pull requests prepared in disposable test repositories and asserts its Result contract. It lives outside `skills/`, so the distributed skill package is unaffected.
+
 ## Background
 
 `pr-loop` is an agent-native rewrite of the former [`oracle-pr-loop`](https://github.com/dceoy/oracle-pr-loop) workflow without Oracle, browser automation, fixed-model, or nested coding-agent CLI dependencies.

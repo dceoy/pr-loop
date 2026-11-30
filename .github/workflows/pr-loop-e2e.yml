@@ -1,0 +1,88 @@
+---
+name: pr-loop E2E evaluation
+on:
+  workflow_dispatch:  # checkov:skip=CKV_GHA_7:Inputs select scenarios and the fixture target; nothing is built or released
+    inputs:
+      scenarios:
+        description: Space-separated scenario ids (empty runs all)
+        type: string
+        required: false
+        default: ''
+      target-repo:
+        description: Existing OWNER/NAME to use instead of disposable repositories (empty creates one per scenario)
+        type: string
+        required: false
+        default: ''
+      keep:
+        description: Keep fixture repositories or branches for debugging
+        type: boolean
+        required: false
+        default: false
+permissions: {}
+concurrency:
+  group: pr-loop-e2e-${{ github.repository }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+    working-directory: .
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    environment: pr-loop-e2e
+    permissions:
+      contents: read
+    env:
+      CLAUDE_CODE_VERSION: 2.1.326
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the harness
+        run: |
+          python3 -m unittest discover -s eval/tests -v
+          python3 eval/harness/e2e.py validate
+      - name: Install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"  # zizmor: ignore[adhoc-packages] exact version pinned in env
+      - name: Install the pr-loop skills from this commit
+        run: |
+          mkdir -p "${HOME}/.claude/skills"
+          cp -R skills/issue-to-pr skills/pr-review skills/pr-feedback-triage skills/pr-loop "${HOME}/.claude/skills/"
+      - name: Run scenarios
+        env:
+          E2E_GH_TOKEN: ${{ secrets.E2E_GH_TOKEN }}
+          E2E_REVIEWER_TOKEN: ${{ secrets.E2E_REVIEWER_TOKEN }}
+          E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OWNER: ${{ vars.E2E_OWNER }}
+          AGENT_CMD: ${{ vars.E2E_AGENT_COMMAND || 'claude -p --permission-mode bypassPermissions' }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          TARGET_REPO: ${{ inputs.target-repo }}
+          KEEP: ${{ inputs.keep }}
+        run: |
+          args=()
+          for scenario in ${SCENARIOS}; do
+            args+=(--scenario "${scenario}")
+          done
+          if [[ -n "${TARGET_REPO}" ]]; then
+            args+=(--repo "${TARGET_REPO}")
+          else
+            args+=(--owner "${OWNER:?set the E2E_OWNER variable or pass target-repo}")
+          fi
+          if [[ "${KEEP}" == 'true' ]]; then
+            args+=(--keep)
+          fi
+          python3 eval/harness/e2e.py run \
+            --agent-cmd "${AGENT_CMD}" \
+            --out "${RUNNER_TEMP}/e2e-results" \
+            "${args[@]}" | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: Upload prompts, transcripts, and reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pr-loop-e2e-results
+          path: ${{ runner.temp }}/e2e-results
+          if-no-files-found: ignore
+          retention-days: 14
