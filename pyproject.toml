@@ -8,15 +8,75 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-  "pytest >= 9.0.2",
+  "ruff >= 0.15.18",
+  "pyright >= 1.1.410",
+  "pytest >= 9.1.1",
+  "pytest-cov >= 7.1.0",
 ]
 
-[tool.pytest.ini_options]
-pythonpath = ["eval/harness"]
-testpaths = ["tests"]
-
 [tool.ruff]
+# pdmt5 uses 88; this repository keeps 120 because the existing code is laid out for it.
 line-length = 120
+exclude = ["build", ".venv"]
+preview = true
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "CPY",      # flake8-copyright
+  "RET",      # flake8-return
+  "missing-trailing-comma",
+  "boolean-type-hint-positional-argument",
+  "boolean-default-value-positional-argument",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+  "docstring-missing-returns",
+  "docstring-missing-exception",
+  "import-private-name",
+  "too-many-public-methods",
+  "magic-value-comparison",
+  "no-self-use",
+  "assert",   # Use of assert is acceptable in tests
+  "hardcoded-password-func-arg",
+  "private-member-access",
+]
+# A hyphenated standalone script, run by path from qa.sh and CI; it is never imported as a module.
+".agents/skills/local-qa/scripts/check-consistency.py" = ["implicit-namespace-package"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pylint]
+max-args = 10
+max-public-methods = 40
 
 [tool.pyright]
+exclude = ["build", ".venv"]
 extraPaths = ["eval/harness"]
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "strict"
+
+[tool.pytest.ini_options]
+addopts = [
+  "--cov=eval/harness",
+  "--cov-branch",
+  "--doctest-modules",
+  "--capture=no",
+]
+pythonpath = ["eval/harness"]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+minversion = "6.0"
+
+[tool.coverage.run]
+source = ["eval/harness"]
+omit = ["tests/**"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 100

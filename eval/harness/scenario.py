@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
-from result import OPS, resolve
+from result import OPS, JsonObject, JsonValue, resolve
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 IDENTITIES = ("author", "reviewer")
@@ -35,19 +38,28 @@ REQUIRED_OP_FIELDS = {
     "review": {"pr", "identity", "event", "commit", "body"},
     "wait_checks": {"pr", "commit", "conclusion"},
 }
+LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
 _REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
 
 
 class GitHub(Protocol):
-    def open_pr(self, head: str, base: str, title: str, body: str) -> int: ...
+    """The GitHub operations a fixture needs; implemented by the live API and the dry-run recorder."""
 
-    def review(
-        self, identity: str, number: int, commit: str, event: str, body: str, comments: list[dict[str, Any]]
-    ) -> int: ...
+    def open_pr(self, head: str, base: str, title: str, body: str) -> int:
+        """Open a pull request and return its number."""
+        ...
 
-    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None: ...
+    def review(self, identity: str, number: int, commit: str, event: str, body: str, comments: list[JsonObject]) -> int:
+        """Submit a pull request review and return its ID."""
+        ...
 
-    def push(self, workdir: Path, refspecs: list[str]) -> None: ...
+    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None:
+        """Block until every check run on the commit has completed."""
+        ...
+
+    def push(self, workdir: Path, refspecs: list[str]) -> None:
+        """Push the refspecs from the local scratch repository."""
+        ...
 
 
 @dataclass
@@ -55,11 +67,20 @@ class FixtureState:
     """Values recorded while applying a fixture, referenced as $fixture.* and ${pr_url.*}."""
 
     branches: dict[str, str]
-    fixture: dict[str, Any] = field(default_factory=dict)
-    prs: dict[str, int] = field(default_factory=dict)
-    pr_url: dict[str, str] = field(default_factory=dict)
+    fixture: JsonObject = field(default_factory=dict[str, JsonValue])
+    prs: dict[str, int] = field(default_factory=dict[str, int])
+    pr_url: dict[str, str] = field(default_factory=dict[str, str])
 
-    def context(self, repo: str, identities: dict[str, str]) -> dict[str, Any]:
+    def context(self, repo: str, identities: dict[str, str]) -> JsonObject:
+        """Build the reference context for resolving "$path" values.
+
+        Args:
+            repo: The ``OWNER/NAME`` the fixture is applied to.
+            identities: Logins by identity name.
+
+        Returns:
+            The context mapping.
+        """
         return {
             "repo": repo,
             "fixture": self.fixture,
@@ -70,86 +91,175 @@ class FixtureState:
         }
 
 
-def load(path: Path) -> dict[str, Any]:
+def run_process(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: float | None = None,
+    check: bool = True,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command with the harness's fixed argument vectors (never through a shell).
+
+    Args:
+        cmd: Program and arguments.
+        cwd: Working directory.
+        env: Environment for the child process.
+        input_text: Text for standard input.
+        timeout: Seconds before the process is killed.
+        check: Raise on a non-zero exit status.
+        capture: Capture standard output and error instead of inheriting them.
+
+    Returns:
+        The completed process.
+    """
+    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        cmd,
+        input=input_text,
+        cwd=cwd,
+        env=env,
+        capture_output=capture,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def load(path: Path) -> JsonObject:
+    """Read and validate one scenario file.
+
+    Args:
+        path: Path to the scenario JSON file.
+
+    Returns:
+        The scenario definition.
+
+    Raises:
+        ValueError: If the scenario fails static validation.
+    """
     scenario = json.loads(path.read_text(encoding="utf-8"))
     problems = validate(scenario)
     if problems:
-        raise ValueError(f"{path.name}: " + "; ".join(problems))
+        msg = f"{path.name}: " + "; ".join(problems)
+        raise ValueError(msg)
     return scenario
 
 
-def load_all(selected: list[str] | None = None) -> list[dict[str, Any]]:
+def load_all(selected: list[str] | None = None) -> list[JsonObject]:
+    """Load every scenario, or only the selected IDs.
+
+    Args:
+        selected: Scenario IDs to keep; all when empty or ``None``.
+
+    Returns:
+        The scenarios in file-name order.
+
+    Raises:
+        ValueError: If a selected ID does not exist.
+    """
     scenarios = [load(path) for path in sorted(SCENARIO_DIR.glob("*.json"))]
     if selected:
         unknown = set(selected) - {s["id"] for s in scenarios}
         if unknown:
-            raise ValueError(f"unknown scenario(s): {', '.join(sorted(unknown))}")
+            msg = f"unknown scenario(s): {', '.join(sorted(unknown))}"
+            raise ValueError(msg)
         scenarios = [s for s in scenarios if s["id"] in selected]
     return scenarios
 
 
-def validate(scenario: dict[str, Any]) -> list[str]:
-    """Statically check a scenario: shape, op fields, and that every reference resolves."""
-    problems: list[str] = []
-    for key in ("id", "title", "contract", "identities", "fixture", "input", "expect"):
-        if key not in scenario:
-            problems.append(f"missing {key}")
-    if problems:
-        return problems
-    if not set(scenario["identities"]) <= set(IDENTITIES) or "author" not in scenario["identities"]:
-        problems.append(f"identities must include author and be within {IDENTITIES}")
+@dataclass
+class _Scope:
+    """Names defined so far while walking a fixture."""
 
-    branches = {"main"}
-    records: set[str] = set()
-    aliases: set[str] = set()
-    pushed: set[str] = set()
-    for index, op in enumerate(scenario["fixture"]):
-        where = f"fixture[{index}]"
-        kind = op.get("op")
-        if kind not in OP_FIELDS:
-            problems.append(f"{where}: unknown op {kind!r}")
-            continue
-        keys = set(op) - {"op"}
-        if not REQUIRED_OP_FIELDS[kind] <= keys or not keys <= OP_FIELDS[kind]:
-            problems.append(
-                f"{where}: {kind} needs {sorted(REQUIRED_OP_FIELDS[kind])}, allows {sorted(OP_FIELDS[kind])}"
-            )
-            continue
-        for ref in _refs(op):
-            if ref.startswith("fixture.") and ref.split(".")[1] not in records:
-                problems.append(f"{where}: ${ref} is used before it is recorded")
-        if kind == "commit":
-            if op["branch"] not in branches:
-                problems.append(f"{where}: unknown branch {op['branch']!r}")
-            records.add(op["record"])
-        elif kind == "branch":
-            if op["from"] not in branches:
-                problems.append(f"{where}: unknown source branch {op['from']!r}")
-            branches.add(op["name"])
-        elif kind == "push":
-            pushed.update(op["branches"])
-        elif kind == "open_pr":
-            if not {op["head"], op["base"]} <= pushed:
-                problems.append(f"{where}: open_pr branches must be pushed first")
-            aliases.add(op["alias"])
-        elif kind in ("review", "wait_checks"):
-            if op["pr"] not in aliases:
-                problems.append(f"{where}: unknown PR alias {op['pr']!r}")
-            if kind == "review":
-                if op["identity"] not in scenario["identities"]:
-                    problems.append(f"{where}: identity {op['identity']!r} is not declared")
-                if op["event"] not in REVIEW_EVENTS:
-                    problems.append(f"{where}: event must be one of {REVIEW_EVENTS}")
-                if "record" in op:
-                    records.add(op["record"])
+    branches: set[str] = field(default_factory=lambda: {"main"})
+    records: set[str] = field(default_factory=set[str])
+    aliases: set[str] = field(default_factory=set[str])
+    pushed: set[str] = field(default_factory=set[str])
 
-    for ref in _refs(scenario["input"]):
-        root, _, rest = ref.partition(".")
-        if root == "pr_url" and rest not in aliases:
-            problems.append(f"input: unknown PR alias in ${{{ref}}}")
+
+def _check_commit(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    problems = [f"{where}: unknown branch {op['branch']!r}"] if op["branch"] not in scope.branches else []
+    scope.records.add(op["record"])
+    return problems
+
+
+def _check_branch(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    problems = [f"{where}: unknown source branch {op['from']!r}"] if op["from"] not in scope.branches else []
+    scope.branches.add(op["name"])
+    return problems
+
+
+def _check_push(_where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    scope.pushed.update(op["branches"])
+    return []
+
+
+def _check_open_pr(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    problems = [] if {op["head"], op["base"]} <= scope.pushed else [f"{where}: open_pr branches must be pushed first"]
+    scope.aliases.add(op["alias"])
+    return problems
+
+
+def _check_pr_alias(where: str, op: JsonObject, scope: _Scope) -> list[str]:
+    return [] if op["pr"] in scope.aliases else [f"{where}: unknown PR alias {op['pr']!r}"]
+
+
+def _check_review(where: str, op: JsonObject, scope: _Scope, scenario: JsonObject) -> list[str]:
+    problems = _check_pr_alias(where, op, scope)
+    if op["identity"] not in scenario["identities"]:
+        problems.append(f"{where}: identity {op['identity']!r} is not declared")
+    if op["event"] not in REVIEW_EVENTS:
+        problems.append(f"{where}: event must be one of {REVIEW_EVENTS}")
+    if "record" in op:
+        scope.records.add(op["record"])
+    return problems
+
+
+def _check_wait_checks(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    return _check_pr_alias(where, op, scope)
+
+
+_OP_CHECKS: dict[str, Callable[[str, JsonObject, _Scope, JsonObject], list[str]]] = {
+    "commit": _check_commit,
+    "branch": _check_branch,
+    "push": _check_push,
+    "open_pr": _check_open_pr,
+    "review": _check_review,
+    "wait_checks": _check_wait_checks,
+}
+
+
+def _validate_op(index: int, op: JsonObject, scope: _Scope, scenario: JsonObject) -> list[str]:
+    where = f"fixture[{index}]"
+    kind = op.get("op")
+    if kind not in OP_FIELDS:
+        return [f"{where}: unknown op {kind!r}"]
+    keys = set(op) - {"op"}
+    if not REQUIRED_OP_FIELDS[kind] <= keys or not keys <= OP_FIELDS[kind]:
+        return [f"{where}: {kind} needs {sorted(REQUIRED_OP_FIELDS[kind])}, allows {sorted(OP_FIELDS[kind])}"]
+    problems = [
+        f"{where}: ${ref} is used before it is recorded"
+        for ref in _refs(op)
+        if ref.startswith("fixture.") and ref.split(".")[1] not in scope.records
+    ]
+    return problems + _OP_CHECKS[kind](where, op, scope, scenario)
+
+
+def _validate_input(scenario: JsonObject, aliases: set[str]) -> list[str]:
+    problems = [
+        f"input: unknown PR alias in ${{{ref}}}"
+        for ref in _refs(scenario["input"])
+        if ref.partition(".")[0] == "pr_url" and ref.partition(".")[2] not in aliases
+    ]
     if not set(scenario["input"].get("prs", [])) <= aliases or not scenario["input"].get("prs"):
         problems.append("input.prs must list created PR aliases")
+    return problems
 
+
+def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
+    problems: list[str] = []
     expect = scenario["expect"]
     if not expect.get("status") or not set(expect["status"]) <= {"success", "stopped", "unsupported"}:
         problems.append("expect.status must be a non-empty subset of success | stopped | unsupported")
@@ -159,130 +269,239 @@ def validate(scenario: dict[str, Any]) -> list[str]:
             problems.append(f"{where}: needs path, op in {OPS}, and value")
             continue
         for ref in [check["path"], *_refs(check["value"])]:
-            problems.extend(_check_ref(where, ref, records, aliases))
+            problems.extend(_check_ref(where, ref, scope.records, scope.aliases))
     return problems
 
 
-def _refs(value: Any) -> list[str]:
+def validate(scenario: JsonObject) -> list[str]:
+    """Statically check a scenario: shape, op fields, and that every reference resolves.
+
+    Args:
+        scenario: A decoded scenario definition.
+
+    Returns:
+        One message per problem; empty when the scenario is valid.
+    """
+    problems = [
+        f"missing {key}"
+        for key in ("id", "title", "contract", "identities", "fixture", "input", "expect")
+        if key not in scenario
+    ]
+    if problems:
+        return problems
+    if not set(scenario["identities"]) <= set(IDENTITIES) or "author" not in scenario["identities"]:
+        problems.append(f"identities must include author and be within {IDENTITIES}")
+    scope = _Scope()
+    for index, op in enumerate(scenario["fixture"]):
+        problems.extend(_validate_op(index, op, scope, scenario))
+    problems.extend(_validate_input(scenario, scope.aliases))
+    problems.extend(_validate_expect(scenario, scope))
+    return problems
+
+
+def _refs(value: JsonValue) -> list[str]:
     if isinstance(value, str):
         return _REF_NAME_RE.findall(value)
     if isinstance(value, list):
-        return [ref for item in value for ref in _refs(item)]
+        return [ref for item in cast("list[JsonValue]", value) for ref in _refs(item)]
     if isinstance(value, dict):
-        return [ref for item in value.values() for ref in _refs(item)]
+        return [ref for item in cast("JsonObject", value).values() for ref in _refs(item)]
     return []
 
 
 def _check_ref(where: str, ref: str, records: set[str], aliases: set[str]) -> list[str]:
-    parts = ref.split(".")
-    root = parts[0]
+    root, *rest = ref.split(".")
+    section, alias = ([*rest, "", ""])[:2]
+    problem = ""
     if root == "fixture":
-        return [] if len(parts) == 2 and parts[1] in records else [f"{where}: unknown fixture value {ref}"]
-    if root == "result":
-        if len(parts) >= 2 and parts[1] == "prs" and (len(parts) < 3 or parts[2] not in aliases):
-            return [f"{where}: unknown PR alias in {ref}"]
-        return []
-    if root == "live":
-        if len(parts) < 3 or parts[1] not in ("pr", "reviews", "checks") or parts[2] not in aliases:
-            return [f"{where}: live references are live.(pr|reviews|checks).<alias>[...], got {ref}"]
-        return []
-    if root == "identity":
-        return []
-    return [f"{where}: unknown reference root in {ref}"]
+        if len(rest) != 1 or rest[0] not in records:
+            problem = f"{where}: unknown fixture value {ref}"
+    elif root == "result":
+        if section == "prs" and alias not in aliases:
+            problem = f"{where}: unknown PR alias in {ref}"
+    elif root == "live":
+        if section not in LIVE_SECTIONS or alias not in aliases:
+            problem = f"{where}: live references are live.(pr|reviews|checks).<alias>[...], got {ref}"
+    elif root != "identity":
+        problem = f"{where}: unknown reference root in {ref}"
+    return [problem] if problem else []
 
 
 def git(workdir: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=workdir, check=True, capture_output=True, text=True).stdout.strip()
+    """Run git in the scratch repository.
+
+    Args:
+        workdir: The repository directory.
+        *args: Arguments after ``git``.
+
+    Returns:
+        Standard output without surrounding whitespace.
+    """
+    return run_process(["git", *args], cwd=workdir).stdout.strip()
 
 
 def init_workdir(workdir: Path, main_branch: str) -> None:
+    """Initialize the scratch repository with a fixed fixture identity.
+
+    Args:
+        workdir: An empty directory.
+        main_branch: Name of the initial branch.
+    """
     git(workdir, "init", "--quiet", f"--initial-branch={main_branch}")
     git(workdir, "config", "user.name", "pr-loop e2e fixture")
     git(workdir, "config", "user.email", "pr-loop-e2e@users.noreply.github.com")
     git(workdir, "config", "commit.gpgsign", "false")
 
 
+class _FixtureApplier:
+    """Applies fixture operations in order against one workdir and GitHub backend."""
+
+    def __init__(
+        self,
+        workdir: Path,
+        github: GitHub,
+        state: FixtureState,
+        repo: str,
+        identities: dict[str, str],
+        pr_url_for: Callable[[int], str],
+    ) -> None:
+        self.workdir = workdir
+        self.github = github
+        self.state = state
+        self.repo = repo
+        self.identities = identities
+        self.pr_url_for = pr_url_for
+        self.created: set[str] = set()
+
+    def apply(self, op: JsonObject) -> None:
+        ctx = self.state.context(self.repo, self.identities)
+        handlers = {
+            "branch": self._branch,
+            "commit": self._commit,
+            "push": self._push,
+            "open_pr": self._open_pr,
+            "review": self._review,
+            "wait_checks": self._wait_checks,
+        }
+        handlers[op["op"]](op, ctx)
+
+    def _branch(self, op: JsonObject, _ctx: JsonObject) -> None:
+        source = self.state.branches[op["from"]]
+        git(self.workdir, "branch", self.state.branches[op["name"]], source)
+        self.created.add(op["name"])
+
+    def _commit(self, op: JsonObject, ctx: JsonObject) -> None:
+        branch = self.state.branches[op["branch"]]
+        if op["branch"] == "main" and "main" not in self.created:
+            self.created.add("main")  # the unborn initial branch
+        else:
+            git(self.workdir, "checkout", "--quiet", branch)
+        for name, content in op["files"].items():
+            if content is None:
+                git(self.workdir, "rm", "--quiet", "--", name)
+                continue
+            target = self.workdir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(resolve(content, ctx), encoding="utf-8")
+            git(self.workdir, "add", "--", name)
+        git(self.workdir, "commit", "--quiet", "-m", resolve(op["message"], ctx))
+        self.state.fixture[op["record"]] = git(self.workdir, "rev-parse", "HEAD")
+
+    def _push(self, op: JsonObject, _ctx: JsonObject) -> None:
+        self.github.push(self.workdir, [f"refs/heads/{self.state.branches[b]}" for b in op["branches"]])
+
+    def _open_pr(self, op: JsonObject, ctx: JsonObject) -> None:
+        number = self.github.open_pr(
+            self.state.branches[op["head"]],
+            self.state.branches[op["base"]],
+            resolve(op["title"], ctx),
+            resolve(op.get("body", ""), ctx),
+        )
+        self.state.prs[op["alias"]] = number
+        self.state.pr_url[op["alias"]] = self.pr_url_for(number)
+
+    def _review(self, op: JsonObject, ctx: JsonObject) -> None:
+        review_id = self.github.review(
+            op["identity"],
+            self.state.prs[op["pr"]],
+            resolve(op["commit"], ctx),
+            op["event"],
+            resolve(op["body"], ctx),
+            resolve(op.get("comments", []), ctx),
+        )
+        if "record" in op:
+            self.state.fixture[op["record"]] = review_id
+
+    def _wait_checks(self, op: JsonObject, ctx: JsonObject) -> None:
+        self.github.wait_checks(resolve(op["commit"], ctx), op["conclusion"], op.get("timeout_seconds", 900))
+
+
 def apply_fixture(
-    scenario: dict[str, Any],
+    scenario: JsonObject,
     workdir: Path,
     github: GitHub,
     state: FixtureState,
     repo: str,
     identities: dict[str, str],
-    pr_url_for: Any,
+    pr_url_for: Callable[[int], str],
 ) -> None:
-    """Apply fixture operations in order, recording SHAs, PR numbers, and review IDs."""
-    created: set[str] = set()
+    """Apply fixture operations in order, recording SHAs, PR numbers, and review IDs.
+
+    Args:
+        scenario: The scenario definition.
+        workdir: The initialized scratch repository.
+        github: The GitHub backend (live or dry-run).
+        state: Receives the recorded values.
+        repo: The ``OWNER/NAME`` the fixture targets.
+        identities: Logins by identity name.
+        pr_url_for: Builds a PR URL from its number.
+    """
+    applier = _FixtureApplier(workdir, github, state, repo, identities, pr_url_for)
     for op in scenario["fixture"]:
-        ctx = state.context(repo, identities)
-        kind = op["op"]
-        if kind == "branch":
-            source = state.branches[op["from"]]
-            git(workdir, "branch", state.branches[op["name"]], source)
-            created.add(op["name"])
-        elif kind == "commit":
-            branch = state.branches[op["branch"]]
-            if op["branch"] == "main" and "main" not in created:
-                created.add("main")  # the unborn initial branch
-            else:
-                git(workdir, "checkout", "--quiet", branch)
-            for name, content in op["files"].items():
-                target = workdir / name
-                if content is None:
-                    git(workdir, "rm", "--quiet", "--", name)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(resolve(content, ctx), encoding="utf-8")
-                git(workdir, "add", "--", name)
-            git(workdir, "commit", "--quiet", "-m", resolve(op["message"], ctx))
-            state.fixture[op["record"]] = git(workdir, "rev-parse", "HEAD")
-        elif kind == "push":
-            github.push(workdir, [f"refs/heads/{state.branches[b]}" for b in op["branches"]])
-        elif kind == "open_pr":
-            number = github.open_pr(
-                state.branches[op["head"]],
-                state.branches[op["base"]],
-                resolve(op["title"], ctx),
-                resolve(op.get("body", ""), ctx),
-            )
-            state.prs[op["alias"]] = number
-            state.pr_url[op["alias"]] = pr_url_for(number)
-        elif kind == "review":
-            review_id = github.review(
-                op["identity"],
-                state.prs[op["pr"]],
-                resolve(op["commit"], ctx),
-                op["event"],
-                resolve(op["body"], ctx),
-                resolve(op.get("comments", []), ctx),
-            )
-            if "record" in op:
-                state.fixture[op["record"]] = review_id
-        elif kind == "wait_checks":
-            github.wait_checks(resolve(op["commit"], ctx), op["conclusion"], op.get("timeout_seconds", 900))
+        applier.apply(op)
 
 
 class DryRunGitHub:
     """Records the GitHub calls a live run would make, without network access."""
 
     def __init__(self) -> None:
+        """Start with no recorded calls."""
         self.calls: list[str] = []
         self._next_pr = 1
         self._next_review = 1000
 
     def push(self, workdir: Path, refspecs: list[str]) -> None:
+        """Record a push of each refspec with its resolved SHA."""
         for refspec in refspecs:
             sha = git(workdir, "rev-parse", refspec)
             self.calls.append(f"git push {refspec} ({sha[:12]})")
 
     def open_pr(self, head: str, base: str, title: str, body: str) -> int:
+        """Record a PR creation.
+
+        Returns:
+            A sequential PR number.
+        """
+        del title, body  # not part of the recorded call
         number, self._next_pr = self._next_pr, self._next_pr + 1
         self.calls.append(f"POST pulls head={head} base={base} -> #{number}")
         return number
 
     def review(
-        self, identity: str, number: int, commit: str, event: str, body: str, comments: list[dict[str, Any]]
+        self,
+        identity: str,
+        number: int,
+        commit: str,
+        event: str,
+        body: str,
+        comments: list[JsonObject],
     ) -> int:
+        """Record a review submission.
+
+        Returns:
+            A sequential review ID.
+        """
+        del body  # not part of the recorded call
         review_id, self._next_review = self._next_review, self._next_review + 1
         self.calls.append(
             f"POST pulls/{number}/reviews as {identity} event={event} commit={commit[:12]} "
@@ -291,4 +510,5 @@ class DryRunGitHub:
         return review_id
 
     def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None:
+        """Record the wait for check runs."""
         self.calls.append(f"wait for check runs on {commit[:12]} to complete with {conclusion} (<= {timeout_seconds}s)")

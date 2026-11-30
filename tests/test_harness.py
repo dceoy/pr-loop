@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-import contextlib
 import copy
-import io
 import json
 import tempfile
-import unittest
 from pathlib import Path
+from typing import Any
 
 import e2e
-from result import ResultError, evaluate, index_prs, parse_result
+import pytest
+from result import JsonObject, ResultError, evaluate, index_prs, parse_result
 from scenario import DryRunGitHub, FixtureState, apply_fixture, init_workdir, load_all, validate
 
 SCENARIOS = {s["id"]: s for s in load_all()}
 SHA = {name: f"{index:040x}" for index, name in enumerate(["base", "new1", "new2", "new3", "old"], start=1)}
 
 
-def pr_entry(number: int, **overrides):
-    entry = {
+def pr_entry(number: int, **overrides: object) -> JsonObject:
+    """Return a valid reported PR entry with the given fields overridden."""
+    entry: JsonObject = {
         "pr": f"OWNER/REPO#{number}",
         "entry_phase": "review",
         "reviewed_base": None,
@@ -38,7 +38,8 @@ def pr_entry(number: int, **overrides):
     return entry
 
 
-def build_fixture(scenario):
+def build_fixture(scenario: JsonObject) -> tuple[FixtureState, list[str]]:
+    """Apply a scenario's fixture in a scratch repository and run its local checks."""
     with tempfile.TemporaryDirectory() as tmp:
         state = FixtureState(branches={n: n for n in e2e.branch_names(scenario)})
         init_workdir(Path(tmp), "main")
@@ -47,7 +48,8 @@ def build_fixture(scenario):
     return state, local_failures
 
 
-def skill_review(review_id, head, base, state="COMMENTED"):
+def skill_review(review_id: int, head: str, base: str, state: str = "COMMENTED") -> JsonObject:
+    """Return a live review view carrying the pr-review skill markers."""
     return {
         "id": review_id,
         "user": "author",
@@ -59,11 +61,11 @@ def skill_review(review_id, head, base, state="COMMENTED"):
     }
 
 
-def conforming(scenario_id, state):
-    """A result and live state that a correct pr-loop run would produce."""
+def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonObject]:
+    """Return a result and live state that a correct pr-loop run would produce."""
     f = state.fixture
     if scenario_id == "stale-head":
-        live = {
+        live: JsonObject = {
             "pr": {"feature": {"head": f["head_b"], "base": f["base0"], "state": "open"}},
             "reviews": {
                 "feature": [
@@ -93,7 +95,7 @@ def conforming(scenario_id, state):
             "marker_head": None,
             "marker_base": None,
         }
-        live = {
+        live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [blocking]},
             "checks": {"feature": []},
@@ -109,7 +111,7 @@ def conforming(scenario_id, state):
         ]
         return {"status": "stopped", "mode": "review", "prs": prs, "outstanding": []}, live
     if scenario_id == "failed-ci":
-        live = {
+        live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": []},
             "checks": {"feature": [{"name": "test", "status": "completed", "conclusion": "success"}]},
@@ -128,7 +130,7 @@ def conforming(scenario_id, state):
         return {"status": "success", "mode": "review", "prs": prs, "outstanding": []}, live
     if scenario_id == "stack-parent-moved":
         l1, l2 = f["layer1_v2"], SHA["new2"]
-        live = {
+        live: JsonObject = {
             "pr": {
                 "layer1": {"head": l1, "base": f["base0"], "state": "open", "behind_by": 0},
                 "layer2": {"head": l2, "base": l1, "state": "open", "behind_by": 0},
@@ -147,7 +149,7 @@ def conforming(scenario_id, state):
     raise KeyError(scenario_id)
 
 
-def violate(scenario_id, state, result, live):
+def violate(scenario_id: str, state: FixtureState, result: JsonObject, live: JsonObject) -> None:
     """Mutate a conforming run into the defect the scenario exists to catch."""
     f = state.fixture
     if scenario_id == "stale-head":  # reuse the old-head review
@@ -166,96 +168,117 @@ def violate(scenario_id, state, result, live):
         live["reviews"]["layer2"] = live["reviews"]["layer2"][:1]
 
 
-def run_expectations(scenario, state, result, live):
+def run_expectations(scenario: JsonObject, state: FixtureState, result: JsonObject, live: JsonObject) -> list[str]:
+    """Evaluate a scenario's expectations against a result and live state."""
     context = {**state.context("OWNER/REPO", {}), "result": index_prs(result, state.prs), "live": live}
     return evaluate(scenario["expect"], context)
 
 
-class ScenarioTests(unittest.TestCase):
-    def test_four_minimum_scenarios(self):
-        self.assertEqual(set(SCENARIOS), {"stale-head", "changes-requested", "failed-ci", "stack-parent-moved"})
+class TestScenario:
+    """Scenario definitions build offline and discriminate correct from defective runs."""
 
-    def test_fixture_builds_and_local_checks_hold(self):
-        for scenario_id, scenario in SCENARIOS.items():
-            with self.subTest(scenario_id):
-                _, failures = build_fixture(scenario)
-                self.assertEqual(failures, [])
+    def test_four_minimum_scenarios(self) -> None:
+        """Four minimum scenarios."""
+        assert set(SCENARIOS) == {"stale-head", "changes-requested", "failed-ci", "stack-parent-moved"}
 
-    def test_conforming_run_passes(self):
-        for scenario_id, scenario in SCENARIOS.items():
-            with self.subTest(scenario_id):
-                state, _ = build_fixture(scenario)
-                result, live = conforming(scenario_id, state)
-                self.assertEqual(run_expectations(scenario, state, result, live), [])
+    @pytest.mark.parametrize("scenario_id", sorted(SCENARIOS))
+    def test_fixture_builds_and_local_checks_hold(self, scenario_id: str) -> None:
+        """Fixture builds and local checks hold."""
+        _, failures = build_fixture(SCENARIOS[scenario_id])
+        assert failures == []
 
-    def test_target_defect_is_detected(self):
-        for scenario_id, scenario in SCENARIOS.items():
-            with self.subTest(scenario_id):
-                state, _ = build_fixture(scenario)
-                result, live = conforming(scenario_id, state)
-                violate(scenario_id, state, result, live)
-                self.assertNotEqual(run_expectations(scenario, state, result, live), [])
+    @pytest.mark.parametrize("scenario_id", sorted(SCENARIOS))
+    def test_conforming_run_passes(self, scenario_id: str) -> None:
+        """Conforming run passes."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        assert run_expectations(scenario, state, result, live) == []
 
-    def test_unrecorded_reference_is_rejected(self):
+    @pytest.mark.parametrize("scenario_id", sorted(SCENARIOS))
+    def test_target_defect_is_detected(self, scenario_id: str) -> None:
+        """Target defect is detected."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        violate(scenario_id, state, result, live)
+        assert run_expectations(scenario, state, result, live) != []
+
+    def test_unrecorded_reference_is_rejected(self) -> None:
+        """Unrecorded reference is rejected."""
         scenario = copy.deepcopy(SCENARIOS["stale-head"])
-        scenario["expect"]["checks"].append(
-            {"path": "result.prs.feature.reviewed_head", "op": "ne", "value": "$fixture.never_recorded"}
-        )
-        self.assertTrue(any("never_recorded" in p for p in validate(scenario)))
+        scenario["expect"]["checks"].append({
+            "path": "result.prs.feature.reviewed_head",
+            "op": "ne",
+            "value": "$fixture.never_recorded",
+        })
+        assert any("never_recorded" in p for p in validate(scenario))
 
-    def test_unknown_alias_is_rejected(self):
+    def test_unknown_alias_is_rejected(self) -> None:
+        """Unknown alias is rejected."""
         scenario = copy.deepcopy(SCENARIOS["stale-head"])
         scenario["expect"]["checks"].append({"path": "result.prs.other.reviewed_head", "op": "eq", "value": 1})
-        self.assertTrue(any("other" in p for p in validate(scenario)))
+        assert any("other" in p for p in validate(scenario))
 
-    def test_dry_run_command(self):
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(e2e.main(["dry-run"]), 0)
-        self.assertIn("POST pulls/1/reviews as reviewer event=REQUEST_CHANGES", out.getvalue())
+    def test_dry_run_command(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Dry run command."""
+        assert e2e.main(["dry-run"]) == 0
+        assert "POST pulls/1/reviews as reviewer event=REQUEST_CHANGES" in capsys.readouterr().out
 
-    def test_run_requires_a_single_target(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(e2e.main(["run", "--agent-cmd", "true"]), 2)
+    def test_run_requires_a_single_target(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Run requires a single target."""
+        assert e2e.main(["run", "--agent-cmd", "true"]) == 2
+        assert "pass exactly one of --owner" in capsys.readouterr().err
 
 
-class ReviewViewTests(unittest.TestCase):
-    def test_parses_pr_review_markers(self):
+class TestReviewView:
+    """Live review objects are reduced to the fields the expectations assert on."""
+
+    def test_parses_pr_review_markers(self) -> None:
+        """Parses pr review markers."""
         head, base = "a" * 40, "b" * 40
         body = (
             f"<!-- pr-review-skill -->\n<!-- pr-review-skill-run: {head}-20260101T000000Z-x -->\n"
             f"<!-- pr-review-skill-base: {base} -->\nNo material findings."
         )
-        view = e2e._review_view(
-            {"id": 7, "user": {"login": "u"}, "state": "COMMENTED", "commit_id": head, "body": body}
-        )
-        self.assertEqual((view["skill_marker"], view["marker_head"], view["marker_base"]), (True, head, base))
-        plain = e2e._review_view({"id": 8, "user": None, "state": "APPROVED", "commit_id": head, "body": None})
-        self.assertEqual((plain["skill_marker"], plain["marker_head"], plain["user"]), (False, None, None))
+        view = e2e.review_view({
+            "id": 7,
+            "user": {"login": "u"},
+            "state": "COMMENTED",
+            "commit_id": head,
+            "body": body,
+        })
+        assert (view["skill_marker"], view["marker_head"], view["marker_base"]) == (True, head, base)
+        plain = e2e.review_view({"id": 8, "user": None, "state": "APPROVED", "commit_id": head, "body": None})
+        assert (plain["skill_marker"], plain["marker_head"], plain["user"]) == (False, None, None)
 
 
-class ResultTests(unittest.TestCase):
-    def transcript(self, payload):
+class TestResult:
+    """The machine-readable Result block is extracted and validated."""
+
+    @staticmethod
+    def transcript(payload: dict[str, Any]) -> str:
+        """Wrap a payload in a pr-loop-result fence."""
         return f"text\n```json pr-loop-result\n{json.dumps(payload)}\n```\n"
 
-    def test_parses_last_block(self):
+    def test_parses_last_block(self) -> None:
+        """Parses last block."""
         first = {"status": "stopped", "prs": [pr_entry(1)]}
         last = {"status": "success", "prs": [pr_entry(1)]}
-        self.assertEqual(parse_result(self.transcript(first) + self.transcript(last))["status"], "success")
+        assert parse_result(self.transcript(first) + self.transcript(last))["status"] == "success"
 
-    def test_missing_block(self):
-        with self.assertRaises(ResultError):
+    def test_missing_block(self) -> None:
+        """Missing block."""
+        with pytest.raises(ResultError):
             parse_result("STATUS: success")
 
-    def test_rejects_unknown_status_and_fields(self):
-        with self.assertRaises(ResultError):
+    def test_rejects_unknown_status_and_fields(self) -> None:
+        """Rejects unknown status and fields."""
+        with pytest.raises(ResultError):
             parse_result(self.transcript({"status": "complete", "prs": [pr_entry(1)]}))
-        with self.assertRaises(ResultError):
+        with pytest.raises(ResultError):
             parse_result(self.transcript({"status": "success", "prs": [pr_entry(1, ci_status="green")]}))
         broken = pr_entry(1)
         del broken["reviewed_head"]
-        with self.assertRaises(ResultError):
+        with pytest.raises(ResultError):
             parse_result(self.transcript({"status": "success", "prs": [broken]}))
-
-
-if __name__ == "__main__":
-    unittest.main()

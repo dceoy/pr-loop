@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import operator
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# JSON-shaped values are dynamic by nature; the aliases name the intent at each use.
+JsonValue = Any
+JsonObject = dict[str, JsonValue]
 
 RESULT_INFO_STRING = "json pr-loop-result"
 STATUSES = ("success", "stopped", "unsupported")
-PR_FIELDS = {
+PR_FIELDS: dict[str, type[Any] | tuple[type[Any], ...]] = {
     "pr": str,
     "entry_phase": str,
     "reviewed_base": (str, type(None)),
@@ -56,50 +64,89 @@ _REF_RE = re.compile(r"\$\{([^}]+)\}")
 
 
 class ResultError(ValueError):
-    pass
+    """The agent output does not contain a valid pr-loop Result."""
 
 
-def parse_result(transcript: str) -> dict[str, Any]:
-    """Return the last pr-loop-result block in an agent transcript, validated."""
+def parse_result(transcript: str) -> JsonObject:
+    """Return the last pr-loop-result block in an agent transcript, validated.
+
+    Args:
+        transcript: The full agent output.
+
+    Returns:
+        The decoded Result object.
+
+    Raises:
+        ResultError: If there is no block, it is not JSON, or it fails validation.
+    """
     blocks = _FENCE_RE.findall(transcript)
     if not blocks:
-        raise ResultError(f"no ```{RESULT_INFO_STRING} block in the agent output")
+        msg = f"no ```{RESULT_INFO_STRING} block in the agent output"
+        raise ResultError(msg)
     try:
         result = json.loads(blocks[-1])
     except json.JSONDecodeError as exc:
-        raise ResultError(f"result block is not valid JSON: {exc}") from exc
+        msg = f"result block is not valid JSON: {exc}"
+        raise ResultError(msg) from exc
     validate_result(result)
-    return result
+    return cast("JsonObject", result)
 
 
-def validate_result(result: Any) -> None:
+def _pr_problems(index: int, pr: object) -> list[str]:
+    """Return the problems with one entry of the reported ``prs`` list."""
+    if not isinstance(pr, dict):
+        return [f"prs[{index}] must be an object"]
+    entry = cast("JsonObject", pr)
     problems: list[str] = []
+    for key, kind in PR_FIELDS.items():
+        if key not in entry:
+            problems.append(f"prs[{index}].{key} is missing")
+        elif not isinstance(entry[key], kind) or (isinstance(entry[key], bool) and kind is int):
+            problems.append(f"prs[{index}].{key} has type {type(entry[key]).__name__}")
+    if entry.get("ci_status") not in CI_STATUS:
+        problems.append(f"prs[{index}].ci_status {entry.get('ci_status')!r} not in {CI_STATUS}")
+    if entry.get("ci_remediation") not in CI_REMEDIATION:
+        problems.append(f"prs[{index}].ci_remediation {entry.get('ci_remediation')!r} not in {CI_REMEDIATION}")
+    return problems
+
+
+def validate_result(result: object) -> None:
+    """Check the shape of a decoded Result.
+
+    Args:
+        result: The decoded JSON value.
+
+    Raises:
+        ResultError: If the value does not match the Result contract.
+    """
     if not isinstance(result, dict):
-        raise ResultError("result must be a JSON object")
-    if result.get("status") not in STATUSES:
-        problems.append(f"status {result.get('status')!r} not in {STATUSES}")
-    if not isinstance(result.get("prs"), list):
+        msg = "result must be a JSON object"
+        raise ResultError(msg)
+    data = cast("JsonObject", result)
+    problems: list[str] = []
+    if data.get("status") not in STATUSES:
+        problems.append(f"status {data.get('status')!r} not in {STATUSES}")
+    prs = data.get("prs")
+    if not isinstance(prs, list):
         problems.append("prs must be a list")
-    for index, pr in enumerate(result.get("prs") or []):
-        if not isinstance(pr, dict):
-            problems.append(f"prs[{index}] must be an object")
-            continue
-        for key, kind in PR_FIELDS.items():
-            if key not in pr:
-                problems.append(f"prs[{index}].{key} is missing")
-            elif not isinstance(pr[key], kind) or isinstance(pr[key], bool) and kind is int:
-                problems.append(f"prs[{index}].{key} has type {type(pr[key]).__name__}")
-        if pr.get("ci_status") not in CI_STATUS:
-            problems.append(f"prs[{index}].ci_status {pr.get('ci_status')!r} not in {CI_STATUS}")
-        if pr.get("ci_remediation") not in CI_REMEDIATION:
-            problems.append(f"prs[{index}].ci_remediation {pr.get('ci_remediation')!r} not in {CI_REMEDIATION}")
+    else:
+        for index, pr in enumerate(cast("list[object]", prs)):
+            problems.extend(_pr_problems(index, pr))
     if problems:
         raise ResultError("; ".join(problems))
 
 
-def index_prs(result: dict[str, Any], numbers: dict[str, int]) -> dict[str, Any]:
-    """Key the reported PR entries by fixture alias using the created PR numbers."""
-    by_number: dict[int, dict[str, Any]] = {}
+def index_prs(result: JsonObject, numbers: dict[str, int]) -> JsonObject:
+    """Key the reported PR entries by fixture alias using the created PR numbers.
+
+    Args:
+        result: The validated Result.
+        numbers: PR numbers by fixture alias.
+
+    Returns:
+        A copy of the Result whose ``prs`` maps each alias to its entry, or ``None``.
+    """
+    by_number: dict[int, JsonObject] = {}
     for pr in result.get("prs", []):
         match = re.search(r"#(\d+)$", str(pr.get("pr", "")))
         if match:
@@ -109,71 +156,108 @@ def index_prs(result: dict[str, Any], numbers: dict[str, int]) -> dict[str, Any]
     return indexed
 
 
-def lookup(context: dict[str, Any], path: str) -> Any:
-    node: Any = context
+def lookup(context: JsonObject, path: str) -> JsonValue:
+    """Return the value at a dotted path inside the context.
+
+    Args:
+        context: Nested dicts and lists.
+        path: Dotted path; list items are addressed by index.
+
+    Returns:
+        The referenced value.
+
+    Raises:
+        KeyError: If any part of the path does not exist.
+    """
+    node: JsonValue = context
     for part in path.split("."):
         if isinstance(node, dict) and part in node:
-            node = node[part]
-        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-            node = node[int(part)]
+            node = cast("JsonObject", node)[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(cast("list[Any]", node)):
+            node = cast("list[Any]", node)[int(part)]
         else:
             raise KeyError(path)
     return node
 
 
-def resolve(value: Any, context: dict[str, Any]) -> Any:
-    """Replace "$path" values and "${path}" interpolations from the context."""
+def resolve(value: JsonValue, context: JsonObject) -> JsonValue:
+    """Replace "$path" values and "${path}" interpolations from the context.
+
+    Args:
+        value: A JSON value that may contain references.
+        context: The values the references point at.
+
+    Returns:
+        The value with every reference substituted.
+    """
     if isinstance(value, str):
         if value.startswith("$") and not value.startswith("${"):
             return lookup(context, value[1:])
         return _REF_RE.sub(lambda m: str(lookup(context, m.group(1))), value)
     if isinstance(value, list):
-        return [resolve(item, context) for item in value]
+        return [resolve(item, context) for item in cast("list[Any]", value)]
     if isinstance(value, dict):
-        return {key: resolve(item, context) for key, item in value.items()}
+        return {key: resolve(item, context) for key, item in cast("JsonObject", value).items()}
     return value
 
 
-def _matches(item: Any, where: dict[str, Any]) -> bool:
+def _matches(item: object, where: JsonObject) -> bool:
     if not isinstance(item, dict):
         return False
+    data = cast("JsonObject", item)
     for key, expected in where.items():
-        actual = item.get(key)
-        if isinstance(expected, dict) and set(expected) == {"ne"}:
-            if actual == expected["ne"]:
+        actual = data.get(key)
+        if isinstance(expected, dict) and set(cast("JsonObject", expected)) == {"ne"}:
+            if actual == cast("JsonObject", expected)["ne"]:
                 return False
         elif actual != expected:
             return False
     return True
 
 
-def _compare(op: str, actual: Any, expected: Any) -> bool:
-    if op == "eq":
-        return actual == expected
-    if op == "ne":
-        return actual != expected
-    if op == "in":
-        return actual in expected
-    if op == "not_in":
-        return actual not in expected
-    if op == "contains":
-        return expected in actual
-    if op == "gte":
-        return actual is not None and actual >= expected
-    if op == "lte":
-        return actual is not None and actual <= expected
-    if op == "any":
-        return any(_matches(item, expected) for item in actual or [])
-    if op == "none":
-        return not any(_matches(item, expected) for item in actual or [])
-    raise ValueError(f"unknown op {op!r}")
+def _any_match(actual: JsonValue, where: JsonObject) -> bool:
+    return any(_matches(item, where) for item in cast("list[JsonValue]", actual or []))
 
 
-OPS = ("eq", "ne", "in", "not_in", "contains", "gte", "lte", "any", "none")
+_COMPARATORS: dict[str, Callable[[JsonValue, JsonValue], bool]] = {
+    "eq": operator.eq,
+    "ne": operator.ne,
+    "in": lambda actual, expected: actual in expected,
+    "not_in": lambda actual, expected: actual not in expected,
+    "contains": operator.contains,
+    "gte": lambda actual, expected: actual is not None and actual >= expected,
+    "lte": lambda actual, expected: actual is not None and actual <= expected,
+    "any": _any_match,
+    "none": lambda actual, expected: not _any_match(actual, expected),
+}
+OPS = tuple(_COMPARATORS)
 
 
-def evaluate(expect: dict[str, Any], context: dict[str, Any]) -> list[str]:
-    """Return failed expectations; an empty list means the scenario passed."""
+def compare(op: str, actual: object, expected: object) -> bool:
+    """Apply a scenario comparison operator.
+
+    Returns:
+        Whether the expectation holds.
+
+    Raises:
+        ValueError: If the operator is not one of ``OPS``.
+    """
+    if op not in _COMPARATORS:
+        msg = f"unknown op {op!r}"
+        raise ValueError(msg)
+    return _COMPARATORS[op](actual, expected)
+
+
+def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
+    """Return failed expectations; an empty list means the scenario passed.
+
+    Args:
+        expect: The scenario's ``expect`` block.
+        context: Fixture values, the indexed Result, and the live state.
+
+    Returns:
+        One message per failed expectation.
+    """
     failures: list[str] = []
     status = context["result"].get("status")
     if status not in expect["status"]:
@@ -190,6 +274,6 @@ def evaluate(expect: dict[str, Any], context: dict[str, Any]) -> list[str]:
         except KeyError as exc:
             failures.append(f"{label}: reference {exc.args[0]} is missing")
             continue
-        if not _compare(check["op"], actual, expected):
+        if not compare(check["op"], actual, expected):
             failures.append(f"{label}: {check['path']} {check['op']} {expected!r} failed (actual {actual!r})")
     return failures
