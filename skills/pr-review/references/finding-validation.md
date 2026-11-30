@@ -44,4 +44,12 @@ For correctness/reliability findings that a focused failing test or repro comman
 
 Merge candidate findings sharing one changed root cause; keep distinct independently reachable failures. Rank impact (`critical`, `high`, `medium`, `low`), not confidence; normally suppress `low`.
 
+## High-severity evidence
+
+A `critical` or `high` finding is published at that severity only with `executed` evidence: a repro command, a failing test, or equivalent run output obtained under the reproduction rules above.
+
+- Without it, whether because no secret-less isolated runtime exists, the failure is not cheaply reproducible, or the run did not complete, downgrade the finding to `medium` before publication instead of blocking it. The downgraded finding stays publishable under the normal gates and may state the higher impact it would carry if demonstrated.
+- The gate applies only to `critical` and `high`; `medium` and `low` findings need no executable evidence, and no evidence level ever raises severity.
+- Never satisfy the gate by executing outside the isolation rules, such as against live systems or in a runtime holding publication credentials.
+
 A publishable finding must arise from changed behavior, survive counterevidence, have credible impact and a proportional fix, map accurately to the diff if inline, and not repeat already-addressed feedback. Publish only findings strong enough to interrupt the author.
