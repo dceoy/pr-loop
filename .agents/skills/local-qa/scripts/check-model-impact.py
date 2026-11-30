@@ -11,7 +11,8 @@ updated:
     Model-Impact: none — <concrete reason the other side is unaffected>
 
 The description must contain exactly one such line outside code examples
-(fenced or indented code blocks) and HTML comments.
+(fenced or indented code blocks) and HTML comments. A fence opened inside a
+list item or blockquote ends with that container, as in CommonMark.
 
 Inputs:
     --base SHA --head SHA   compute changed files with `git diff base...head`
@@ -42,14 +43,14 @@ PROSE_PATTERNS = (
 MODEL_PATTERNS = ("spec/*",)
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-# Blockquote markers, each optionally followed by one space.
-QUOTE_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ ]?)*")
-# A fence opener at any indentation (list items may indent fences), also
-# directly after one or more list markers ("- ```", "1. ~~~", "- 1. ```").
-FENCE_OPEN_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*(`{3,}|~{3,})")
-# A closing fence carries no list marker: a list marker starts a new item,
-# which may open another fence, so the code example is not over.
-FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+# Container markers, matched against a line whose tabs are expanded: one
+# blockquote marker (with its optional space), or one list-item marker
+# followed by a space or the end of the line.
+QUOTE_MARKER_RE = re.compile(r"[ ]{0,3}>[ ]?")
+LIST_MARKER_RE = re.compile(r"[ ]{0,3}(?:[-*+]|[0-9]{1,9}[.)])(?=[ ]|$)")
+# Fences, matched against the rest of a line after its containers.
+FENCE_OPEN_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})")
+FENCE_CLOSE_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})[ ]*$")
 # A declaration line: at most 3 spaces of indentation (4 make it code), an
 # optional list marker, then the key.
 DECL_LINE_RE = re.compile(r"^[ ]{0,3}(?:[-*+][ \t]+)?Model-Impact:[ \t]*(.*?)[ \t]*$")
@@ -57,9 +58,6 @@ DECL_LINE_RE = re.compile(r"^[ ]{0,3}(?:[-*+][ \t]+)?Model-Impact:[ \t]*(.*?)[ \
 # followed by another "-", so "none --" cannot backtrack to "-" and accept
 # the second "-" as its reason. The reason is checked separately.
 DECL_RE = re.compile(r"^(updated|none)[ \t]*(—|–|--|-)(?!-)[ \t]*(.*?)[ \t]*$")
-# A reason needs at least one letter or digit (any script); punctuation
-# alone, such as a stray dash, is not an explanation.
-REASON_RE = re.compile(r"\w")
 MAPPING_RE = re.compile(r"^(.*\S)[ \t]*↔[ \t]*(\S.*)$")
 ANGLE_RE = re.compile(r"<([^<>]*)>")
 # The placeholders of the documented templates (this docstring, USAGE, and
@@ -83,32 +81,105 @@ def matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatchcase(path, pattern) for pattern in patterns)
 
 
+# A container is ("quote", 0) or ("item", content indent of a list item).
+Container = tuple[str, int]
+
+
+def continue_container(line: str, container: Container) -> str | None:
+    """Return the rest of the line inside an open container, or None."""
+    kind, indent = container
+    if kind == "quote":
+        marker = QUOTE_MARKER_RE.match(line)
+        return line[marker.end() :] if marker else None
+    if not line.strip():
+        return ""
+    if len(line) - len(line.lstrip(" ")) >= indent:
+        return line[indent:]
+    return None
+
+
+def open_container(line: str) -> tuple[Container, str] | None:
+    """Return a container started at the beginning of the line and its rest."""
+    marker = QUOTE_MARKER_RE.match(line)
+    if marker:
+        return ("quote", 0), line[marker.end() :]
+    marker = LIST_MARKER_RE.match(line)
+    if not marker:
+        return None
+    end = marker.end()
+    after = line[end:]
+    spaces = len(after) - len(after.lstrip(" "))
+    if not after.strip():
+        return ("item", end + 1), ""
+    if spaces > 4:
+        # The item's content is indented code; its indent is marker + 1.
+        return ("item", end + 1), line[end + 1 :]
+    return ("item", end + spaces), line[end + spaces :]
+
+
+def starts_block(rest: str) -> bool:
+    return open_container(rest) is not None or FENCE_OPEN_RE.match(rest) is not None
+
+
 def prose_lines(body: str) -> list[str]:
     """Return the body lines that are not HTML comments or code examples.
 
-    Fenced blocks are skipped at any indentation, including fences opened on
-    a list item's marker line ("- ```"), and indented code blocks
-    (4+ spaces or a tab, also inside blockquotes) are skipped line by line.
-    Skipping more than CommonMark would is deliberate: a declaration is only
-    accepted from plain body text.
+    Blockquotes and list items are tracked as CommonMark containers. A fence
+    belongs to the containers open on its opening line: only a line that
+    continues all of them (the same blockquote depth, and at least the list
+    item's content indent) stays in the code example, and only such a line
+    may close it. Any other line ends the containers and so the fence, as in
+    CommonMark, where fenced code has no lazy continuation; a fence that is
+    not inside a container runs to the end of the body. Indented code (4+
+    columns past the containers) is skipped line by line, even where
+    CommonMark would read it as a paragraph continuation: a declaration is
+    only accepted from plain body text.
     """
     text = HTML_COMMENT_RE.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
     lines: list[str] = []
+    containers: list[Container] = []
     fence: str | None = None
+    paragraph = False
     for raw in text.split("\n"):
-        line = raw[QUOTE_PREFIX_RE.match(raw).end() :]
+        rest = raw.expandtabs(4)
+        matched = 0
+        for container in containers:
+            inner = continue_container(rest, container)
+            if inner is None:
+                break
+            rest = inner
+            matched += 1
         if fence is not None:
-            closer = FENCE_CLOSE_RE.match(line)
-            if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
-                fence = None
+            if matched == len(containers):
+                closer = FENCE_CLOSE_RE.match(rest)
+                if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
+                    fence = None
+                continue
+            # The fence's container ended, which closes the fence too.
+            fence = None
+            paragraph = False
+        elif matched < len(containers) and paragraph and rest.strip() and not starts_block(rest):
+            # A lazy paragraph continuation line: the containers stay open.
+            if not rest.startswith("    "):
+                lines.append(rest)
             continue
-        opener = FENCE_OPEN_RE.match(line)
+        del containers[matched:]
+        while (opened := open_container(rest)) is not None:
+            container, rest = opened
+            containers.append(container)
+            paragraph = False
+        if not rest.strip():
+            paragraph = False
+            continue
+        opener = FENCE_OPEN_RE.match(rest)
         if opener:
             fence = opener.group(1)
+            paragraph = False
             continue
-        if line.startswith(("    ", "\t")):
+        if rest.startswith("    "):
             continue
-        lines.append(line)
+        lines.append(rest)
+        paragraph = True
     return lines
 
 
@@ -120,10 +191,16 @@ def normalize_placeholder(inner: str) -> str:
     return re.sub(r"\s*/\s*", "/", re.sub(r"\s+", " ", inner.strip().lower()))
 
 
+def has_explanation(reason: str) -> bool:
+    # At least one letter or digit in any script. Not \w, which also matches
+    # "_": punctuation alone ("-", "___") is not an explanation.
+    return any(char.isalnum() for char in reason)
+
+
 def validate(value: str) -> str | None:
     """Return an error message for one declaration value, or None if valid."""
     decl = DECL_RE.match(value.replace("<->", "↔"))
-    if not decl or not REASON_RE.search(decl.group(3)):
+    if not decl or not has_explanation(decl.group(3)):
         return "expected 'updated — …' or 'none — …' followed by a non-empty explanation"
     kind, detail = decl.group(1), decl.group(3)
     for inner in ANGLE_RE.findall(detail):
@@ -211,6 +288,34 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         f"1. ~~~\n   {TEMPLATE_UPDATED}\n   ~~~\n\n{VALID_NONE}\n",
         0,
     ),
+    # A list item or blockquote that ends closes the fence opened inside it.
+    (
+        "valid after a list item whose fence the item's end closes",
+        "- ```text\n  example\nModel-Impact: none -- reason after the list\n",
+        0,
+    ),
+    (
+        "valid after a blank line ends a list-item fence's item",
+        "- ```text\n  example\n\nModel-Impact: none -- reason after the list\n",
+        0,
+    ),
+    (
+        "valid after a list item whose continuation fence the item's end closes",
+        "- item\n\n  ```\n  example\nModel-Impact: none -- reason after the list\n",
+        0,
+    ),
+    (
+        "valid after a blockquote whose fence the quote's end closes",
+        "> ```\n> example\n\nModel-Impact: none -- reason after the quote\n",
+        0,
+    ),
+    (
+        "valid after a nested list item ends its fence",
+        "- outer\n  - ```\n    example\n  Model-Impact: none -- reason in the outer item\n",
+        0,
+    ),
+    ("valid digits-only reason", "Model-Impact: none — 123", 0),
+    ("valid lazy blockquote continuation", f"> Summary\n{VALID_NONE}\n", 0),
     ("missing", "Summary only", 1),
     ("malformed kind", "Model-Impact: maybe — something", 1),
     ("empty reason", "Model-Impact: none —", 1),
@@ -219,6 +324,8 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("empty reason after one dash", "Model-Impact: none -", 1),
     ("triple dash only", "Model-Impact: none ---", 1),
     ("dash as the only reason", "Model-Impact: none — -", 1),
+    ("underscores as the only reason", "Model-Impact: none -- ___", 1),
+    ("punctuation as the only reason", "Model-Impact: none — _-_・。", 1),
     ("empty updated after ASCII double dash", "Model-Impact: updated --", 1),
     ("updated without mapping", "Model-Impact: updated — Reconcile", 1),
     ("template placeholder", "Model-Impact: updated — <prose rule> ↔ <TLA+ action / property>", 1),
@@ -231,6 +338,28 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("fence on a list marker line only", f"- ```text\n  {VALID_NONE}\n  ```\n", 1),
     ("fence on a nested list marker line only", f"- 1. ```\n     {VALID_NONE}\n     ```\n", 1),
     ("fence on a quoted list marker line only", f"> - ```\n>   {VALID_NONE}\n>   ```\n", 1),
+    # Inside a container's fence, a quote marker or extra indentation is code
+    # content: it neither closes the fence nor exposes the next line.
+    (
+        "quoted fence-like line inside a list-item fence only",
+        "- ```text\n  > ```\n  Model-Impact: none -- example\n  ```\n",
+        1,
+    ),
+    (
+        "nested quote fence-like line inside a quoted fence only",
+        "> ```\n> > ```\n> Model-Impact: none -- example\n> ```\n",
+        1,
+    ),
+    (
+        "fence in a list item's continuation only",
+        f"- item\n\n  ```\n  {VALID_NONE}\n  ```\n",
+        1,
+    ),
+    (
+        "fence in a quoted list item only",
+        f"> - item\n>\n>   ```\n>   {VALID_NONE}\n>   ```\n",
+        1,
+    ),
     ("4-space indented code only", f"Example:\n\n    {VALID_NONE}\n", 1),
     ("tab indented code only", f"Example:\n\n\t{VALID_NONE}\n", 1),
     ("indented code in blockquote only", f">     {VALID_NONE}", 1),

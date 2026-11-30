@@ -5,9 +5,11 @@
 (* SHAs are modelled as version counters: a push or a rebase increments    *)
 (* head, a parent update increments base, and new published feedback       *)
 (* increments feedback. Human pushes, parent updates, and bot or human     *)
-(* comments and reviews are nondeterministic environment actions. Only a   *)
-(* newly published review (not a comment) may raise or clear an active     *)
-(* CHANGES_REQUESTED (awaiting_re_review) blocker; nothing else clears it. *)
+(* comments, reviews, and dismissals are nondeterministic environment      *)
+(* actions. Only a newly published review by another reviewer (not a       *)
+(* comment) may raise an active CHANGES_REQUESTED (awaiting_re_review)     *)
+(* blocker; only such a review or another actor's dismissal of the active  *)
+(* review clears it. No comment and no pr-loop step clears it.             *)
 (* The parent SHA the head was last rebased onto is tracked separately     *)
 (* from the reviewed base, so a parent that moves after propagation is     *)
 (* propagated again before it is reviewed. pr-loop's own                   *)
@@ -33,6 +35,7 @@ VARIABLES
     base,             \* live base SHA
     feedback,         \* live published feedback version (0 = none)
     reviews,          \* published reviews by others (a subset of feedback)
+    dismissals,       \* dismissals of an active CHANGES_REQUESTED by others
     awaitingReReview, \* an active CHANGES_REQUESTED review is outstanding
     propagatedBase,   \* parent SHA the head was last built or rebased onto
     reviewedPair,     \* <<base, head>> of the latest verified review
@@ -48,9 +51,10 @@ VARIABLES
     active,           \* active pr-loop mutation instances per writer kind
     envEvents         \* environment events consumed
 
-vars == <<head, base, feedback, reviews, awaitingReReview, propagatedBase,
-          reviewedPair, pinned, pinnedFeedback, feedbackSnapshot, phase, entry,
-          finalDone, rounds, restarts, passes, active, envEvents>>
+vars == <<head, base, feedback, reviews, dismissals, awaitingReReview,
+          propagatedBase, reviewedPair, pinned, pinnedFeedback,
+          feedbackSnapshot, phase, entry, finalDone, rounds, restarts, passes,
+          active, envEvents>>
 
 None == <<0, 0>>
 InitBase == 1
@@ -78,6 +82,7 @@ TypeOK ==
     /\ base \in Nat \ {0}
     /\ feedback \in Nat
     /\ reviews \in 0..feedback
+    /\ dismissals \in Nat
     /\ awaitingReReview \in BOOLEAN
     /\ propagatedBase \in 1..base
     /\ reviewedPair \in Nat \X Nat
@@ -102,6 +107,7 @@ Init ==
     /\ base = InitBase
     /\ feedback \in {0, 1}
     /\ reviews \in 0..feedback
+    /\ dismissals = 0
     /\ awaitingReReview \in IF reviews > 0 THEN BOOLEAN ELSE {FALSE}
     /\ propagatedBase = InitBase
     /\ reviewedPair \in IF feedback > 0 THEN {None, <<InitBase, 1>>} ELSE {None}
@@ -122,30 +128,46 @@ Init ==
 (* Feedback after the final snapshot is next-run work, so the environment *)
 (* stops once the run is terminal.                                        *)
 
-EnvStep(h, b, f, r, a) ==
+(* approval is the step's update of reviews, dismissals, and              *)
+(* awaitingReReview.                                                      *)
+EnvStep(h, b, f, approval) ==
     /\ phase \notin Terminal
     /\ envEvents < MaxEnvEvents
-    /\ head' = h /\ base' = b /\ feedback' = f /\ reviews' = r
-    /\ awaitingReReview' = a
+    /\ head' = h /\ base' = b /\ feedback' = f
+    /\ approval
     /\ envEvents' = envEvents + 1
     /\ UNCHANGED <<propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, phase, entry, finalDone, rounds,
                    restarts, passes, active>>
 
-EnvPush     == EnvStep(head + 1, base, feedback, reviews, awaitingReReview)
-EnvBaseMove == EnvStep(head, base + 1, feedback, reviews, awaitingReReview)
+SameApproval == UNCHANGED <<reviews, dismissals, awaitingReReview>>
+
+EnvPush     == EnvStep(head + 1, base, feedback, SameApproval)
+EnvBaseMove == EnvStep(head, base + 1, feedback, SameApproval)
 
 (* A new comment (issue or inline) is feedback but never changes the      *)
 (* approval state.                                                        *)
-EnvComment ==
-    EnvStep(head, base, feedback + 1, reviews, awaitingReReview)
+EnvComment == EnvStep(head, base, feedback + 1, SameApproval)
 
 (* A newly published review by another reviewer may request changes, or  *)
-(* approve or dismiss and so lift an earlier CHANGES_REQUESTED.           *)
+(* approve and so supersede an earlier CHANGES_REQUESTED.                 *)
 EnvReview ==
-    \E a \in BOOLEAN : EnvStep(head, base, feedback + 1, reviews + 1, a)
+    EnvStep(head, base, feedback + 1,
+            /\ reviews' = reviews + 1
+            /\ awaitingReReview' \in BOOLEAN
+            /\ UNCHANGED dismissals)
 
-Env == EnvPush \/ EnvBaseMove \/ EnvComment \/ EnvReview
+(* Someone other than pr-loop dismisses the active CHANGES_REQUESTED.     *)
+(* A dismissal changes the state of an existing review; it publishes no   *)
+(* new review or comment, so feedback and reviews stay unchanged.         *)
+EnvDismiss ==
+    /\ awaitingReReview
+    /\ EnvStep(head, base, feedback,
+               /\ dismissals' = dismissals + 1
+               /\ awaitingReReview' = FALSE
+               /\ UNCHANGED reviews)
+
+Env == EnvPush \/ EnvBaseMove \/ EnvComment \/ EnvReview \/ EnvDismiss
 
 -----------------------------------------------------------------------------
 (* Mutations: a component may begin only when no pr-loop mutation is       *)
@@ -170,7 +192,7 @@ ReviewParentMoved ==
     /\ phase = "review" /\ Idle /\ pinned = None
     /\ NeedsPropagation
     /\ phase' = "reconcile"
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, finalDone, rounds, restarts,
                    passes, active, envEvents>>
@@ -180,7 +202,7 @@ ReviewReuse ==
     /\ ~NeedsPropagation
     /\ reviewedPair = Live
     /\ phase' = "triage"
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, finalDone, rounds, restarts,
                    passes, active, envEvents>>
@@ -195,7 +217,7 @@ ReviewFreeze ==
               /\ UNCHANGED phase
          ELSE /\ phase' = "stopped"
               /\ UNCHANGED <<pinned, rounds, active>>
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinnedFeedback,
                    feedbackSnapshot, entry, finalDone, restarts, passes,
                    envEvents>>
@@ -212,7 +234,7 @@ ReviewPublish ==
     /\ reviewedPair' = pinned
     /\ pinned' = None
     /\ phase' = IF Live = pinned THEN "triage" ELSE "reconcile"
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, pinnedFeedback, feedbackSnapshot, entry,
                    finalDone, rounds, restarts, passes, envEvents>>
 
@@ -233,7 +255,7 @@ TriageComplete ==
     /\ feedbackSnapshot' = feedback
     /\ phase' = AfterTriage
     /\ entry' = FALSE
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    finalDone, rounds, restarts, passes, active, envEvents>>
 
@@ -242,7 +264,7 @@ TriageFixBegin ==
     /\ TriageReady
     /\ BeginMutation("triage")
     /\ pinnedFeedback' = feedback
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, feedbackSnapshot, phase,
                    entry, finalDone, rounds, restarts, passes, envEvents>>
 
@@ -270,9 +292,9 @@ TriageFixEnd ==
                    THEN restarts' = restarts + 1 /\ UNCHANGED phase
                    ELSE phase' = "stopped" /\ UNCHANGED restarts
               /\ UNCHANGED <<head, feedbackSnapshot, entry>>
-    /\ UNCHANGED <<base, feedback, reviews, awaitingReReview, propagatedBase,
-                   reviewedPair, pinnedFeedback, finalDone, rounds, passes,
-                   envEvents>>
+    /\ UNCHANGED <<base, feedback, reviews, dismissals, awaitingReReview,
+                   propagatedBase, reviewedPair, pinnedFeedback, finalDone,
+                   rounds, passes, envEvents>>
 
 (* The parent moved before a triage mutation: propagate and re-review.    *)
 TriageParentMoved ==
@@ -280,7 +302,7 @@ TriageParentMoved ==
     /\ base # TriageBase
     /\ phase' = "reconcile"
     /\ entry' = FALSE
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, finalDone, rounds, restarts, passes,
                    active, envEvents>>
@@ -294,7 +316,7 @@ TriageAwaitingReReview ==
     /\ feedbackSnapshot' = feedback
     /\ phase' = IF entry THEN "review" ELSE "stopped"
     /\ entry' = FALSE
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    finalDone, rounds, restarts, passes, active, envEvents>>
 
@@ -302,7 +324,7 @@ TriageAwaitingReReview ==
 TriageBlocked ==
     /\ phase = "triage" /\ Idle
     /\ phase' = "stopped"
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, finalDone, rounds, restarts,
                    passes, active, envEvents>>
@@ -311,7 +333,7 @@ TriageBlocked ==
 TriageUnsupported ==
     /\ phase = "triage" /\ Idle
     /\ phase' = "unsupported"
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, finalDone, rounds, restarts,
                    passes, active, envEvents>>
@@ -339,7 +361,7 @@ Reconcile ==
          [] OTHER ->
                 /\ phase' = IF finalDone THEN "success" ELSE "final"
                 /\ UNCHANGED <<finalDone, restarts>>
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, rounds, passes, active,
                    envEvents>>
@@ -350,7 +372,7 @@ PropagateBegin ==
     /\ phase = "reconcile"
     /\ NeedsPropagation
     /\ BeginMutation("propagate")
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinnedFeedback,
                    feedbackSnapshot, phase, entry, finalDone, rounds,
                    restarts, passes, envEvents>>
@@ -368,9 +390,9 @@ PropagateEnd ==
          ELSE /\ phase' = "stopped"
               /\ UNCHANGED <<head, propagatedBase>>
     /\ finalDone' = FALSE
-    /\ UNCHANGED <<base, feedback, reviews, awaitingReReview, reviewedPair,
-                   pinnedFeedback, feedbackSnapshot, entry, rounds, restarts,
-                   passes, envEvents>>
+    /\ UNCHANGED <<base, feedback, reviews, dismissals, awaitingReReview,
+                   reviewedPair, pinnedFeedback, feedbackSnapshot, entry,
+                   rounds, restarts, passes, envEvents>>
 
 (* Step 7: refresh feedback and CI with one more triage, then reconcile.  *)
 (* The final triage runs only on a stable reviewed pair: if the live pair *)
@@ -387,7 +409,7 @@ FinalPass ==
          [] OTHER ->
                 /\ phase' = "stopped"
                 /\ UNCHANGED <<passes, finalDone>>
-    /\ UNCHANGED <<head, base, feedback, reviews, awaitingReReview,
+    /\ UNCHANGED <<head, base, feedback, reviews, dismissals, awaitingReReview,
                    propagatedBase, reviewedPair, pinned, pinnedFeedback,
                    feedbackSnapshot, entry, rounds, restarts, active,
                    envEvents>>
@@ -435,10 +457,16 @@ WithinBounds ==
 (* Every run ends in success, stopped, or unsupported.                    *)
 Termination == <>(phase \in Terminal)
 
-(* Only a newly published review by another reviewer lifts                *)
-(* awaitingReReview: no pr-loop step and no comment clears it.            *)
+(* Only an environment event that changes the approval state lifts        *)
+(* awaitingReReview: a newly published review by another reviewer, or     *)
+(* another actor's dismissal of the active CHANGES_REQUESTED. No comment  *)
+(* and no pr-loop step (pr-review's own COMMENT review included) clears   *)
+(* it.                                                                    *)
 AwaitingReReviewPreserved ==
-    [][awaitingReReview /\ ~awaitingReReview' => reviews' = reviews + 1]_vars
+    [][awaitingReReview /\ ~awaitingReReview' =>
+         /\ envEvents' = envEvents + 1
+         /\ \/ reviews' = reviews + 1 /\ feedback' = feedback + 1
+            \/ dismissals' = dismissals + 1 /\ feedback' = feedback]_vars
 
 (* Outside the entry pass, a triage fix pushed while awaiting_re_review   *)
 (* is active ends the run as stopped at once.                             *)
