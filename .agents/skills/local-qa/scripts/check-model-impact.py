@@ -14,7 +14,9 @@ The description must contain exactly one such line outside code examples
 (fenced or indented code blocks) and HTML comments. A fence opened inside a
 list item or blockquote ends with that container, as in CommonMark. A thematic
 break ("* * *") is not read as a list marker, and an ATX heading ("# x") ends
-the paragraph above it. HTML comments are tracked as in the rendered HTML: a
+the paragraph above it. HTML blocks are found first, as CommonMark types 1-7
+(a lone complete tag such as <span> starts type 7, which cannot interrupt a
+paragraph). HTML comments are tracked as in the rendered HTML: a
 comment opened in raw HTML (an HTML block, including one reopened after "-->"
 on the same line) stays open, across blocks and containers, until a raw "-->"
 (in an HTML block or a closed inline comment), and hides everything until then
@@ -66,17 +68,39 @@ LIST_MARKER_RE = re.compile(r"[ ]{0,3}(?:[-*+]|([0-9]{1,9})[.)])(?=[ ]|$)")
 SETEXT_UNDERLINE_RE = re.compile(r"[ ]{0,3}(?:=+|-+)[ \t]*$")
 # A thematic break takes precedence over a list item ("* * *", "- - -").
 THEMATIC_BREAK_RE = re.compile(r"[ ]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-# An HTML block that starts with a comment (CommonMark HTML block type 2).
-HTML_COMMENT_BLOCK_RE = re.compile(r"[ ]{0,3}<!--")
-# An HTML block of CommonMark type 6: a block-level tag such as <details>. It
-# may interrupt a paragraph, ends at a blank line, and its lines are raw HTML.
+# The block-level tags of CommonMark HTML block type 6, such as <details>.
 HTML_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir"
     "|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe"
     "|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary"
     "|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
 )
-HTML_TAG_BLOCK_RE = re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE)
+# Raw HTML tags, as CommonMark scans them (an attribute value may not hold a
+# line break here, as these are matched within one line).
+TAG_ATTRIBUTE = (
+    r"""[ \t]+[A-Za-z_:][A-Za-z0-9:._-]*"""
+    r"""(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?"""
+)
+OPEN_TAG = rf"<[A-Za-z][A-Za-z0-9-]*(?:{TAG_ATTRIBUTE})*[ \t]*/?>"
+CLOSE_TAG = r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
+# An HTML block ends on the first line matching its end pattern (types 1-5),
+# or before a blank line (types 6 and 7, BLANK_LINE_END), or with its
+# containers. Its lines are raw HTML.
+BLANK_LINE_END = re.compile(r"(?!)")
+HTML_BLOCK_STARTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"[ ]{0,3}<(?:script|pre|style|textarea)(?:[ \t>]|$)", re.IGNORECASE),
+        re.compile(r"</(?:script|pre|style|textarea)>", re.IGNORECASE),
+    ),
+    (re.compile(r"[ ]{0,3}<!--"), re.compile(r"-->")),
+    (re.compile(r"[ ]{0,3}<\?"), re.compile(r"\?>")),
+    (re.compile(r"[ ]{0,3}<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r"[ ]{0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
+    (re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE), BLANK_LINE_END),
+)
+# Type 7: a line holding only one complete open or closing tag of any other
+# name, such as <span>. Unlike types 1-6, it cannot interrupt a paragraph.
+HTML_BLOCK_TYPE7_RE = re.compile(rf"[ ]{{0,3}}(?:{OPEN_TAG}|{CLOSE_TAG})[ \t]*$")
 # An ATX heading: a one-line block that also ends the paragraph above it.
 ATX_HEADING_RE = re.compile(r"[ ]{0,3}#{1,6}(?:[ \t]|$)")
 # Fences, matched against the rest of a line after its containers.
@@ -158,13 +182,27 @@ def open_container(line: str, interrupt: bool = False) -> tuple[Container, str] 
     return ("item", end + spaces), line[end + spaces :]
 
 
+def html_block_start(rest: str, in_paragraph: bool) -> re.Pattern[str] | None:
+    """Return the end pattern of an HTML block the line starts, or None.
+
+    `in_paragraph` says the line would otherwise continue a paragraph, which
+    a type 7 block (a lone complete tag such as <span>) cannot interrupt.
+    """
+    for start, end in HTML_BLOCK_STARTS:
+        if start.match(rest):
+            return end
+    if not in_paragraph and HTML_BLOCK_TYPE7_RE.match(rest):
+        return BLANK_LINE_END
+    return None
+
+
 def starts_block(rest: str) -> bool:
+    """Whether a line ends a lazy paragraph continuation (types 1-6 do, 7 not)."""
     return (
         open_container(rest) is not None
         or FENCE_OPEN_RE.match(rest) is not None
         or THEMATIC_BREAK_RE.match(rest) is not None
-        or HTML_COMMENT_BLOCK_RE.match(rest) is not None
-        or HTML_TAG_BLOCK_RE.match(rest) is not None
+        or html_block_start(rest, in_paragraph=True) is not None
         or ATX_HEADING_RE.match(rest) is not None
     )
 
@@ -305,10 +343,13 @@ def prose_lines(body: str) -> list[str]:
     only accepted from plain body text. A thematic break is checked before a
     list marker, as CommonMark gives it precedence.
 
-    HTML blocks follow CommonMark: one that starts with "<!--" (type 2) ends
-    on the first line containing "-->", and one that starts with a block-level
-    tag such as <details> (type 6) ends before a blank line; like a fence,
-    each also ends with its containers. Their lines are raw HTML, scanned to
+    HTML blocks follow CommonMark (html_block_start): one of types 1-5 (such
+    as "<!--", type 2) ends on the first line matching its end pattern, and
+    one of type 6 (a block-level tag such as <details>) or type 7 (a line
+    holding only one complete tag such as <span>) ends before a blank line;
+    like a fence, each also ends with its containers. A type 7 block cannot
+    interrupt a paragraph, so the block boundary is decided before the
+    paragraph's inline content. Their lines are raw HTML, scanned to
     the end of the line for comments (scan_raw_html). Whether a comment is
     open in the rendered HTML is tracked apart from the blocks: once opened in
     raw HTML, it hides every later line, across blocks and containers, until a
@@ -328,8 +369,8 @@ def prose_lines(body: str) -> list[str]:
     lines: list[str] = []
     containers: list[Container] = []
     fence: str | None = None
-    # The open HTML block: "comment" (type 2) or "tag" (type 6).
-    html_block: str | None = None
+    # The end pattern of the open HTML block (html_block_start).
+    html_block: re.Pattern[str] | None = None
     # Whether an HTML comment is open in the rendered HTML, and whether it
     # opened in raw HTML after visible text on its line (scan_raw_html).
     comment = False
@@ -371,11 +412,11 @@ def prose_lines(body: str) -> list[str]:
                     if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
                         fence = None
                     continue
-                if html_block == "tag" and not rest.strip():
+                if html_block is BLANK_LINE_END and not rest.strip():
                     html_block = None
                     continue
                 html_line(rest)
-                if html_block == "comment" and COMMENT_CLOSE in rest:
+                if html_block.search(rest):
                     html_block = None
                 continue
             # The block's container ended, which closes the block too (but
@@ -410,14 +451,19 @@ def prose_lines(body: str) -> list[str]:
             fence = opener.group(1)
             end_paragraph()
             continue
-        if HTML_COMMENT_BLOCK_RE.match(rest) or HTML_TAG_BLOCK_RE.match(rest):
+        # The block boundary is decided before any inline content: a type 7
+        # block (a lone tag such as <span>) cannot interrupt a paragraph, but
+        # otherwise its lines are raw HTML up to a blank line.
+        block_end = html_block_start(rest, in_paragraph=bool(paragraph))
+        if block_end is not None:
             end_paragraph()
-            html_block = "comment" if HTML_COMMENT_BLOCK_RE.match(rest) else "tag"
+            html_block = block_end
             html_line(rest)
-            # CommonMark ends a type 2 block on the first line containing
-            # "-->", including its first line ("<!-->" counts), even where a
-            # comment reopened after it stays open in the rendered HTML.
-            if html_block == "comment" and COMMENT_CLOSE in rest:
+            # CommonMark ends a block of types 1-5 on the first line matching
+            # its end pattern, including its first line ("<!-->" counts),
+            # even where a comment reopened after it stays open in the
+            # rendered HTML.
+            if html_block.search(rest):
                 html_block = None
             continue
         if ATX_HEADING_RE.match(rest):
@@ -791,6 +837,26 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("updated and none together", f"{VALID_UPDATED}\n{VALID_NONE}\n", 1),
     ("two updated lines", f"{VALID_UPDATED}\n{VALID_UPDATED}\n", 1),
     ("valid plus malformed", f"{VALID_UPDATED}\nModel-Impact: later\n", 1),
+    # A lone complete tag (HTML block type 7) starts a raw HTML block, so a
+    # comment in it hides everything up to "-->", even across a heading line.
+    (
+        "second comment in a lone-tag HTML block only",
+        "<span>\nSummary <!-- a --> <!-- note\nModel-Impact: none -- typo\n# Example\n-->\n</span>\n",
+        1,
+    ),
+    (
+        "second comment in a details HTML block only",
+        "<details>\nSummary <!-- a --> <!-- note\nModel-Impact: none -- typo\n# Example\n-->\n</details>\n",
+        1,
+    ),
+    ("valid in a lone-tag HTML block", "<span>\nModel-Impact: none -- typo\n</span>\n", 0),
+    ("valid after a lone-tag HTML block", "<span>\nSummary\n</span>\n\nModel-Impact: none -- typo\n", 0),
+    ("valid when a lone tag cannot interrupt a paragraph", "Summary\n<span>\nModel-Impact: none -- typo\n", 0),
+    (
+        "lone tag is a lazy continuation, not a block",
+        "> Summary <!-- a\n<span>\nModel-Impact: none -- typo\n> -->\n",
+        1,
+    ),
 )
 WATCHED_PATHS = (
     "README.md",
