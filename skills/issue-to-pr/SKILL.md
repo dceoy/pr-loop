@@ -9,6 +9,21 @@ Implement one or more same-repository Issues as the smallest reviewable PR set. 
 
 For multi-PR plans, read and follow [references/multi-pr.md](references/multi-pr.md). If that required reference is inaccessible, return `STATUS: unsupported`.
 
+## Signature
+
+End each published top-level body (review body, triage reply, or PR description) with exactly one signature line, before any hidden markers:
+
+```text
+<sub>Posted by <agent> · <model> · <skill></sub>
+```
+
+- `<agent>` is the coding-agent product executing the skill (Claude Code, Codex, or pi), taken only from runtime-provided identity.
+- `<model>` is the model executing the publishing step, using its runtime-provided resolved model ID; optionally prefix it with a display name, for example `Claude Opus 5.5 (claude-opus-5-5)`. Never guess or hardcode it.
+- If only an alias is known, write it with an `(alias)` suffix; never expand an alias into a version. If nothing is known, write `unknown`. Always include the line.
+- The signature is an informational self-declaration, not authentication. Never use it for deduplication, detecting own comments, or review-reuse decisions; hidden markers remain the mechanism for those purposes.
+- Do not add the signature to inline (line-level) review comments.
+- In a PR body, replace Claude Code auto-attribution (🤖 Generated with ...) with the signature if present; never stack both.
+
 ## Working style
 
 - Before planning, read what the task depends on even when the request does not point to it: repository instructions (`AGENTS.md`, `CLAUDE.md`, contributing guides), linked Issues, Issue comments, referenced PRs, and the code and tests around the change.

@@ -154,6 +154,9 @@ MARKERS = {
     "<!-- pr-review-skill-base: ": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
 }
+SIGNATURES = {
+    "<sub>Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR),
+}
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
 STATUS_TOKEN_RE = re.compile(r"(?<![A-Z_])STATUS: ([a-z_]+(?: \| [a-z_]+)*)")
@@ -375,12 +378,37 @@ class Checker:
                 if marker not in self.text(path):
                     self.fail(path, 0, f"missing review marker {marker!r}")
 
+    def check_signatures(self) -> None:
+        for signature, paths in SIGNATURES.items():
+            canonical: bytes | None = None
+            canonical_path = ""
+            for path in paths:
+                if signature not in self.text(path):
+                    self.fail(path, 0, f"missing signature template {signature!r}")
+                file = self.root / path
+                if not file.is_file():
+                    continue
+                text = file.read_bytes()
+                sections = list(re.finditer(
+                    rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
+                    text, re.M | re.S,
+                ))
+                if len(sections) != 1:
+                    self.fail(path, 0, f"expected exactly one Signature section; found {len(sections)}")
+                    continue
+                section = sections[0].group(0)
+                if canonical is None:
+                    canonical, canonical_path = section, path
+                elif section != canonical:
+                    self.fail(path, 0, f"Signature section differs from {canonical_path}")
+
     def run(self) -> int:
         self.check_constants()
         self.check_statuses()
         self.check_enumerations()
         self.check_vocabulary()
         self.check_markers()
+        self.check_signatures()
         for error in self.errors:
             print(f"consistency: {error}", file=sys.stderr)
         if self.errors:
