@@ -26,7 +26,9 @@ otherwise its opener is plain text, as in CommonMark. "<!--" and "-->" in code
 or paragraph text are plain text. Raw HTML (HTML blocks and complete inline
 tags) is tokenized as a browser does: tags with their attribute values (which
 may hold "<!--", ">" or line breaks) are not text, and neither is the content
-of a <pre> or <code> element opened in raw HTML, which is a code example.
+of a <pre> or <code> element opened in raw HTML, which is a code example. A
+comment or tag that spans lines is removed with its line breaks, so the text
+after it is joined to the visible text before it, as one line.
 
 Inputs:
     --base SHA --head SHA   compute changed files with `git diff base...head`
@@ -285,21 +287,22 @@ class RawHtml:
             self.mode = "data"
 
 
-def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool]:
+def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool, bool]:
     """Scan one line of raw HTML as a browser tokenizes it.
 
     Comments, bogus comments ("<!x", "<?"), and tags with their attribute
     values are hidden; any of them may stay open onto the next lines (a
     quoted attribute value may hold "<!--" or a line break). Tags filtered by
     GFM (such as <script>) are escaped, so they are text. Return the text of
-    the line outside hidden spans, and whether it may hold a declaration (its
-    first visible character is not inside a raw <pre> or <code>). The text is
-    None when no new line starts here: the whole line is hidden, or the span
-    it closes had visible text before it, which the text after the span
-    continues (the span's line breaks are removed with it).
+    the line outside hidden spans (None if the whole line is hidden), whether
+    it may hold a declaration (its first visible character is not inside a
+    raw <pre> or <code>), and whether it continues an earlier line: a span it
+    closes opened after visible text on its line, and the span's line breaks
+    are removed with it, so the text after the span joins that line.
     """
     out: list[str] = []
     hidden = raw.mode != "data"
+    continues = False
     eligible: bool | None = None
     i = 0
 
@@ -310,7 +313,12 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool]:
         out.append(chunk)
 
     def start_span() -> None:
-        raw.joined = hidden or bool("".join(out).strip())
+        raw.joined = continues or bool("".join(out).strip())
+
+    def end_span() -> None:
+        nonlocal hidden, continues
+        if hidden:
+            hidden, continues = False, raw.joined
 
     while i < len(line):
         if raw.mode == "comment":
@@ -318,19 +326,19 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool]:
             if close < 0:
                 break
             i, raw.mode = close + len(COMMENT_CLOSE), "data"
-            hidden = hidden and raw.joined
+            end_span()
             continue
         if raw.mode == "bogus":
             close = line.find(">", i)
             if close < 0:
                 break
             i, raw.mode = close + 1, "data"
-            hidden = hidden and raw.joined
+            end_span()
             continue
         if raw.mode in ("tag", "quoted"):
             i = raw.scan_tag(line, i)
             if raw.mode == "data":
-                hidden = hidden and raw.joined
+                end_span()
             continue
         start = line.find("<", i)
         if start < 0:
@@ -358,11 +366,11 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool]:
             emit("<")
             i = start + 1
     if hidden:
-        return None, False
-    return "".join(out), eligible is not False
+        return None, False, False
+    return "".join(out), eligible is not False, continues
 
 
-def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> list[str]:
+def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> tuple[str | None, list[tuple[str, bool]]]:
     """Resolve the inline comments, raw tags and code spans of one paragraph.
 
     `parts` are the paragraph's lines (after their containers), each with
@@ -381,17 +389,18 @@ def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> list[str]:
     only the "-->" of the paragraph's first inline comment closes it; until
     then the paragraph is hidden. The paragraph's own start is inside that
     comment too, so if the comment opened after visible text on its line
-    (`raw.joined`), the text after "-->" continues that line and is not a
-    line of its own. A quoted attribute value left open in raw HTML cannot be
+    (`raw.joined`), the text after "-->" continues that line: it is returned
+    apart, to be joined to that line, and is not a line of its own. A quoted attribute value left open in raw HTML cannot be
     closed by escaped text, so it hides the whole paragraph. A paragraph never
     leaves a comment open, as an unclosed "<!--" in it is text.
 
-    Return the visible lines (split at the line breaks outside hidden spans)
-    that start on an eligible line and whose first visible character is not
-    in a code span or a raw <pre> or <code> element.
+    Return the text that continues an earlier line (or None), and the visible
+    lines (split at the line breaks outside hidden spans), each with whether
+    it may hold a declaration: it starts on an eligible line and its first
+    visible character is not in a code span or a raw <pre> or <code>.
     """
     if not parts or raw.mode == "quoted":
-        return []
+        return None, []
     comment = raw.mode == "comment"
     continues_earlier_line = comment and raw.joined
     text = "\n".join(line for line, _ in parts)
@@ -448,13 +457,14 @@ def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> list[str]:
         else:
             i += 1
     if comment:
-        return []
+        return None, []
     raw.mode = "data"
     if code_start is not None:
         in_code[code_start:] = b"\1" * (len(text) - code_start)
     # The source line each position is on.
     line_of = [index for index, (line, _) in enumerate(parts) for _ in range(len(line) + 1)]
-    visible: list[str] = []
+    continuation: str | None = None
+    visible: list[tuple[str, bool]] = []
     start, chars, first = 0, [], None
     for k, char in enumerate(text + "\n"):
         if k < len(text) and hidden[k]:
@@ -464,11 +474,13 @@ def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> list[str]:
                 first = k
             chars.append(char)
             continue
-        starts_line = not (start == 0 and continues_earlier_line)
-        if starts_line and parts[line_of[start]][1] and not (first is not None and in_code[first]):
-            visible.append("".join(chars))
+        if start == 0 and continues_earlier_line:
+            continuation = "".join(chars)
+        else:
+            eligible = parts[line_of[start]][1] and not (first is not None and in_code[first])
+            visible.append(("".join(chars), eligible))
         start, chars, first = k + 1, [], None
-    return visible
+    return continuation, visible
 
 
 def prose_lines(body: str) -> list[str]:
@@ -511,7 +523,8 @@ def prose_lines(body: str) -> list[str]:
     breaks, and a line that starts inside a code span is not body text.
     """
     text = body.replace("\r\n", "\n").replace("\r", "\n")
-    lines: list[str] = []
+    # The rendered lines, each with whether it may hold a declaration.
+    lines: list[tuple[str, bool]] = []
     containers: list[Container] = []
     fence: str | None = None
     # The end pattern of the open HTML block (html_block_start).
@@ -524,15 +537,30 @@ def prose_lines(body: str) -> list[str]:
     # The index of a list item opened empty on the previous line.
     empty_item: int | None = None
 
-    def end_paragraph() -> None:
-        lines.extend(paragraph_lines(paragraph, html_state))
+    def continue_line(text: str) -> None:
+        # Text after a span that opened after visible text on an earlier
+        # line joins that line (the last one, as the span hid all after it).
+        if lines:
+            lines[-1] = (lines[-1][0] + text, lines[-1][1])
+
+    def end_paragraph(heading: bool = False) -> None:
+        continuation, visible = paragraph_lines(paragraph, html_state)
+        if continuation is not None:
+            continue_line(continuation)
+        if not heading:
+            # A heading is never a declaration line.
+            lines.extend(visible)
         paragraph.clear()
 
     def html_line(line: str) -> None:
-        visible, eligible = scan_raw_html(line, html_state)
-        if visible is not None and eligible:
+        visible, eligible, continues = scan_raw_html(line, html_state)
+        if visible is None:
+            return
+        if continues:
+            continue_line(visible)
+        else:
             # A browser drops the leading whitespace of raw HTML text.
-            lines.append(visible.lstrip())
+            lines.append((visible.lstrip(), eligible))
 
     for raw in text.split("\n"):
         rest = raw.expandtabs(4)
@@ -616,13 +644,14 @@ def prose_lines(body: str) -> list[str]:
             # continues after it. An inline comment in it may still close a
             # comment opened earlier.
             end_paragraph()
-            paragraph_lines([(rest, False)], html_state)
+            paragraph.append((rest, False))
+            end_paragraph(heading=True)
             continue
         if rest.startswith("    ") and not paragraph:
             continue
         paragraph.append((rest, not rest.startswith("    ")))
     end_paragraph()
-    return lines
+    return [line for line, eligible in lines if eligible]
 
 
 def declarations(body: str) -> list[str]:
@@ -1041,6 +1070,38 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("inline raw code in a paragraph only", "<code>Model-Impact: none -- typo</code>\n", 1),
     ("valid after inline raw code closes", "Summary <code>x\n</code>\nModel-Impact: none -- typo\n", 0),
     ("valid after a filtered tag, which is text", "<script>x</script>\n\nModel-Impact: none -- typo\n", 0),
+    # A comment or tag spanning lines is removed with its line breaks: the
+    # text after it joins the line it opened on, kept whole.
+    (
+        "valid declaration split by a multi-line comment",
+        "<details>\nModel-Impact: updated -- step <!-- note\n--> ↔ action\n</details>\n",
+        0,
+    ),
+    (
+        "valid declaration split by a multi-line tag",
+        '<details>\nModel-Impact: updated -- step <span\ntitle="x"> ↔ action\n</details>\n',
+        0,
+    ),
+    (
+        "valid declaration closed by a paragraph's inline comment",
+        "<div>Model-Impact: updated -- step <!-- x\n\nnote <!-- y --> ↔ action\n",
+        0,
+    ),
+    (
+        "duplicate with a declaration split by a comment",
+        "<details>\nModel-Impact: updated -- step <!-- note\n--> ↔ action\n</details>\n\nModel-Impact: none -- typo\n",
+        1,
+    ),
+    (
+        "text before a comment joins the declaration after it only",
+        "<details>\nSummary <!-- note\n--> Model-Impact: none -- typo\n</details>\n",
+        1,
+    ),
+    (
+        "declaration inside a comment that joins lines only",
+        "<details>\nSummary <!-- note\nModel-Impact: none -- typo\n--> end\n</details>\n",
+        1,
+    ),
 )
 WATCHED_PATHS = (
     "README.md",
