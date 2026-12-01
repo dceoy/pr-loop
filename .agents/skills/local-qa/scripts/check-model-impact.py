@@ -28,7 +28,9 @@ tags) is tokenized as a browser does: tags with their attribute values (which
 may hold "<!--", ">" or line breaks) are not text, and neither is the content
 of a <pre> or <code> element opened in raw HTML, which is a code example. A
 comment or tag that spans lines is removed with its line breaks, so the text
-after it is joined to the visible text before it, as one line.
+after it is joined to the visible text before it, as one line. Link reference
+definitions at the start of a paragraph render nothing, so they are removed,
+titles that span lines included.
 
 Inputs:
     --base SHA --head SHA   compute changed files with `git diff base...head`
@@ -62,6 +64,12 @@ COMMENT_OPEN = "<!--"
 COMMENT_CLOSE = "-->"
 # The two comments that close inside their own opener.
 SHORT_COMMENTS = ("<!-->", "<!--->")
+# Link reference definitions, which render nothing, at a paragraph's start:
+# a label, a destination and an optional title, which may span lines.
+REFERENCE_LABEL_RE = re.compile(r"\[((?:[^\\\[\]]|\\[\s\S]){0,999})\]:")
+REFERENCE_SPACE_RE = re.compile(r"[ \t]*(?:\n[ \t]*)?")
+REFERENCE_ANGLE_DESTINATION_RE = re.compile(r"<(?:[^<>\n\\]|\\[\s\S])*>")
+REFERENCE_TITLE_RE = re.compile(r""""(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\((?:[^()\\]|\\[\s\S])*\)""")
 # Elements whose content is a code example, when opened in raw HTML.
 CODE_ELEMENTS = frozenset(("pre", "code"))
 # The start of a tag as a browser tokenizes raw HTML: "<" or "</" and a
@@ -370,7 +378,72 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool, bool]:
     return "".join(out), eligible is not False, continues
 
 
-def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> tuple[str | None, list[tuple[str, bool]]]:
+def reference_definition_end(text: str, i: int) -> int | None:
+    """Return the end of a link reference definition starting at text[i], or None.
+
+    As in CommonMark: a label with a non-blank character, ":", a destination
+    (in "<>" or without spaces and with balanced parentheses), and an
+    optional title in quotes or parentheses after whitespace, which may span
+    lines. Only spaces may follow on the last line; if they do not follow the
+    title, the definition ends after the destination if only spaces follow it.
+    """
+    label = REFERENCE_LABEL_RE.match(text, i)
+    if not label or not label.group(1).strip():
+        return None
+    space = REFERENCE_SPACE_RE.match(text, label.end())
+    assert space is not None
+    j = space.end()
+    if text.startswith("<", j):
+        angle = REFERENCE_ANGLE_DESTINATION_RE.match(text, j)
+        if not angle:
+            return None
+        k = angle.end()
+    else:
+        k, depth = j, 0
+        while k < len(text):
+            char = text[k]
+            if char == "\\" and k + 1 < len(text) and text[k + 1] in ASCII_PUNCTUATION:
+                k += 2
+                continue
+            if char.isspace() or ord(char) < 0x20 or char == "\x7f":
+                break
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if not depth:
+                    break
+                depth -= 1
+            k += 1
+        if k == j or depth:
+            return None
+    ends = []
+    space = REFERENCE_SPACE_RE.match(text, k)
+    assert space is not None
+    title = REFERENCE_TITLE_RE.match(text, space.end()) if space.end() > k else None
+    if title:
+        ends.append(title.end())
+    ends.append(k)
+    for end in ends:
+        while end < len(text) and text[end] in " \t":
+            end += 1
+        if end == len(text) or text[end] == "\n":
+            return min(end + 1, len(text))
+    return None
+
+
+def reference_definition_lines(lines: list[str]) -> int:
+    """Return how many of a paragraph's first lines are link reference
+    definitions, which render nothing, titles included."""
+    text = "\n".join(line.lstrip(" \t") for line in lines)
+    i = 0
+    while i < len(text) and (end := reference_definition_end(text, i)) is not None:
+        i = end
+    return len(lines) if i >= len(text) else text.count("\n", 0, i)
+
+
+def paragraph_lines(
+    parts: list[tuple[str, bool]], raw: RawHtml, heading: bool = False
+) -> tuple[str | None, list[tuple[str, bool]]]:
     """Resolve the inline comments, raw tags and code spans of one paragraph.
 
     `parts` are the paragraph's lines (after their containers), each with
@@ -394,11 +467,16 @@ def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> tuple[str | 
     closed by escaped text, so it hides the whole paragraph. A paragraph never
     leaves a comment open, as an unclosed "<!--" in it is text.
 
+    The link reference definitions a paragraph (not a `heading`) starts with
+    are removed first, as they render nothing.
+
     Return the text that continues an earlier line (or None), and the visible
     lines (split at the line breaks outside hidden spans), each with whether
     it may hold a declaration: it starts on an eligible line and its first
     visible character is not in a code span or a raw <pre> or <code>.
     """
+    if not heading:
+        parts = parts[reference_definition_lines([line for line, _ in parts]) :]
     if not parts or raw.mode == "quoted":
         return None, []
     comment = raw.mode == "comment"
@@ -544,7 +622,7 @@ def prose_lines(body: str) -> list[str]:
             lines[-1] = (lines[-1][0] + text, lines[-1][1])
 
     def end_paragraph(heading: bool = False) -> None:
-        continuation, visible = paragraph_lines(paragraph, html_state)
+        continuation, visible = paragraph_lines(paragraph, html_state, heading)
         if continuation is not None:
             continue_line(continuation)
         if not heading:
@@ -1102,6 +1180,22 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "<details>\nSummary <!-- note\nModel-Impact: none -- typo\n--> end\n</details>\n",
         1,
     ),
+    # Link reference definitions render nothing, multi-line titles included.
+    (
+        "declaration in a multi-line reference title only",
+        '[guide]: https://example.org "The ` character:\nModel-Impact: none -- typo\n"\n',
+        1,
+    ),
+    (
+        "valid beside a declaration in a multi-line reference title",
+        '[guide]: https://example.org "x\nModel-Impact: updated -- a ↔ b\n"\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    ("valid after a reference with a one-line title", '[guide]: https://example.org "title"\nModel-Impact: none -- typo\n', 0),
+    ("valid after a reference without a title", "[guide]: https://example.org\nModel-Impact: none -- typo\n", 0),
+    ("valid after a reference and a blank line", "[guide]: <https://example.org> 'title'\n\nModel-Impact: none -- typo\n", 0),
+    ("valid after an unclosed reference title, which is text", '[guide]: https://example.org "x\nModel-Impact: none -- typo\n', 0),
+    ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
 )
 WATCHED_PATHS = (
     "README.md",
