@@ -154,6 +154,9 @@ MARKERS = {
     "<!-- pr-review-skill-base: ": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
 }
+SIGNATURES = {
+    "<sub>Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR),
+}
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
 STATUS_TOKEN_RE = re.compile(r"(?<![A-Z_])STATUS: ([a-z_]+(?: \| [a-z_]+)*)")
@@ -375,12 +378,19 @@ class Checker:
                 if marker not in self.text(path):
                     self.fail(path, 0, f"missing review marker {marker!r}")
 
+    def check_signatures(self) -> None:
+        for signature, paths in SIGNATURES.items():
+            for path in paths:
+                if signature not in self.text(path):
+                    self.fail(path, 0, f"missing signature template {signature!r}")
+
     def run(self) -> int:
         self.check_constants()
         self.check_statuses()
         self.check_enumerations()
         self.check_vocabulary()
         self.check_markers()
+        self.check_signatures()
         for error in self.errors:
             print(f"consistency: {error}", file=sys.stderr)
         if self.errors:
