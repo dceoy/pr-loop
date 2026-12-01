@@ -142,6 +142,7 @@ def broken_local_check(scenario: JsonObject, workdir: Path, state: FixtureState)
 def host_repository(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the harness's host repository identifiable and independent of this checkout's remotes."""
     monkeypatch.setenv("GITHUB_REPOSITORY", "host/harness")
+    monkeypatch.delenv("GITHUB_REPOSITORY_ID", raising=False)
     monkeypatch.setattr(e2e, "HARNESS_ROOT", Path("/nonexistent-harness-root"))
 
 
