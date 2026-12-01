@@ -145,7 +145,8 @@ HTML_BLOCK_STARTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (re.compile(r"[ ]{0,3}<!--"), re.compile(r"-->")),
     (re.compile(r"[ ]{0,3}<\?"), re.compile(r"\?>")),
-    (re.compile(r"[ ]{0,3}<![A-Za-z]"), re.compile(r">")),
+    # Type 4 in cmark-gfm (GitHub): "<!" and an uppercase ASCII letter.
+    (re.compile(r"[ ]{0,3}<![A-Z]"), re.compile(r">")),
     (re.compile(r"[ ]{0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
     (re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE), BLANK_LINE_END),
 )
@@ -618,8 +619,10 @@ def quoted_value_resume(text: str, quote: str) -> tuple[int, bool] | None:
 
 # Inline raw HTML other than comments and tags, which a browser reads as a
 # bogus comment up to the first ">": a processing instruction (if "?>"
-# closes it in the paragraph), a declaration, or a CDATA section.
-INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Za-z][^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
+# closes it in the paragraph), a declaration, or a CDATA section. As in
+# cmark-gfm (GitHub), a declaration is "<!", uppercase ASCII letters and a
+# whitespace character; any other "<!x" (such as "<!abc") is escaped text.
+INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+\s[^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
 
 
 def reference_definition_lines(lines: list[str]) -> int:
@@ -1559,6 +1562,19 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         0,
     ),
     ("valid after an unclosed processing instruction, which is text", "Summary <?example\nModel-Impact: none -- typo\n", 0),
+    # Only "<!" with uppercase letters and a space is a declaration in GFM:
+    # "<!abc" is escaped text, in a paragraph or at a block's start.
+    ("valid after a lowercase declaration, which is text", "Summary <!abc note\nModel-Impact: none -- typo\nend>\n", 0),
+    (
+        "duplicate after a lowercase declaration, which is text",
+        "Model-Impact: updated -- step ↔ action\n\nSummary <!abc note\nModel-Impact: none -- typo\nend>\n",
+        1,
+    ),
+    ("valid after a declaration-like word, which is text", "Summary <!ABCx note\nModel-Impact: none -- typo\nend>\n", 0),
+    ("declaration in a declaration only", "Summary <!ABC note\nModel-Impact: none -- typo\nend>\n", 1),
+    ("declaration in a declaration at a line break only", "Summary <!ABC\nModel-Impact: none -- typo\nend>\n", 1),
+    ("valid after a lowercase declaration line, which is text", "<!abc note\nModel-Impact: none -- typo\nend>\n", 0),
+    ("declaration in a declaration block only", "<!ABC note\nModel-Impact: none -- typo\nend>\n", 1),
     ("declaration in a CDATA section only", "Summary <![CDATA[x\nModel-Impact: none -- typo\n]]>\n", 1),
     # Link reference definitions render nothing, multi-line titles included.
     (
