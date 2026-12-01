@@ -89,6 +89,12 @@ CONSTANTS = (
         (PR_LOOP, TRIAGE),
     ),
     Constant(
+        "pr-feedback-triage conflict-resolution attempts per PR",
+        3,
+        rf"\b{NUM}\s+conflict-resolution\s+attempts",
+        (README, PR_LOOP, TRIAGE),
+    ),
+    Constant(
         "selected-CI verification wait in minutes per published fix/head",
         15,
         rf"\b{NUM}\s+minutes\b",
@@ -123,6 +129,7 @@ STATUSES = {
 CI_STATUS = ("passed", "failed", "pending", "unknown")
 CI_REMEDIATION = ("not_needed", "verified_passed", "abandoned", "mixed", "incomplete")
 SELECTED_TARGET_OUTCOMES = ("verified_passed", "abandoned")
+MERGE_CONFLICT = ("none", "resolved", "unresolved", "abandoned")
 EVIDENCE_LEVELS = ("cited", "traced", "executed")
 
 # snake_case terms owned by pr-loop skills, mapped to the document that
@@ -321,6 +328,7 @@ class Checker:
         self.expect_set(TRIAGE_CI_EVIDENCE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
         self.expect_set(README, r"CI status \(([a-z/]+)\)", CI_STATUS, "CI status", "/")
         self.expect_set(TRIAGE, r"^CI_REMEDIATION: (.+)$", CI_REMEDIATION, "CI_REMEDIATION", "|")
+        self.expect_set(TRIAGE, r"^MERGE_CONFLICT: (.+)$", MERGE_CONFLICT, "MERGE_CONFLICT", "|")
         for path in (TRIAGE_CI_REMEDIATION, PR_LOOP):
             self.expect_set(
                 path,
