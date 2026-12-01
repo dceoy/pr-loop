@@ -97,12 +97,28 @@ HTML_BLOCK_TAGS = (
     "|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary"
     "|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
 )
-# Elements that a browser lays out on their own lines: a <br>, or a block
-# such as <li> or <div>. Removing one of their tags (opening or closing)
-# leaves a line break, so the text on either side is on separate lines.
-BREAK_ELEMENTS = frozenset(
-    ("br", "pre", *(f"h{n}" for n in range(1, 7)), *(t for t in HTML_BLOCK_TAGS.split("|") if "[" not in t))
+# Line breaks made by raw tags, as in GitHub's rendered (parsed and
+# sanitized) HTML. Not every tag that may start an HTML block breaks a line:
+# GitHub drops tags such as <link> or <section>-like ones it does not allow
+# and keeps the text on either side on one line. A line is broken by:
+# - <br> (or </br>), and the opening tag of a block element GitHub keeps
+#   (BLOCK_ELEMENTS, such as <li> or <div>);
+# - in a paragraph (an open <p>), the opening tag of an element that closes
+#   the <p> in the HTML parser (P_CLOSING_ELEMENTS), even if GitHub then
+#   drops that tag, as the text after it is no longer in the paragraph;
+# - "</p>", and the closing tag of a block element that is open (a closing
+#   tag with no open element is ignored by the parser and breaks nothing).
+BLOCK_ELEMENTS = frozenset(
+    (
+        *"blockquote details div dl dd dt hr li ol p pre section summary ul".split(),
+        *(f"h{n}" for n in range(1, 7)),
+    )
 )
+P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset(
+    "address article aside center dir fieldset figcaption figure footer form header main menu nav table".split()
+)
+# Elements without content (no closing tag), which are never left open.
+VOID_ELEMENTS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 # Raw HTML tags, as CommonMark scans them (an attribute value may not hold a
 # line break here, as these are matched within one line).
 TAG_ATTRIBUTE = (
@@ -282,12 +298,32 @@ class RawHtml:
         # The <pre> and <code> elements open in raw HTML, by name: a closing
         # tag only closes an element of its own name.
         self.open_code = dict.fromkeys(CODE_ELEMENTS, 0)
-        # Whether the tag just closed ends a line (BREAK_ELEMENTS).
+        # The block elements open in raw HTML or a paragraph, by name.
+        self.open_blocks = dict.fromkeys(BLOCK_ELEMENTS - VOID_ELEMENTS, 0)
+        # Whether the tag just closed ends a line (breaks_line).
         self.broke = False
 
     @property
     def code(self) -> int:
         return sum(self.open_code.values())
+
+    def breaks_line(self, name: str, closing: bool, in_paragraph: bool = False) -> bool:
+        """Whether a raw tag ends a line in the rendered HTML (see
+        BLOCK_ELEMENTS), and track the block elements it opens or closes."""
+        if name == "br":
+            return True
+        if closing:
+            if name == "p":
+                self.open_blocks["p"] = max(0, self.open_blocks["p"] - 1)
+                return True
+            if self.open_blocks.get(name):
+                self.open_blocks[name] -= 1
+                return True
+            return False
+        if name in self.open_blocks:
+            self.open_blocks[name] += 1
+        in_paragraph = in_paragraph or bool(self.open_blocks["p"])
+        return name in BLOCK_ELEMENTS or (in_paragraph and name in P_CLOSING_ELEMENTS)
 
     def code_tag(self, name: str, closing: bool) -> None:
         """Open or close a <pre> or <code> element (other names are ignored)."""
@@ -302,7 +338,7 @@ class RawHtml:
 
     def close_tag(self) -> None:
         self.mode = "data"
-        self.broke = self.name in BREAK_ELEMENTS
+        self.broke = self.breaks_line(self.name, self.closing)
         self.code_tag(self.name, self.closing)
 
     def scan_tag(self, text: str, i: int) -> int:
@@ -342,7 +378,7 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
     quoted attribute value may hold "<!--" or a line break). Tags filtered by
     GFM (such as <script>) are escaped, so they are text. Return the text of
     the line outside hidden spans (None if the whole line is hidden), split
-    into lines at the tags of BREAK_ELEMENTS (such as <br> or <li>), each
+    into lines at the tags that break a line (such as <br> or <li>), each
     with whether it may hold a declaration (its first visible character is
     not inside a raw <pre> or <code>), and whether the first of them
     continues an earlier line: a span it closes opened after visible text on
@@ -642,7 +678,7 @@ def paragraph_lines(
     text = "\n".join(line for line, _ in parts)
     hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
-    breaks: set[int] = set()  # the ends of removed tags that end a line (BREAK_ELEMENTS)
+    breaks: set[int] = set()  # the ends of removed tags that end a line (breaks_line)
     brackets = 0  # "[" that may open a link
     i = 0
     continues_earlier_line = comment and raw.joined
@@ -655,10 +691,10 @@ def paragraph_lines(
         i, link = resume
         hidden[:i] = b"\1" * i
         brackets = int(link)
-        continues_earlier_line = raw.joined and raw.name not in BREAK_ELEMENTS
-        if raw.name in BREAK_ELEMENTS and i:
-            breaks.add(i - 1)
         raw.close_tag()
+        continues_earlier_line = raw.joined and not raw.broke
+        if raw.broke and i:
+            breaks.add(i - 1)
         raw.broke = False
     code_start = 0 if raw.code else None
     while i < len(text):
@@ -704,7 +740,9 @@ def paragraph_lines(
         elif tag and not TAGFILTER_RE.match(text, i):
             # A tag inside a comment open from before is part of the comment.
             hidden[i : tag.end()] = b"\1" * (tag.end() - i)
-            if not comment and (tag.group(2) or tag.group(4)).lower() in BREAK_ELEMENTS:
+            if not comment and raw.breaks_line(
+                (tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)), in_paragraph=True
+            ):
                 breaks.add(tag.end() - 1)
             if not comment and (tag.group(2) or tag.group(4)).lower() in CODE_ELEMENTS:
                 if not raw.code and not tag.group(3):
@@ -1398,6 +1436,17 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         1,
     ),
     ("valid in a list item on one HTML line", "<ul><li>Model-Impact: none -- typo</li><li>note</li></ul>\n", 0),
+    # Only a tag that breaks a line in GitHub's rendered HTML does: <link>
+    # is dropped and joins the text around it, "</li>" with no open <li> is
+    # ignored, and <address> closes a paragraph but is dropped in a <div>.
+    ("declaration joined to text by a dropped tag only", "Summary<link>Model-Impact: none -- typo\n", 1),
+    ("valid declaration split by a dropped tag", "Model-<link>Impact: none -- typo\n", 0),
+    ("valid beside a declaration joined by a dropped tag", "Model-Impact: updated -- step ↔ action\n\nSummary<link>Model-Impact: none -- typo\n", 0),
+    ("declaration joined by a dropped tag in an HTML block only", "<div>Summary<link>Model-Impact: none -- typo</div>\n", 1),
+    ("declaration after a closing tag with no open element only", "Summary</li>Model-Impact: none -- typo\n", 1),
+    ("valid after a tag that closes the paragraph", "Summary<address>Model-Impact: none -- typo\n", 0),
+    ("declaration after a dropped tag in an HTML block only", "<div>Summary<address>Model-Impact: none -- typo</div>\n", 1),
+    ("valid after the closing tag of an open block", "<div>\n\nSummary</div>Model-Impact: none -- typo\n", 0),
     ("valid after a br tag in an HTML block", "<div>Summary<br>Model-Impact: none -- typo</div>\n", 0),
     ("declaration split by a br tag in an HTML block only", "<div>Model-<br>Impact: none -- typo</div>\n", 1),
     (
