@@ -249,6 +249,16 @@ def starts_block(rest: str) -> bool:
     )
 
 
+def placeholder_end(text: str, i: int) -> int | None:
+    """Return the end of a known template placeholder at text[i], or None.
+
+    "<concrete reason ...>" parses as a tag, which the rendered HTML drops;
+    it is kept as text, so validate() still finds the unfilled template.
+    """
+    angle = ANGLE_RE.match(text, i)
+    return angle.end() if angle and normalize_placeholder(angle.group(1)) in KNOWN_PLACEHOLDERS else None
+
+
 class RawHtml:
     """The state of the HTML tokenizer, carried across the raw HTML of the body.
 
@@ -406,6 +416,9 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
             # tag or a "</" bogus comment.
             emit("<")
             i = start + 1
+        elif (end := placeholder_end(line, start)) is not None:
+            emit(line[start:end])
+            i = end
         elif tag:
             start_span()
             raw.open_tag(tag.group(2), closing=bool(tag.group(1)))
@@ -685,6 +698,8 @@ def paragraph_lines(
             begin = 0 if comment else i
             hidden[begin:end] = b"\1" * (end - begin)
             comment = False
+            i = end
+        elif not comment and (end := placeholder_end(text, i)) is not None:
             i = end
         elif tag and not TAGFILTER_RE.match(text, i):
             # A tag inside a comment open from before is part of the comment.
@@ -1121,6 +1136,19 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("updated without mapping", "Model-Impact: updated — Reconcile", 1),
     ("template placeholder", "Model-Impact: updated — <prose rule> ↔ <TLA+ action / property>", 1),
     ("template placeholder spacing", "Model-Impact: none — <Concrete  reason the other side is unaffected>", 1),
+    # A placeholder that parses as a tag is still found, though not shown.
+    (
+        "template placeholder that parses as a tag",
+        "Model-Impact: none -- <concrete reason the other side is unaffected> (TODO)\n",
+        1,
+    ),
+    (
+        "template placeholder that parses as a tag in an HTML block",
+        "<details>\nModel-Impact: none -- <concrete reason the other side is unaffected> (TODO)\n</details>\n",
+        1,
+    ),
+    ("valid with a non-placeholder tag in the reason", "Model-Impact: none -- typo <span class=\"x\">only</span>\n", 0),
+    ("valid with a non-placeholder tag in an HTML block", "<details>\nModel-Impact: none -- typo <kbd>only</kbd>\n</details>\n", 0),
     ("HTML comment only", f"<!-- {VALID_NONE} -->", 1),
     ("fenced block only", f"```\n{VALID_NONE}\n```", 1),
     ("tilde fence only", f"~~~~\n{VALID_NONE}\n~~~~", 1),
