@@ -226,12 +226,19 @@ def html_block_start(rest: str, in_paragraph: bool) -> re.Pattern[str] | None:
 
 
 def starts_block(rest: str) -> bool:
-    """Whether a line ends a lazy paragraph continuation (types 1-6 do, 7 not)."""
+    """Whether a line ends a lazy paragraph continuation.
+
+    A lazy line does not continue the paragraph's containers, so (as in
+    cmark-gfm, which GitHub uses) it is not read as continuing the paragraph
+    when block starts are tried: a lone tag (type 7) starts an HTML block
+    there too, and ends the quote or list item. Only a line inside all the
+    paragraph's containers cannot start a type 7 block.
+    """
     return (
         open_container(rest) is not None
         or FENCE_OPEN_RE.match(rest) is not None
         or THEMATIC_BREAK_RE.match(rest) is not None
-        or html_block_start(rest, in_paragraph=True) is not None
+        or html_block_start(rest, in_paragraph=False) is not None
         or ATX_HEADING_RE.match(rest) is not None
     )
 
@@ -702,9 +709,11 @@ def prose_lines(body: str) -> list[str]:
             end_paragraph()
             continue
         # The block boundary is decided before any inline content: a type 7
-        # block (a lone tag such as <span>) cannot interrupt a paragraph, but
-        # otherwise its lines are raw HTML up to a blank line.
-        block_end = html_block_start(rest, in_paragraph=bool(paragraph))
+        # block (a lone tag such as <span>) cannot interrupt a paragraph it
+        # would continue (inside all its containers, `interrupt`), but after
+        # a lazy line's containers end it starts, and otherwise its lines are
+        # raw HTML up to a blank line.
+        block_end = html_block_start(rest, in_paragraph=interrupt)
         if block_end is not None:
             end_paragraph()
             html_block = block_end
@@ -1104,9 +1113,26 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid in a lone-tag HTML block", "<span>\nModel-Impact: none -- typo\n</span>\n", 0),
     ("valid after a lone-tag HTML block", "<span>\nSummary\n</span>\n\nModel-Impact: none -- typo\n", 0),
     ("valid when a lone tag cannot interrupt a paragraph", "Summary\n<span>\nModel-Impact: none -- typo\n", 0),
+    # A lone tag on a lazy line (outside the quote) starts a type 7 block,
+    # which ends the quote: the declaration is shown, outside the quote.
     (
-        "lone tag is a lazy continuation, not a block",
+        "valid in a lone-tag block that ends a quote's lazy paragraph",
         "> Summary <!-- a\n<span>\nModel-Impact: none -- typo\n> -->\n",
+        0,
+    ),
+    (
+        "duplicate in a lone-tag block that ends a quote's lazy paragraph",
+        "Model-Impact: updated -- step ↔ action\n\n> Summary <!-- a\n<span>\nModel-Impact: none -- typo\n> -->\n",
+        1,
+    ),
+    (
+        "valid indented line in a lone-tag block that ends a quote",
+        "> Summary\n<span>\n    Model-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "lone tag inside the quote cannot interrupt its paragraph only",
+        "> Summary <!-- a\n> <span>\n> Model-Impact: none -- typo\n> -->\n",
         1,
     ),
     # Raw HTML is tokenized as a browser does: attribute values, tags and
