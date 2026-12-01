@@ -97,6 +97,12 @@ HTML_BLOCK_TAGS = (
     "|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary"
     "|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
 )
+# Elements that a browser lays out on their own lines: a <br>, or a block
+# such as <li> or <div>. Removing one of their tags (opening or closing)
+# leaves a line break, so the text on either side is on separate lines.
+BREAK_ELEMENTS = frozenset(
+    ("br", "pre", *(f"h{n}" for n in range(1, 7)), *(t for t in HTML_BLOCK_TAGS.split("|") if "[" not in t))
+)
 # Raw HTML tags, as CommonMark scans them (an attribute value may not hold a
 # line break here, as these are matched within one line).
 TAG_ATTRIBUTE = (
@@ -264,12 +270,15 @@ class RawHtml:
         self.closing = False
         self.joined = False
         self.code = 0
+        # Whether the tag just closed ends a line (BREAK_ELEMENTS).
+        self.broke = False
 
     def open_tag(self, name: str, closing: bool) -> None:
         self.mode, self.name, self.closing, self.expect_value = "tag", name.lower(), closing, False
 
     def close_tag(self) -> None:
         self.mode = "data"
+        self.broke = self.name in BREAK_ELEMENTS
         if self.name in CODE_ELEMENTS:
             self.code = max(0, self.code - 1) if self.closing else self.code + 1
 
@@ -302,33 +311,43 @@ class RawHtml:
             self.mode = "data"
 
 
-def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool, bool]:
+def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | None, bool]:
     """Scan one line of raw HTML as a browser tokenizes it.
 
     Comments, bogus comments ("<!x", "<?"), and tags with their attribute
     values are hidden; any of them may stay open onto the next lines (a
     quoted attribute value may hold "<!--" or a line break). Tags filtered by
     GFM (such as <script>) are escaped, so they are text. Return the text of
-    the line outside hidden spans (None if the whole line is hidden), whether
-    it may hold a declaration (its first visible character is not inside a
-    raw <pre> or <code>), and whether it continues an earlier line: a span it
-    closes opened after visible text on its line, and the span's line breaks
-    are removed with it, so the text after the span joins that line.
+    the line outside hidden spans (None if the whole line is hidden), split
+    into lines at the tags of BREAK_ELEMENTS (such as <br> or <li>), each
+    with whether it may hold a declaration (its first visible character is
+    not inside a raw <pre> or <code>), and whether the first of them
+    continues an earlier line: a span it closes opened after visible text on
+    its line, and the span's line breaks are removed with it, so the text
+    after the span joins that line (unless the span is a line-breaking tag).
     """
-    out: list[str] = []
+    # The visible lines: text, and whether it may hold a declaration (None
+    # until its first visible character).
+    out: list[list] = [["", None]]
     hidden = raw.mode != "data"
     continues = False
-    eligible: bool | None = None
     i = 0
 
     def emit(chunk: str) -> None:
-        nonlocal eligible
-        if eligible is None and chunk.strip():
-            eligible = raw.code == 0
-        out.append(chunk)
+        if out[-1][1] is None and chunk.strip():
+            out[-1][1] = raw.code == 0
+        out[-1][0] += chunk
 
     def start_span() -> None:
-        raw.joined = continues or bool("".join(out).strip())
+        raw.joined = (continues and len(out) == 1) or bool(out[-1][0].strip())
+
+    def tag_closed() -> None:
+        nonlocal continues
+        if raw.broke:
+            raw.broke = False
+            if len(out) == 1 and not out[0][0]:
+                continues = False
+            out.append(["", None])
 
     def end_span() -> None:
         nonlocal hidden, continues
@@ -354,6 +373,7 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool, bool]:
             i = raw.scan_tag(line, i)
             if raw.mode == "data":
                 end_span()
+                tag_closed()
             continue
         start = line.find("<", i)
         if start < 0:
@@ -381,8 +401,8 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool, bool]:
             emit("<")
             i = start + 1
     if hidden:
-        return None, False, False
-    return "".join(out), eligible is not False, continues
+        return None, False
+    return [(text, eligible is not False) for text, eligible in out], continues
 
 
 def reference_definition_end(text: str, i: int) -> int | None:
@@ -491,6 +511,7 @@ def paragraph_lines(
     text = "\n".join(line for line, _ in parts)
     hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
+    breaks: set[int] = set()  # the ends of removed tags that end a line (BREAK_ELEMENTS)
     code_start = 0 if raw.code else None
     i = 0
     while i < len(text):
@@ -516,6 +537,8 @@ def paragraph_lines(
         elif tag and not TAGFILTER_RE.match(text, i):
             # A tag inside a comment open from before is part of the comment.
             hidden[i : tag.end()] = b"\1" * (tag.end() - i)
+            if not comment and (tag.group(2) or tag.group(4)).lower() in BREAK_ELEMENTS:
+                breaks.add(tag.end() - 1)
             if not comment and (tag.group(2) or tag.group(4)).lower() in CODE_ELEMENTS:
                 if tag.group(3):
                     if raw.code == 1 and code_start is not None:
@@ -552,9 +575,9 @@ def paragraph_lines(
     visible: list[tuple[str, bool]] = []
     start, chars, first = 0, [], None
     for k, char in enumerate(text + "\n"):
-        if k < len(text) and hidden[k]:
+        if k < len(text) and hidden[k] and k not in breaks:
             continue
-        if char != "\n":
+        if char != "\n" and k not in breaks:
             if first is None and not char.isspace():
                 first = k
             chars.append(char)
@@ -638,14 +661,15 @@ def prose_lines(body: str) -> list[str]:
         paragraph.clear()
 
     def html_line(line: str) -> None:
-        visible, eligible, continues = scan_raw_html(line, html_state)
+        visible, continues = scan_raw_html(line, html_state)
         if visible is None:
             return
-        if continues:
-            continue_line(visible)
-        else:
-            # A browser drops the leading whitespace of raw HTML text.
-            lines.append((visible.lstrip(), eligible))
+        for index, (text, eligible) in enumerate(visible):
+            if index == 0 and continues:
+                continue_line(text)
+            else:
+                # A browser drops the leading whitespace of raw HTML text.
+                lines.append((text.lstrip(), eligible))
 
     for raw in text.split("\n"):
         rest = raw.expandtabs(4)
@@ -1180,6 +1204,23 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "valid declaration split by a multi-line comment",
         "<details>\nModel-Impact: updated -- step <!-- note\n--> ↔ action\n</details>\n",
         0,
+    ),
+    # A removed <br> or block tag (such as <li>) still ends a line.
+    ("declaration split by a br tag only", "Model-<br>Impact: none -- typo\n", 1),
+    ("valid after a br tag", "Summary<br>Model-Impact: none -- typo\n", 0),
+    ("duplicate split by a br tag", "Model-Impact: none -- typo<br>Model-Impact: updated -- a ↔ b\n", 1),
+    (
+        "duplicate in list items on one HTML line",
+        "<ul><li>Model-Impact: none -- typo</li><li>Model-Impact: updated -- a ↔ b</li></ul>\n",
+        1,
+    ),
+    ("valid in a list item on one HTML line", "<ul><li>Model-Impact: none -- typo</li><li>note</li></ul>\n", 0),
+    ("valid after a br tag in an HTML block", "<div>Summary<br>Model-Impact: none -- typo</div>\n", 0),
+    ("declaration split by a br tag in an HTML block only", "<div>Model-<br>Impact: none -- typo</div>\n", 1),
+    (
+        "duplicate split by a multi-line br tag in an HTML block",
+        '<div>Model-Impact: none -- typo<br\ntitle="x">Model-Impact: updated -- a ↔ b</div>\n',
+        1,
     ),
     (
         "valid declaration split by a multi-line tag",
