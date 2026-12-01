@@ -23,7 +23,10 @@ on the same line) stays open, across blocks and containers, until a raw "-->"
 (if never, the rest of the body). Inside a paragraph, an inline comment or a
 code span may span lines, but only if it is closed in the same paragraph;
 otherwise its opener is plain text, as in CommonMark. "<!--" and "-->" in code
-or paragraph text are plain text.
+or paragraph text are plain text. Raw HTML (HTML blocks and complete inline
+tags) is tokenized as a browser does: tags with their attribute values (which
+may hold "<!--", ">" or line breaks) are not text, and neither is the content
+of a <pre> or <code> element opened in raw HTML, which is a code example.
 
 Inputs:
     --base SHA --head SHA   compute changed files with `git diff base...head`
@@ -57,6 +60,15 @@ COMMENT_OPEN = "<!--"
 COMMENT_CLOSE = "-->"
 # The two comments that close inside their own opener.
 SHORT_COMMENTS = ("<!-->", "<!--->")
+# Elements whose content is a code example, when opened in raw HTML.
+CODE_ELEMENTS = frozenset(("pre", "code"))
+# The start of a tag as a browser tokenizes raw HTML: "<" or "</" and a
+# letter; the name runs up to whitespace, "/" or ">".
+RAW_TAG_START_RE = re.compile(r"<(/?)([A-Za-z][^\s/>]*)")
+# GFM's tagfilter escapes these tags in raw HTML, so they show as text.
+TAGFILTER_RE = re.compile(
+    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[\s/>]|$)", re.IGNORECASE
+)
 BACKTICKS_RE = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 # Container markers, matched against a line whose tabs are expanded: one
@@ -83,6 +95,13 @@ TAG_ATTRIBUTE = (
 )
 OPEN_TAG = rf"<[A-Za-z][A-Za-z0-9-]*(?:{TAG_ATTRIBUTE})*[ \t]*/?>"
 CLOSE_TAG = r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
+# An inline raw tag in a paragraph, which may span lines: groups 1 and 2 are
+# an open tag's "" and name, groups 3 and 4 a closing tag's "/" and name.
+INLINE_TAG_RE = re.compile(
+    r"""<(?:()([A-Za-z][A-Za-z0-9-]*)(?:[ \t\n]+[A-Za-z_:][A-Za-z0-9:._-]*"""
+    r"""(?:[ \t\n]*=[ \t\n]*(?:[^ \t\n"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t\n]*/?"""
+    r"""|(/)([A-Za-z][A-Za-z0-9-]*)[ \t\n]*)>"""
+)
 # An HTML block ends on the first line matching its end pattern (types 1-5),
 # or before a blank line (types 6 and 7, BLANK_LINE_END), or with its
 # containers. Its lines are raw HTML.
@@ -207,76 +226,181 @@ def starts_block(rest: str) -> bool:
     )
 
 
-def scan_raw_html(line: str, comment: bool, joined: bool) -> tuple[str | None, bool, bool]:
-    """Scan one line of raw HTML for comments, as a browser does.
+class RawHtml:
+    """The state of the HTML tokenizer, carried across the raw HTML of the body.
 
-    `comment` says whether a comment is open where the line starts, and
-    `joined` whether that comment opened after visible text on its line. The
-    whole line is scanned, so a comment closed by "-->" may be followed by
-    another "<!--" that stays open onto the next lines. Return the text of the
-    line outside comments, the comment state at its end, and the new `joined`.
-    The text is None when no new line starts here: the whole line is inside a
-    comment, or the comment it closes had visible text before it, which the
-    text after "-->" continues (the comment's line breaks are removed with it).
+    Raw HTML is passed through to the rendered HTML, so a browser reads it as
+    one stream: a comment, a tag (with its attribute values), or a <pre> or
+    <code> element opened in one place may hide or format text elsewhere.
+    `mode` is "data" (text), "comment" (up to "-->"), "bogus" (a "<!x" or
+    "<?" bogus comment, up to ">"), "tag" (up to ">"), or "quoted" (a quoted
+    attribute value, up to `quote`). `joined` says whether the hidden span
+    that is open (a comment or a tag) opened after visible text on its line,
+    and `code` counts the <pre> and <code> elements open in raw HTML.
+    """
+
+    def __init__(self) -> None:
+        self.mode = "data"
+        self.quote = ""
+        self.expect_value = False
+        self.name = ""
+        self.closing = False
+        self.joined = False
+        self.code = 0
+
+    def open_tag(self, name: str, closing: bool) -> None:
+        self.mode, self.name, self.closing, self.expect_value = "tag", name.lower(), closing, False
+
+    def close_tag(self) -> None:
+        self.mode = "data"
+        if self.name in CODE_ELEMENTS:
+            self.code = max(0, self.code - 1) if self.closing else self.code + 1
+
+    def scan_tag(self, text: str, i: int) -> int:
+        """Advance through a tag that is open at text[i]; return where it stops."""
+        while i < len(text):
+            if self.mode == "quoted":
+                close = text.find(self.quote, i)
+                if close < 0:
+                    return len(text)
+                i, self.mode, self.expect_value = close + 1, "tag", False
+                continue
+            char = text[i]
+            i += 1
+            if char == ">":
+                self.close_tag()
+                return i
+            if char == "=":
+                self.expect_value = True
+            elif self.expect_value and char in "\"'":
+                self.mode, self.quote = "quoted", char
+            elif char not in " \t\n\f":
+                self.expect_value = False
+        return i
+
+    def end_block(self) -> None:
+        """An HTML block ended: the ">" of the markup generated after it
+        closes a tag or bogus comment left open (not a quoted value)."""
+        if self.mode in ("tag", "bogus"):
+            self.mode = "data"
+
+
+def scan_raw_html(line: str, raw: RawHtml) -> tuple[str | None, bool]:
+    """Scan one line of raw HTML as a browser tokenizes it.
+
+    Comments, bogus comments ("<!x", "<?"), and tags with their attribute
+    values are hidden; any of them may stay open onto the next lines (a
+    quoted attribute value may hold "<!--" or a line break). Tags filtered by
+    GFM (such as <script>) are escaped, so they are text. Return the text of
+    the line outside hidden spans, and whether it may hold a declaration (its
+    first visible character is not inside a raw <pre> or <code>). The text is
+    None when no new line starts here: the whole line is hidden, or the span
+    it closes had visible text before it, which the text after the span
+    continues (the span's line breaks are removed with it).
     """
     out: list[str] = []
-    hidden = comment
+    hidden = raw.mode != "data"
+    eligible: bool | None = None
     i = 0
-    while True:
-        if comment:
+
+    def emit(chunk: str) -> None:
+        nonlocal eligible
+        if eligible is None and chunk.strip():
+            eligible = raw.code == 0
+        out.append(chunk)
+
+    def start_span() -> None:
+        raw.joined = hidden or bool("".join(out).strip())
+
+    while i < len(line):
+        if raw.mode == "comment":
             close = line.find(COMMENT_CLOSE, i)
             if close < 0:
                 break
-            i, comment = close + len(COMMENT_CLOSE), False
-            hidden = hidden and joined
+            i, raw.mode = close + len(COMMENT_CLOSE), "data"
+            hidden = hidden and raw.joined
             continue
-        start = line.find(COMMENT_OPEN, i)
+        if raw.mode == "bogus":
+            close = line.find(">", i)
+            if close < 0:
+                break
+            i, raw.mode = close + 1, "data"
+            hidden = hidden and raw.joined
+            continue
+        if raw.mode in ("tag", "quoted"):
+            i = raw.scan_tag(line, i)
+            if raw.mode == "data":
+                hidden = hidden and raw.joined
+            continue
+        start = line.find("<", i)
         if start < 0:
-            out.append(line[i:])
+            emit(line[i:])
             break
-        out.append(line[i:start])
-        short = next((c for c in SHORT_COMMENTS if line.startswith(c, start)), None)
-        if short:
-            i = start + len(short)
+        emit(line[i:start])
+        tag = RAW_TAG_START_RE.match(line, start)
+        if line.startswith(COMMENT_OPEN, start):
+            short = next((c for c in SHORT_COMMENTS if line.startswith(c, start)), None)
+            if short:
+                i = start + len(short)
+                continue
+            start_span()
+            i, raw.mode = start + len(COMMENT_OPEN), "comment"
+        elif tag and not TAGFILTER_RE.match(line, start):
+            start_span()
+            raw.open_tag(tag.group(2), closing=bool(tag.group(1)))
+            i = tag.end()
+        elif line.startswith(("<!", "<?"), start) or (
+            line.startswith("</", start) and not line.startswith("</>", start) and start + 2 < len(line)
+        ):
+            start_span()
+            i, raw.mode = start + 2, "bogus"
         else:
-            i, comment = start + len(COMMENT_OPEN), True
-            joined = hidden or bool("".join(out).strip())
-    return (None if hidden else "".join(out)), comment, joined
+            emit("<")
+            i = start + 1
+    if hidden:
+        return None, False
+    return "".join(out), eligible is not False
 
 
-def paragraph_lines(parts: list[tuple[str, bool]], comment: bool, joined: bool = False) -> tuple[list[str], bool]:
-    """Resolve the inline comments and code spans of one whole paragraph.
+def paragraph_lines(parts: list[tuple[str, bool]], raw: RawHtml) -> list[str]:
+    """Resolve the inline comments, raw tags and code spans of one paragraph.
 
     `parts` are the paragraph's lines (after their containers), each with
     whether it may hold a declaration. As in CommonMark, an inline comment
     or code span is recognized only when its closer ("-->", or a backtick run
     of the same length) occurs later in the same paragraph; an opener without
-    one is plain text and hides nothing. The leftmost opener wins, and
-    backslash escapes are honored outside code. A closed comment is removed
-    with any line break in it, so text after its "-->" continues the line the
-    comment started on. A closed code span is kept as text.
+    one is plain text and hides nothing. A raw tag is recognized only when it
+    is complete (it may span lines). The leftmost opener wins, and backslash
+    escapes are honored outside code. A closed comment or a raw tag is removed
+    with any line break in it, so text after it continues the line it started
+    on. A closed code span is kept as text, and so is the content of a raw
+    <pre> or <code> element (`raw.code`).
 
-    `comment` says whether a comment opened in raw HTML before the paragraph
-    is still open. Paragraph text is escaped in the HTML, so only the "-->"
-    of the paragraph's first inline comment closes it; until then the
-    paragraph is hidden. The paragraph's own start is inside that comment
-    too, so if the comment opened after visible text on its line (`joined`),
-    the text after "-->" continues that line and is not a line of its own. A
-    paragraph never leaves a comment open, as an unclosed "<!--" in it is
-    text.
+    `raw` is the state of the raw HTML before the paragraph. Paragraph text is
+    escaped in the HTML, so if a comment opened in raw HTML is still open,
+    only the "-->" of the paragraph's first inline comment closes it; until
+    then the paragraph is hidden. The paragraph's own start is inside that
+    comment too, so if the comment opened after visible text on its line
+    (`raw.joined`), the text after "-->" continues that line and is not a
+    line of its own. A quoted attribute value left open in raw HTML cannot be
+    closed by escaped text, so it hides the whole paragraph. A paragraph never
+    leaves a comment open, as an unclosed "<!--" in it is text.
 
-    Return the visible lines (split at the line breaks outside comments)
-    that start on an eligible line and not inside a code span, and whether
-    the earlier comment is still open.
+    Return the visible lines (split at the line breaks outside hidden spans)
+    that start on an eligible line and whose first visible character is not
+    in a code span or a raw <pre> or <code> element.
     """
-    if not parts:
-        return [], comment
-    continues_earlier_line = comment and joined
+    if not parts or raw.mode == "quoted":
+        return []
+    comment = raw.mode == "comment"
+    continues_earlier_line = comment and raw.joined
     text = "\n".join(line for line, _ in parts)
-    hidden = bytearray(len(text))  # inside a comment: removed from the text
-    in_code = bytearray(len(text))  # past the opener of a code span
+    hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
+    in_code = bytearray(len(text))  # past the opener of a code span or raw code
+    code_start = 0 if raw.code else None
     i = 0
     while i < len(text):
+        tag = INLINE_TAG_RE.match(text, i) if text[i] == "<" else None
         if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
             i += 2
         elif text.startswith(COMMENT_OPEN, i):
@@ -295,6 +419,20 @@ def paragraph_lines(parts: list[tuple[str, bool]], comment: bool, joined: bool =
             hidden[begin:end] = b"\1" * (end - begin)
             comment = False
             i = end
+        elif tag and not TAGFILTER_RE.match(text, i):
+            # A tag inside a comment open from before is part of the comment.
+            hidden[i : tag.end()] = b"\1" * (tag.end() - i)
+            if not comment and (tag.group(2) or tag.group(4)).lower() in CODE_ELEMENTS:
+                if tag.group(3):
+                    if raw.code == 1 and code_start is not None:
+                        in_code[code_start:i] = b"\1" * (i - code_start)
+                        code_start = None
+                    raw.code = max(0, raw.code - 1)
+                else:
+                    if raw.code == 0:
+                        code_start = tag.end()
+                    raw.code += 1
+            i = tag.end()
         elif text[i] == "`":
             run = BACKTICKS_RE.match(text, i)
             assert run is not None
@@ -310,22 +448,27 @@ def paragraph_lines(parts: list[tuple[str, bool]], comment: bool, joined: bool =
         else:
             i += 1
     if comment:
-        return [], True
+        return []
+    raw.mode = "data"
+    if code_start is not None:
+        in_code[code_start:] = b"\1" * (len(text) - code_start)
     # The source line each position is on.
     line_of = [index for index, (line, _) in enumerate(parts) for _ in range(len(line) + 1)]
     visible: list[str] = []
-    start, chars = 0, []
+    start, chars, first = 0, [], None
     for k, char in enumerate(text + "\n"):
         if k < len(text) and hidden[k]:
             continue
         if char != "\n":
+            if first is None and not char.isspace():
+                first = k
             chars.append(char)
             continue
         starts_line = not (start == 0 and continues_earlier_line)
-        if starts_line and parts[line_of[start]][1] and not (start < len(text) and in_code[start]):
+        if starts_line and parts[line_of[start]][1] and not (first is not None and in_code[first]):
             visible.append("".join(chars))
-        start, chars = k + 1, []
-    return visible, False
+        start, chars, first = k + 1, [], None
+    return visible
 
 
 def prose_lines(body: str) -> list[str]:
@@ -349,8 +492,10 @@ def prose_lines(body: str) -> list[str]:
     holding only one complete tag such as <span>) ends before a blank line;
     like a fence, each also ends with its containers. A type 7 block cannot
     interrupt a paragraph, so the block boundary is decided before the
-    paragraph's inline content. Their lines are raw HTML, scanned to
-    the end of the line for comments (scan_raw_html). Whether a comment is
+    paragraph's inline content. Their lines are raw HTML, tokenized to the
+    end of the line (scan_raw_html, with the state in RawHtml): comments,
+    tags and attribute values are hidden, and a line that starts in a raw
+    <pre> or <code> is a code example. Whether a comment is
     open in the rendered HTML is tracked apart from the blocks: once opened in
     raw HTML, it hides every later line, across blocks and containers, until a
     raw "-->" closes it. That is in an HTML block line or at the end of an
@@ -371,10 +516,8 @@ def prose_lines(body: str) -> list[str]:
     fence: str | None = None
     # The end pattern of the open HTML block (html_block_start).
     html_block: re.Pattern[str] | None = None
-    # Whether an HTML comment is open in the rendered HTML, and whether it
-    # opened in raw HTML after visible text on its line (scan_raw_html).
-    comment = False
-    joined = False
+    # The state of the raw HTML read so far (RawHtml).
+    html_state = RawHtml()
     # The lines of the open paragraph, each with whether it may hold a
     # declaration (4+ columns of indentation make a line code-like).
     paragraph: list[tuple[str, bool]] = []
@@ -382,15 +525,12 @@ def prose_lines(body: str) -> list[str]:
     empty_item: int | None = None
 
     def end_paragraph() -> None:
-        nonlocal comment
-        visible, comment = paragraph_lines(paragraph, comment, joined)
-        lines.extend(visible)
+        lines.extend(paragraph_lines(paragraph, html_state))
         paragraph.clear()
 
     def html_line(line: str) -> None:
-        nonlocal comment, joined
-        visible, comment, joined = scan_raw_html(line, comment, joined)
-        if visible is not None:
+        visible, eligible = scan_raw_html(line, html_state)
+        if visible is not None and eligible:
             # A browser drops the leading whitespace of raw HTML text.
             lines.append(visible.lstrip())
 
@@ -414,15 +554,19 @@ def prose_lines(body: str) -> list[str]:
                     continue
                 if html_block is BLANK_LINE_END and not rest.strip():
                     html_block = None
+                    html_state.end_block()
                     continue
                 html_line(rest)
                 if html_block.search(rest):
                     html_block = None
+                    html_state.end_block()
                 continue
             # The block's container ended, which closes the block too (but
             # not a comment open in the rendered HTML).
             fence = None
-            html_block = None
+            if html_block is not None:
+                html_block = None
+                html_state.end_block()
             end_paragraph()
         elif paragraph and matched == len(containers) and SETEXT_UNDERLINE_RE.match(rest):
             # The paragraph becomes a heading and ends.
@@ -465,13 +609,14 @@ def prose_lines(body: str) -> list[str]:
             # rendered HTML.
             if html_block.search(rest):
                 html_block = None
+                html_state.end_block()
             continue
         if ATX_HEADING_RE.match(rest):
             # A heading is never a declaration line, and no paragraph
             # continues after it. An inline comment in it may still close a
             # comment opened earlier.
             end_paragraph()
-            _, comment = paragraph_lines([(rest, False)], comment)
+            paragraph_lines([(rest, False)], html_state)
             continue
         if rest.startswith("    ") and not paragraph:
             continue
@@ -857,6 +1002,45 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "> Summary <!-- a\n<span>\nModel-Impact: none -- typo\n> -->\n",
         1,
     ),
+    # Raw HTML is tokenized as a browser does: attribute values, tags and
+    # <pre>/<code> content are not body text, in HTML blocks and paragraphs.
+    ("valid after a comment opener in an attribute", '<div title="<!--">Summary</div>\n\nModel-Impact: none -- typo\n', 0),
+    (
+        "duplicate around a comment opener in an attribute",
+        'Model-Impact: updated -- a ↔ b\n\n<div title="<!--">Summary</div>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        "declaration in a raw pre/code example only",
+        "<details>\n<pre><code>\n    Model-Impact: none -- typo\n</code></pre>\n</details>\n",
+        1,
+    ),
+    (
+        "valid beside a raw pre/code example",
+        "<details>\n<pre><code>\n    Model-Impact: none -- typo\n</code></pre>\n</details>\n\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "valid after '>' and a comment opener in an attribute",
+        '<div title="a>b <!--">Summary</div>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        "duplicate around '>' and a comment opener in an attribute",
+        'Model-Impact: updated -- a ↔ b\n\n<div title="a>b <!--">Summary</div>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    ("duplicate after an empty inline element", "Model-Impact: none -- typo\n\n<span></span>Model-Impact: updated -- a ↔ b\n", 1),
+    ("valid after an empty inline element", "<span></span>Model-Impact: none -- typo\n", 0),
+    ("text before an inline element is not a line start only", "Summary <span></span>Model-Impact: none -- typo\n", 1),
+    ("declaration in a multi-line attribute value only", '<div title="\nModel-Impact: none -- typo\n">x</div>\n', 1),
+    ("declaration in an attribute left open only", '<div title="x\n\nModel-Impact: none -- typo\n', 1),
+    ("valid with an attribute left open at the end", 'Model-Impact: none -- typo\n\n<div title="x\n', 0),
+    ("valid after an unquoted tag left open at a block end", "<div title=x\n\nModel-Impact: none -- typo\n", 0),
+    ("pre HTML block across a blank line only", "<pre>\n\nModel-Impact: none -- typo\n</pre>\n", 1),
+    ("inline raw code in a paragraph only", "<code>Model-Impact: none -- typo</code>\n", 1),
+    ("valid after inline raw code closes", "Summary <code>x\n</code>\nModel-Impact: none -- typo\n", 0),
+    ("valid after a filtered tag, which is text", "<script>x</script>\n\nModel-Impact: none -- typo\n", 0),
 )
 WATCHED_PATHS = (
     "README.md",
