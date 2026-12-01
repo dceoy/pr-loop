@@ -438,29 +438,10 @@ def reference_definition_end(text: str, i: int) -> int | None:
     space = REFERENCE_SPACE_RE.match(text, label.end())
     assert space is not None
     j = space.end()
-    if text.startswith("<", j):
-        angle = REFERENCE_ANGLE_DESTINATION_RE.match(text, j)
-        if not angle:
-            return None
-        k = angle.end()
-    else:
-        k, depth = j, 0
-        while k < len(text):
-            char = text[k]
-            if char == "\\" and k + 1 < len(text) and text[k + 1] in ASCII_PUNCTUATION:
-                k += 2
-                continue
-            if char.isspace() or ord(char) < 0x20 or char == "\x7f":
-                break
-            if char == "(":
-                depth += 1
-            elif char == ")":
-                if not depth:
-                    break
-                depth -= 1
-            k += 1
-        if k == j or depth:
-            return None
+    # Only ASCII spaces and controls end it, not other Unicode spaces.
+    k = link_destination_end(text, j)
+    if k is None or (k == j and not text.startswith("<", j)):
+        return None
     ends = []
     space = REFERENCE_SPACE_RE.match(text, k)
     assert space is not None
@@ -1485,6 +1466,19 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid after a reference without a title", "[guide]: https://example.org\nModel-Impact: none -- typo\n", 0),
     ("valid after a reference and a blank line", "[guide]: <https://example.org> 'title'\n\nModel-Impact: none -- typo\n", 0),
     ("valid after an unclosed reference title, which is text", '[guide]: https://example.org "x\nModel-Impact: none -- typo\n', 0),
+    # A destination ends only at an ASCII space or control character, so a
+    # Unicode space (U+3000 here) is part of it and the title after it counts.
+    (
+        "declaration in a reference title after a non-ASCII path only",
+        "[guide]: docs/日本語　版 \"notes\nModel-Impact: none -- typo\n\"\n",
+        1,
+    ),
+    (
+        "valid beside a reference title after a non-ASCII path",
+        "Model-Impact: updated -- a ↔ b\n\n[guide]: docs/日本語　版 \"notes\nModel-Impact: none -- typo\n\"\n",
+        0,
+    ),
+    ("valid after a reference with a non-ASCII path", "[guide]: docs/日本語　版 \"notes\"\nModel-Impact: none -- typo\n", 0),
     ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
 )
 WATCHED_PATHS = (
