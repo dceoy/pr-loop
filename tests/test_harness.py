@@ -6,7 +6,7 @@ import copy
 import json
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import e2e
 import pytest
@@ -138,6 +138,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
         ]
         return result_of(prs, "stopped"), live
     if scenario_id == "failed-ci":
+        f["failed_checks"] = [{"kind": "check", "name": "test", "app": None}]  # what the live fixture would record
         live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
@@ -401,6 +402,57 @@ class TestScenario:
         failures = run_expectations(scenario, state, result, live)
         assert not any("live.ci.feature" in f for f in failures)
         assert any("live.ci_scopes.feature.head eq 'passed' failed (actual 'failed')" in f for f in failures)
+
+    def test_a_remediated_check_missing_from_the_new_head_does_not_pass(self) -> None:
+        """The failed check must succeed again on the head even when another check passes and the merge is green."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        merge_url = "https://github.com/OWNER/REPO/runs/3"
+        live["checks"]["feature"] = [
+            live_check("lint", "head", SHA["new1"], "success", RUN_URL),
+            live_check("test", "merge", "c" * 40, "success", merge_url, id=3),
+        ]
+        live["pr"]["feature"]["merge_coverage"] = "validated"
+        result["prs"][0]["selected_checks"][0].update({"scope": "merge", "url": merge_url})
+        failures = run_expectations(scenario, state, result, live)
+        assert any(
+            "explicitly succeeded again on the live head and on each validated test-merge" in f for f in failures
+        )
+
+    @pytest.mark.parametrize("target", ["head", "merge"])
+    @pytest.mark.parametrize("defect", ["missing", "other_app", "other_kind", "failure", "pending"])
+    def test_the_remediated_check_must_succeed_on_every_target(self, target: str, defect: str) -> None:
+        """Each target SHA needs a green run with the failed check's kind, app, and name."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        merge_url = "https://github.com/OWNER/REPO/runs/3"
+        runs: dict[str, JsonObject | None] = {
+            "head": live_check("test", "head", SHA["new1"], "success", RUN_URL),
+            "merge": live_check("test", "merge", "c" * 40, "success", merge_url, id=3),
+        }
+        changed = cast("JsonObject", runs[target])
+        runs[target] = {
+            "missing": None,
+            "other_app": {**changed, "app": 1},
+            "other_kind": {**changed, "kind": "status"},
+            "failure": {**changed, "conclusion": "failure"},
+            "pending": {**changed, "status": "in_progress", "conclusion": None},
+        }[defect]
+        live["checks"]["feature"] = [run for run in runs.values() if run]
+        live["pr"]["feature"]["merge_coverage"] = "validated"
+        failures = run_expectations(scenario, state, result, live)
+        assert any("explicitly succeeded again" in f for f in failures), failures
+
+    def test_a_validated_merge_without_the_check_does_not_pass(self) -> None:
+        """A validated test-merge with no run of the failed check is a missing target, not a pass."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["pr"]["feature"]["merge_coverage"] = "validated"
+        failures = run_expectations(scenario, state, result, live)
+        assert any("explicitly succeeded again" in f for f in failures), failures
 
     def test_unvalidated_merge_coverage_is_not_passed(self) -> None:
         """An exposed test-merge commit that was not validated makes the effective CI status unknown."""

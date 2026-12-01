@@ -28,7 +28,7 @@ OP_FIELDS = {
     "push": {"branches"},
     "open_pr": {"alias", "head", "base", "title", "body"},
     "review": {"pr", "identity", "event", "commit", "body", "comments", "record"},
-    "wait_checks": {"pr", "commit", "conclusion", "timeout_seconds"},
+    "wait_checks": {"pr", "commit", "conclusion", "timeout_seconds", "record"},
 }
 REQUIRED_OP_FIELDS = {
     "commit": {"branch", "files", "message", "record"},
@@ -39,7 +39,7 @@ REQUIRED_OP_FIELDS = {
     "wait_checks": {"pr", "commit", "conclusion"},
 }
 LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
-DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "change_requests"})
+DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "targets", "change_requests"})
 # Op fields that the runtime passes through resolve(); files are resolved per file content.
 RESOLVED_FIELDS = {
     "commit": ("files", "message"),
@@ -121,8 +121,8 @@ class GitHub(Protocol):
         """Submit a pull request review and return its ID."""
         ...
 
-    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None:
-        """Block until every check run on the commit has completed."""
+    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> list[JsonObject]:
+        """Block until every check run on the commit has completed; return the identities that have the conclusion."""
         ...
 
     def push(self, workdir: Path, refspecs: list[str]) -> None:
@@ -243,6 +243,7 @@ class _Scope:
 
     branches: set[str] = field(default_factory=lambda: {"main"})
     records: set[str] = field(default_factory=set[str])
+    non_text: set[str] = field(default_factory=set[str])  # records whose value is not a string (review IDs, lists)
     aliases: set[str] = field(default_factory=set[str])
     pushed: set[str] = field(default_factory=set[str])
 
@@ -287,10 +288,14 @@ def _check_review(where: str, op: JsonObject, scope: _Scope, scenario: JsonObjec
         problems.append(f"{where}: event must be one of {REVIEW_EVENTS}")
     if "record" in op:
         scope.records.add(op["record"])
+        scope.non_text.add(op["record"])
     return problems
 
 
 def _check_wait_checks(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    if "record" in op:
+        scope.records.add(op["record"])
+        scope.non_text.add(op["record"])
     return _check_pr_alias(where, op, scope)
 
 
@@ -320,7 +325,35 @@ def _validate_op(index: int, op: object, scope: _Scope, scenario: JsonObject) ->
         return invalid
     refs = (_ref_problem(where, ref, scope, scenario) for ref in _runtime_refs([op[f] for f in _resolved(kind, op)]))
     problems = [problem for problem in refs if problem]
+    problems.extend(_text_problems(where, _text_slots(kind, op), scope))
     return problems + _OP_CHECKS[kind](where, op, scope, scenario)
+
+
+def _text_slots(kind: str, op: JsonObject) -> list[JsonValue]:
+    """Return the values of an op that the runtime uses as strings (file contents, messages, titles, bodies, SHAs)."""
+    slots: list[JsonValue] = []
+    for name in _resolved(kind, op):
+        if name == "files":
+            slots.extend(cast("JsonObject", op[name]).values())
+        elif name != "comments":
+            slots.append(op[name])
+    return slots
+
+
+def _text_problems(where: str, slots: list[JsonValue], scope: _Scope) -> list[str]:
+    """Return a problem for each whole-string ``$path`` in a string-typed slot that would expand to a non-string.
+
+    ``$pr_number.x`` and ``$fixture.<review or check record>`` are integers or lists; ``${...}`` interpolation
+    converts to text, so it is the form to use there.
+    """
+    problems: list[str] = []
+    for slot in slots:
+        if not (isinstance(slot, str) and slot.startswith("$") and not slot.startswith("${")):
+            continue
+        root, _, name = slot[1:].partition(".")
+        if root == "pr_number" or (root == "fixture" and name in scope.non_text):
+            problems.append(f"{where}: {slot} is not text; interpolate it as ${{{slot[1:]}}} in a string field")
+    return problems
 
 
 def _resolved(kind: str, op: JsonObject) -> list[str]:
@@ -366,6 +399,7 @@ def _validate_input(scenario: JsonObject, scope: _Scope) -> list[str]:
     else:
         refs = (_ref_problem("input", ref, scope, scenario) for ref in _runtime_refs(spec["prompt"]))
         problems.extend(problem for problem in refs if problem)
+        problems.extend(_text_problems("input", [spec["prompt"]], scope))
     prs = spec.get("prs")
     if not _text_list(prs) or not set(cast("list[str]", prs)) <= scope.aliases:
         problems.append("input.prs must list created PR aliases")
@@ -592,7 +626,11 @@ class _FixtureApplier:
             self.state.fixture[op["record"]] = review_id
 
     def _wait_checks(self, op: JsonObject, ctx: JsonObject) -> None:
-        self.github.wait_checks(resolve(op["commit"], ctx), op["conclusion"], op.get("timeout_seconds", 900))
+        identities = self.github.wait_checks(
+            resolve(op["commit"], ctx), op["conclusion"], op.get("timeout_seconds", 900)
+        )
+        if "record" in op:
+            self.state.fixture[op["record"]] = identities
 
 
 def apply_fixture(
@@ -668,6 +706,11 @@ class DryRunGitHub:
         )
         return review_id
 
-    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None:
-        """Record the wait for check runs."""
+    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> list[JsonObject]:
+        """Record the wait for check runs.
+
+        Returns:
+            A placeholder identity for the check that a live run would observe with the conclusion.
+        """
         self.calls.append(f"wait for check runs on {commit[:12]} to complete with {conclusion} (<= {timeout_seconds}s)")
+        return [{"kind": "check", "name": f"<check with {conclusion}>", "app": None}]

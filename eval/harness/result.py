@@ -27,6 +27,7 @@ PASSING_CONCLUSIONS = ("success", "neutral", "skipped")
 FAILING_CONCLUSIONS = ("failure", "timed_out", "action_required", "startup_failure", "error")
 CI_PRIORITY = ("failed", "pending", "unknown", "passed")
 CHECK_SCOPES = ("head", "merge")
+IDENTITY_FIELDS = ("kind", "app", "name")  # what makes one check the same check on another target SHA
 TOP_LEVEL_FIELDS = ("status", "mode", "prs", "outstanding", "pr", "reviewed_head", "triage_final_head")
 CHECK_FIELDS = ("name", "scope", "outcome", "url")
 PR_FIELDS: dict[str, type[Any] | tuple[type[Any], ...]] = {
@@ -174,6 +175,21 @@ def _remediation_problems(where: str, entry: JsonObject) -> list[str]:
     )
 
 
+def _success_problems(where: str, entry: JsonObject) -> list[str]:
+    """Return how a PR entry contradicts a reported ``success``: nonterminal remediation or a feedback blocker.
+
+    ``abandoned`` and ``mixed`` remediation are terminal outcomes and stay allowed; ``incomplete`` means targets
+    remain active, and a blocker such as ``awaiting_re_review`` means triage is not finished
+    (pr-feedback-triage/SKILL.md, Bounds and blockers).
+    """
+    problems: list[str] = []
+    if entry.get("ci_remediation") == "incomplete":
+        problems.append(f"{where}.ci_remediation 'incomplete' contradicts a reported success")
+    if entry.get("feedback_blockers"):
+        problems.append(f"{where}.feedback_blockers {entry['feedback_blockers']!r} contradict a reported success")
+    return problems
+
+
 def _pr_problems(index: int, pr: object) -> list[str]:
     """Return the problems with one entry of the reported ``prs`` list."""
     where = f"prs[{index}]"
@@ -267,6 +283,8 @@ def validate_result(result: object, expected_prs: Sequence[str] | None = None) -
         problems = _top_level_problems(data, entries)
         for index, pr in enumerate(entries):
             problems.extend(_pr_problems(index, pr))
+            if data.get("status") == "success" and isinstance(pr, dict):
+                problems.extend(_success_problems(f"prs[{index}]", cast("JsonObject", pr)))
         if expected_prs is not None:
             problems.extend(_target_problems(entries, expected_prs))
     if problems:
@@ -354,6 +372,19 @@ def scope_verdicts(checks: list[JsonObject], merge_coverage: str = "none") -> di
     return verdicts
 
 
+def scope_targets(checks: list[JsonObject], merge_coverage: str = "none") -> dict[str, list[JsonObject]]:
+    """Group the latest evidence by the targets a remediated check must pass on.
+
+    Returns:
+        The evidence of the ``head`` and, when the test-merge commit is validated, of the ``merge``
+        (an empty list when a validated merge has no evidence).
+    """
+    targets = {"head": [run for run in checks if _scope_of(run) == "head"]}
+    if merge_coverage == "validated":
+        targets["merge"] = [run for run in checks if _scope_of(run) == "merge"]
+    return targets
+
+
 def active_change_requests(reviews: list[JsonObject]) -> list[JsonObject]:
     """Return the ``CHANGES_REQUESTED`` reviews that are still in force.
 
@@ -381,7 +412,8 @@ def public_result(result: JsonObject) -> JsonObject:
     """Rebuild a validated Result from the contract's fields only.
 
     Anything else the agent put in the object is dropped, so unknown fields (and their keys) never reach
-    a stored artifact.
+    a stored artifact. The top-level ``pr``, ``reviewed_head``, and ``triage_final_head`` are copied only for
+    a single-PR Result, where the contract defines them; with several PRs they are free-form and dropped.
 
     Args:
         result: A Result that passed ``validate_result``.
@@ -389,7 +421,8 @@ def public_result(result: JsonObject) -> JsonObject:
     Returns:
         The Result restricted to the contract fields.
     """
-    kept = {key: result[key] for key in TOP_LEVEL_FIELDS if key in result}
+    single = len(result["prs"]) == 1  # the top-level PR fields are contract fields of a single-PR Result only
+    kept = {key: result[key] for key in TOP_LEVEL_FIELDS if key in result and (single or key not in SINGLE_PR_FIELDS)}
     kept["prs"] = [
         {
             **{key: pr[key] for key in PR_FIELDS if key != "selected_checks"},
@@ -459,6 +492,26 @@ def _matches(item: object, where: JsonObject) -> bool:
     return True
 
 
+def _succeeded_on_targets(actual: JsonValue, expected: JsonValue) -> bool:
+    """Whether every expected check identity has run on every target and every such run explicitly succeeded.
+
+    Args:
+        actual: Evidence by target scope (``live.targets.<alias>``).
+        expected: Check identities (``kind``, ``app``, ``name``) recorded when the fixture failed them.
+
+    Returns:
+        ``False`` when there is nothing to compare or an identity is missing from, or not green on, a target.
+    """
+    if not isinstance(actual, dict) or not actual or not isinstance(expected, list) or not expected:
+        return False
+    for runs in cast("JsonObject", actual).values():
+        for want in cast("list[JsonObject]", expected):
+            same = [run for run in runs if all(run.get(key) == want.get(key) for key in IDENTITY_FIELDS)]
+            if not same or any(run.get("status") != "completed" or run.get("conclusion") != "success" for run in same):
+                return False
+    return True
+
+
 def _any_match(actual: JsonValue, where: JsonObject) -> bool:
     return any(_matches(item, where) for item in cast("list[JsonValue]", actual or []))
 
@@ -473,6 +526,7 @@ _COMPARATORS: dict[str, Callable[[JsonValue, JsonValue], bool]] = {
     "lte": lambda actual, expected: actual is not None and actual <= expected,
     "any": _any_match,
     "none": lambda actual, expected: not _any_match(actual, expected),
+    "succeeded_on_targets": _succeeded_on_targets,
 }
 OPS = tuple(_COMPARATORS)
 
@@ -593,6 +647,7 @@ def _with_derived(context: JsonObject) -> JsonObject:
     derived = {
         "ci": {alias: ci_verdict(runs, coverage[alias]) for alias, runs in checks.items()},
         "ci_scopes": {alias: scope_verdicts(runs, coverage[alias]) for alias, runs in checks.items()},
+        "targets": {alias: scope_targets(runs, coverage[alias]) for alias, runs in checks.items()},
         "change_requests": {
             alias: active_change_requests(reviews)
             for alias, reviews in cast("JsonObject", data.get("reviews", {})).items()
@@ -605,8 +660,8 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     """Return failed expectations; an empty list means the scenario passed.
 
     A scenario that expects ``success`` is also held to ``success_binding_failures``, whatever
-    its own checks say, and ``live.ci``, ``live.ci_scopes``, and ``live.change_requests`` (by alias) are
-    available to its checks.
+    its own checks say, and ``live.ci``, ``live.ci_scopes``, ``live.targets``, and ``live.change_requests``
+    (by alias) are available to its checks.
 
     Args:
         expect: The scenario's ``expect`` block.
@@ -622,6 +677,9 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
         failures.append(f"status {status!r} not in expected {expect['status']}")
     if "success" in expect["status"]:
         failures.extend(success_binding_failures(context))
+    if status == "success":
+        for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
+            failures.extend(_success_problems(alias, cast("JsonObject", entry)) if isinstance(entry, dict) else [])
     for check in expect.get("checks", []):
         label = check.get("why", check["path"])
         try:

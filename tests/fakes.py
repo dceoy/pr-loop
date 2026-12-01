@@ -84,6 +84,9 @@ class FakeGh:
         self.pull_later: dict[int, JsonObject] = {}
         self.repo_names: dict[str, str] = {}
         self.missing_repos: set[str] = set()
+        self.empty_repos: set[str] = set()
+        self.headless_repos: set[str] = set()
+        self.moving_pulls: set[int] = set()
 
     def __call__(
         self,
@@ -145,6 +148,9 @@ class FakeGh:
         self.requests.append((method, path, payload, token))
         if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path) and path.lower() in self.missing_repos:
             return completed(cmd, 1, "", "HTTP 404\n")
+        repo_of_ref = path.split("/git/ref/heads/")[0].removeprefix("/repos/").lower()
+        if method == "GET" and "/git/ref/heads/" in path and repo_of_ref in self.empty_repos:
+            return completed(cmd, 1, "", "HTTP 409 Git Repository is empty\n")
         if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
             return completed(cmd, 1, "", "boom\n")
         body = self._route(method, path, token)
@@ -166,6 +172,7 @@ class FakeGh:
             ("GET", r"/commits/[0-9a-f]+$", self._commit),
             ("GET", r"/git/ref/pull/\d+/merge$", self._merge_ref),
             ("GET", r"^/repos/[^/]+/[^/]+$", self._repository),
+            ("GET", r"/git/ref/heads/", self._branch_ref),
             ("GET", r"/git/matching-refs/", lambda _path, _tok: self.refs),
             ("GET", r"/pulls/\d+$", self._pull),
         ]
@@ -202,7 +209,13 @@ class FakeGh:
             "state": "open",
             "merged": False,
         }
-        return {**pull, **self.pull_overrides.get(number, {}), **later}
+        moving: JsonObject = {"head": {"sha": f"{self.pull_reads[number]:040x}", "ref": head}}
+        return {
+            **pull,
+            **self.pull_overrides.get(number, {}),
+            **later,
+            **(moving if number in self.moving_pulls else {}),
+        }
 
     def _reviews(self, path: str, _token: str) -> JsonValue:
         number = int(path.split("/")[-2])
@@ -224,7 +237,13 @@ class FakeGh:
 
     def _repository(self, path: str, _token: str) -> JsonValue:
         full_name = self.repo_names.get(path.removeprefix("/repos/").lower(), path.removeprefix("/repos/"))
-        return {"id": zlib.crc32(full_name.lower().encode()), "full_name": full_name}
+        repository: JsonObject = {"id": zlib.crc32(full_name.lower().encode()), "full_name": full_name}
+        if full_name.lower() not in self.headless_repos:
+            repository["default_branch"] = "main"
+        return repository
+
+    def _branch_ref(self, path: str, _token: str) -> JsonValue:
+        return {"ref": path.split("/git/ref/", 1)[1]}
 
     def set_merge(self, number: int, merge: str, parents: list[str], *, ref: bool = True) -> None:
         """Expose a test-merge commit on a PR with the given ordered parents and, optionally, its merge ref."""

@@ -36,6 +36,8 @@ CHECK: JsonObject = {
     "url": "https://github.com/o/r/runs/1",
 }
 ABANDONED: JsonObject = {"name": "lint", "scope": "merge", "outcome": "abandoned", "url": None}
+IDENT: JsonObject = {"kind": "check", "app": 1, "name": "test"}
+GREEN: JsonObject = {**IDENT, "status": "completed", "conclusion": "success"}
 CONTEXT: JsonObject = {"a": {"b": [10, {"c": "deep"}]}, "name": "x"}
 
 
@@ -139,7 +141,26 @@ class TestParse:
         self, remediation: str, checks: list[JsonObject]
     ) -> None:
         """Each remediation value is consistent with the selected-check outcomes it summarizes."""
+        entry = pr_entry(1, ci_remediation=remediation, selected_checks=checks)
+        validate_result(result_of([entry], "stopped"))
+
+    @pytest.mark.parametrize("remediation", ["abandoned", "mixed"])
+    def test_a_terminal_non_green_remediation_is_a_valid_success(self, remediation: str) -> None:
+        """Abandoned and mixed remediation are terminal outcomes, so they may accompany success."""
+        checks = [ABANDONED] if remediation == "abandoned" else [CHECK, ABANDONED]
         validate_result(result_of([pr_entry(1, ci_remediation=remediation, selected_checks=checks)]))
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"ci_remediation": "incomplete"}, r"prs\[1\].ci_remediation 'incomplete' contradicts a reported success"),
+            ({"feedback_blockers": ["awaiting_re_review"]}, r"prs\[1\].feedback_blockers .* contradict"),
+        ],
+    )
+    def test_success_cannot_report_unfinished_triage(self, change: JsonObject, message: str) -> None:
+        """A success with nonterminal remediation or a remaining feedback blocker is rejected."""
+        with pytest.raises(ResultError, match=message):
+            validate_result(result_of([pr_entry(1), pr_entry(2, **change)]))
 
     def test_valid_result_passes(self) -> None:
         """A complete result validates without raising."""
@@ -237,6 +258,16 @@ class TestCompare:
             ("none", [{"k": 1}], {"k": 2}, True),
             ("none", [{"k": 1}], {"k": {"ne": 2}}, False),
             ("none", None, {"k": 1}, True),
+            ("succeeded_on_targets", {"head": [GREEN]}, [IDENT], True),
+            ("succeeded_on_targets", {"head": [GREEN], "merge": [GREEN]}, [IDENT], True),
+            ("succeeded_on_targets", {"head": [GREEN], "merge": []}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [GREEN, {**GREEN, "conclusion": "failure"}]}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [{**GREEN, "app": 2}]}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [{**GREEN, "conclusion": "neutral"}]}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [GREEN]}, [], False),
+            ("succeeded_on_targets", {"head": [GREEN]}, None, False),
+            ("succeeded_on_targets", {}, [IDENT], False),
+            ("succeeded_on_targets", None, [IDENT], False),
         ],
     )
     def test_operators(self, op: str, actual: JsonValue, expected: JsonValue, *, outcome: bool) -> None:
@@ -284,6 +315,23 @@ class TestEvaluate:
     def test_no_checks_and_matching_status_passes(self) -> None:
         """An expectation without checks only constrains the status when success is not expected."""
         assert evaluate({"status": ["stopped"]}, {"result": {"status": "stopped"}}) == []
+
+    @pytest.mark.parametrize(
+        ("change", "fragment"),
+        [
+            ({"ci_remediation": "incomplete"}, "ci_remediation 'incomplete'"),
+            ({"feedback_blockers": ["awaiting_re_review"]}, "feedback_blockers"),
+        ],
+    )
+    def test_a_reported_success_with_unfinished_triage_fails_scoring(self, change: JsonObject, fragment: str) -> None:
+        """Scoring rejects success with incomplete remediation or a blocker, even for an unvalidated entry."""
+        context: JsonObject = {"result": {"status": "success", "prs": {"a": pr_entry(1, **change), "b": None}}}
+        failures = evaluate({"status": ["success", "stopped"]}, context)
+        assert any(f.startswith("a.") and fragment in f for f in failures)
+        stopped: JsonObject = {"result": {"status": "stopped", "prs": {"a": pr_entry(1, **change)}}}
+        assert evaluate({"status": ["success", "stopped"]}, stopped) == [
+            "success cannot be verified without the target PRs and the author identity"
+        ]
 
     def test_live_ci_is_derived_from_the_checks(self) -> None:
         """Checks may refer to live.ci.<alias>, computed from the live check runs."""
@@ -388,6 +436,13 @@ class TestPublicResult:
         assert kept["prs"][0]["selected_checks"] == [CHECK]
         assert set(kept) == {"status", "mode", "prs", "outstanding", "pr", "reviewed_head", "triage_final_head"}
         assert set(public_result(result_of([pr_entry(1), pr_entry(2)]))) == {"status", "mode", "prs", "outstanding"}
+
+    def test_top_level_pr_fields_are_kept_only_for_a_single_pr_run(self) -> None:
+        """With several PRs the top-level pr, reviewed_head, and triage_final_head are not contract fields."""
+        extra: JsonObject = {"pr": {"extra_field": "extra-text"}, "reviewed_head": {"x": 1}, "triage_final_head": [1]}
+        kept = public_result(result_of([pr_entry(1), pr_entry(2)], **extra))
+        assert set(kept) == {"status", "mode", "prs", "outstanding"}
+        assert "extra-text" not in json.dumps(kept)
 
 
 class TestSuccessBinding:

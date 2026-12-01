@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
@@ -251,8 +252,24 @@ class TestLiveGitHub:
             [{"name": "t", "status": "in_progress", "conclusion": None}],
             [{"name": "t", "status": "completed", "conclusion": "failure"}],
         ]
-        e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60)
+        failed = e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60)
+        assert failed == [{"kind": "check", "name": "t", "app": None}]
         assert len([r for r in fake.requests if "/check-runs" in r[1]]) == 3
+
+    def test_wait_checks_returns_each_failed_check_identity_once(self, fake: FakeGh) -> None:
+        """Provider (app), check name, and kind identify a failed check; a second run of it is not repeated."""
+        fake.check_run_batches = [
+            [
+                success_run(1, conclusion="failure", app={"id": 15368}),
+                success_run(2, conclusion="failure", app={"id": 15368}, check_suite={"id": 5}),
+                success_run(3, conclusion="failure", name="lint", app={"id": 7}),
+                success_run(4, name="docs"),
+            ]
+        ]
+        assert e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60) == [
+            {"kind": "check", "name": "test", "app": 15368},
+            {"kind": "check", "name": "lint", "app": 7},
+        ]
 
     def test_wait_checks_rejects_wrong_conclusion(self, fake: FakeGh) -> None:
         """Completed runs without the wanted conclusion are an error."""
@@ -367,9 +384,8 @@ class TestLiveGitHub:
             ([BASE_SHA], True, {}),
             ([BASE_SHA, HEAD_SHA], False, {}),
             ([BASE_SHA, HEAD_SHA], True, {"merge_commit_sha": "e" * 40}),
-            ([BASE_SHA, HEAD_SHA], True, {"head": {"sha": "f" * 40, "ref": "feature"}}),
         ],
-        ids=["wrong-base", "swapped-parents", "one-parent", "no-merge-ref", "merge-moved", "head-moved"],
+        ids=["wrong-base", "swapped-parents", "one-parent", "no-merge-ref", "merge-moved"],
     )
     def test_snapshot_discards_test_merge_evidence_that_is_not_validated(
         self, fake: FakeGh, parents: list[str], *, ref: bool, later: JsonObject
@@ -384,6 +400,38 @@ class TestLiveGitHub:
         assert live["pr"]["feature"]["merge_coverage"] == "unvalidated"
         assert {c["scope"] for c in live["checks"]["feature"]} == {"head"}
         assert ci_verdict(live["checks"]["feature"], "unvalidated") == "unknown"
+
+    def test_snapshot_rereads_a_pr_whose_head_moved_and_scores_only_the_new_head(self, fake: FakeGh) -> None:
+        """A PR that moves mid-read is read again; the stale head, its evidence, and its merge are not reported."""
+        moved, merge = "f" * 40, "c" * 40
+        self.merge_pr(fake, merge, [BASE_SHA, HEAD_SHA])
+        fake.pull_later[7] = {"head": {"sha": moved, "ref": "feature"}}
+        fake.checks_by_sha[HEAD_SHA] = [success_run(1)]
+        fake.checks_by_sha[merge] = [success_run(2)]
+        fake.checks_by_sha[moved] = [success_run(3, conclusion="failure")]
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        assert live["pr"]["feature"]["head"] == moved
+        assert live["pr"]["feature"]["merge_coverage"] == "unvalidated"
+        assert {(c["sha"], c["conclusion"]) for c in live["checks"]["feature"]} == {(moved, "failure")}
+
+    def test_snapshot_refuses_a_pr_that_never_settles(self, fake: FakeGh) -> None:
+        """If every read finds the head moved again, no snapshot is scored."""
+        fake.pull_branches[7] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.moving_pulls.add(7)
+        with pytest.raises(
+            RuntimeError, match=r"feature \(#7\) changed head, base, or test-merge commit during 3 reads"
+        ):
+            e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+
+    def test_a_pr_that_keeps_moving_is_an_error_not_a_pass(self, fake: FakeGh, tmp_path: Path) -> None:
+        """A run whose PR never settles is recorded as an error with the reason, never scored on a stale head."""
+        fake.agent = conforming_failed_ci
+        fake.moving_pulls.add(1)
+        scenario = next(s for s in load_all() if s["id"] == "failed-ci")
+        report = e2e.run_scenario(scenario, run_args(tmp_path), TOKENS, "run1")
+        assert report["outcome"] == "error"
+        assert any("changed head, base, or test-merge commit" in failure for failure in report["failures"])
 
     def test_snapshot_discards_a_test_merge_whose_lookup_fails(self, fake: FakeGh) -> None:
         """An API failure while validating the merge ref leaves the coverage unvalidated instead of aborting."""
@@ -621,9 +669,96 @@ class TestHostGuard:
         set_tokens(monkeypatch, E2E_GH_TOKEN="author")
         fake.repo_names["old/name"] = "Host/Harness"
         assert self.run_against("old/name", tmp_path) == 2
-        assert "refusing to run fixtures in the repository that hosts the harness (host/harness)" in (
+        assert "refusing to run fixtures in the repository that hosts the harness (Host/Harness)" in (
             capsys.readouterr().err
         )
+        assert {method for method, *_ in fake.requests} == {"GET"}
+        assert fake.pushes == []
+
+    def test_a_renamed_host_is_refused_by_repository_id_when_the_names_differ(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A host declared by its old name and a target typed by another alias are one repository by ID."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.repo_names.update({"old/name": "Real/Name", "alias/name": "Real/Name"})
+        assert self.run_against("alias/name", tmp_path, "--host-repo", "old/name") == 2
+        assert "hosts the harness (old/name)" in capsys.readouterr().err
+        assert fake.pushes == []
+
+    def test_a_host_whose_id_cannot_be_read_stops_the_run_before_any_write(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A failed read of the host (here: its current name, after a successful read of the target) is not proof."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.repo_names["old/name"] = "Host/Renamed"
+        fake.missing_repos.add("/repos/host/harness")
+        assert self.run_against("old/name", tmp_path) == 2
+        assert "cannot confirm that --repo is not the harness host host/harness" in capsys.readouterr().err
+        assert {method for method, *_ in fake.requests} == {"GET"}
+        assert fake.pushes == []
+
+    def test_the_actions_repository_id_stands_in_for_an_unreadable_host(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Under Actions the run's own repository ID identifies the host, so the host need not be readable."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("GITHUB_REPOSITORY_ID", "12345")
+        fake.missing_repos.add("/repos/host/harness")
+        fake.agent = unrelated_result
+        assert self.run_against("o/r", tmp_path) == 1
+        assert ("GET", "/repos/host/harness") not in [(m, p) for m, p, _, _ in fake.requests]
+        assert fake.pushes
+
+    def test_the_actions_repository_id_catches_a_renamed_target(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A target whose ID is the Actions repository ID is the host whatever it is called."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.repo_names["old/name"] = "Real/Name"
+        monkeypatch.setenv("GITHUB_REPOSITORY_ID", str(zlib.crc32(b"real/name")))
+        assert self.run_against("old/name", tmp_path) == 2
+        assert "hosts the harness (host/harness)" in capsys.readouterr().err
+        assert fake.pushes == []
+
+    @pytest.mark.parametrize("reported", ["not-a-number", ""])
+    def test_an_unusable_actions_repository_id_falls_back_to_reading_the_host(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        reported: str,
+    ) -> None:
+        """Without a numeric ID, or for another host name, the host is resolved through the API and may stop the run."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("GITHUB_REPOSITORY_ID", reported)
+        fake.missing_repos.add("/repos/host/harness")
+        assert self.run_against("o/r", tmp_path) == 2
+        assert "cannot confirm" in capsys.readouterr().err
+        monkeypatch.setenv("GITHUB_REPOSITORY_ID", "12345")
+        fake.missing_repos.add("/repos/other/host")
+        assert self.run_against("o/r", tmp_path, "--host-repo", "other/host") == 2
+        assert "cannot confirm that --repo is not the harness host other/host" in capsys.readouterr().err
+        assert fake.pushes == []
+
+    @pytest.mark.parametrize(
+        ("kind", "message"),
+        [("empty", "has no main branch; use an initialized repository"), ("headless", "has no default branch")],
+    )
+    def test_an_uninitialized_target_is_refused_before_any_write(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        kind: str,
+        message: str,
+    ) -> None:
+        """An empty repository would make the first fixture branch its default branch, so it is refused up front."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        (fake.empty_repos if kind == "empty" else fake.headless_repos).add("o/r")
+        assert self.run_against("o/r", tmp_path) == 2
+        assert message in capsys.readouterr().err
         assert {method for method, *_ in fake.requests} == {"GET"}
         assert fake.pushes == []
 
@@ -647,16 +782,6 @@ class TestHostGuard:
         assert self.run_against("old/name", tmp_path) == 1
         assert "https://github.com/Real/Name.git" in fake.pushes[0]
         assert ("PATCH", "/repos/Real/Name/pulls/1") in [(m, p) for m, p, _, _ in fake.requests]
-
-    def test_a_host_that_cannot_be_read_does_not_block_a_different_target(
-        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """The token that reads the target cannot read a host it is not; that host is skipped."""
-        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
-        fake.missing_repos.add("/repos/host/harness")
-        fake.agent = unrelated_result
-        assert self.run_against("o/r", tmp_path) == 1
-        assert fake.pushes
 
     def test_a_different_repository_is_accepted_when_the_host_is_known(
         self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

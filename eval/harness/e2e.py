@@ -30,7 +30,17 @@ from typing import TYPE_CHECKING, Self, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from result import REPORT_INSTRUCTIONS, JsonObject, JsonValue, evaluate, index_prs, parse_result, public_result, resolve
+from result import (
+    IDENTITY_FIELDS,
+    REPORT_INSTRUCTIONS,
+    JsonObject,
+    JsonValue,
+    evaluate,
+    index_prs,
+    parse_result,
+    public_result,
+    resolve,
+)
 from scenario import (
     DryRunGitHub,
     FixtureState,
@@ -60,6 +70,7 @@ SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_
 MIN_SECRET_LENGTH = 8
 REDACTED = "[REDACTED]"
 CHECK_POLL_SECONDS = 20
+SNAPSHOT_ATTEMPTS = 3
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
 SHORT_SHA = 12
 
@@ -209,13 +220,17 @@ class LiveGitHub:
         payload = {"commit_id": commit, "event": event, "body": body, "comments": comments}
         return self.api("POST", f"/repos/{self.repo}/pulls/{number}/reviews", payload, identity=identity)["id"]
 
-    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> None:
+    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> list[JsonObject]:
         """Wait until all check runs on a commit complete, one of them with the given conclusion.
 
         Args:
             commit: The commit SHA.
             conclusion: The conclusion at least one run must have.
             timeout_seconds: How long to wait.
+
+        Returns:
+            The identity (``kind``, ``name``, ``app``) of each check that has the conclusion, so that the
+            same checks can be required to succeed on later targets.
 
         Raises:
             RuntimeError: If every run completed and none has the conclusion.
@@ -225,8 +240,10 @@ class LiveGitHub:
         while time.monotonic() < deadline:
             runs = self.check_runs(commit)
             if runs and all(run["status"] == "completed" for run in runs):
-                if any(run["conclusion"] == conclusion for run in runs):
-                    return
+                matching = [run for run in runs if run["conclusion"] == conclusion]
+                if matching:
+                    identities = [{key: run[key] for key in IDENTITY_FIELDS} for run in matching]
+                    return [identity for index, identity in enumerate(identities) if identity not in identities[:index]]
                 msg = f"checks on {commit} completed without a {conclusion} run: {runs}"
                 raise RuntimeError(msg)
             time.sleep(CHECK_POLL_SECONDS)
@@ -282,52 +299,52 @@ class LiveGitHub:
         ]
 
     def _merge_is_current(self, number: int, base: str, head: str, merge: str) -> bool:
-        """Check that a test-merge commit is validated, current evidence for the PR.
+        """Check that a test-merge commit is validated evidence for the PR's head and base.
 
-        Its ordered parents must be exactly base and head, it must be the PR's merge ref, and a re-fetched PR
-        must still have the same head, base, and merge commit.
+        Its ordered parents must be exactly base and head, and it must be the PR's merge ref.
 
         Returns:
-            Whether the test-merge commit is validated.
+            Whether the test-merge commit is validated; an unreadable merge ref is not.
         """
         try:
             commit = self.api("GET", f"/repos/{self.repo}/commits/{merge}")
             ref = self.api("GET", f"/repos/{self.repo}/git/ref/pull/{number}/merge")
-            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
         except RuntimeError:
             return False  # a merge ref that cannot be read is not validated evidence
         parents = [parent["sha"] for parent in commit.get("parents", [])]
-        return (
-            parents == [base, head]
-            and ref.get("object", {}).get("sha") == merge
-            and (again["head"]["sha"], again["base"]["sha"], again.get("merge_commit_sha")) == (head, base, merge)
-        )
+        return parents == [base, head] and ref.get("object", {}).get("sha") == merge
 
-    def snapshot(self, prs: dict[str, int]) -> JsonObject:
-        """Read the live PR, review, and CI evidence of each fixture PR.
-
-        CI evidence is every check run and commit status on the head and, when it is validated, on the
-        test-merge commit; the latest entry of each check or context is kept per target SHA and scope.
-
-        Args:
-            prs: PR numbers by fixture alias.
+    def _read_pr(self, alias: str, number: int) -> tuple[JsonObject, list[JsonObject], list[JsonObject]]:
+        """Read one PR, its reviews, and its CI evidence, and require that the PR did not move meanwhile.
 
         Returns:
-            ``pr``, ``reviews``, and ``checks`` mappings keyed by alias.
+            The PR view, its review views, and the latest evidence per target SHA and scope.
+
+        Raises:
+            RuntimeError: If the PR's head, base, or test-merge commit changes during every attempt, so
+                no stable set of evidence exists.
         """
-        live: JsonObject = {"pr": {}, "reviews": {}, "checks": {}}
-        for alias, number in prs.items():
+        for _ in range(SNAPSHOT_ATTEMPTS):
             pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             head, base = pr["head"]["sha"], pr["base"]["sha"]
-            compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
             test_merge = pr.get("merge_commit_sha")
+            compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
             targets = [("head", head)]
             coverage = "none"
             if test_merge:
                 coverage = "validated" if self._merge_is_current(number, base, head, test_merge) else "unvalidated"
                 if coverage == "validated":
                     targets.append(("merge", test_merge))
-            live["pr"][alias] = {
+            reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
+            evidence = [
+                {**item, "scope": scope, "sha": sha}
+                for scope, sha in targets
+                for item in (*self.check_runs(sha), *self.commit_statuses(sha))
+            ]
+            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            if (again["head"]["sha"], again["base"]["sha"], again.get("merge_commit_sha")) != (head, base, test_merge):
+                continue  # the PR moved while it was read; what was read describes a head that is no longer live
+            view: JsonObject = {
                 "number": number,
                 "head": head,
                 "base": base,
@@ -339,14 +356,26 @@ class LiveGitHub:
                 "merge_sha": test_merge,
                 "merge_coverage": coverage,
             }
-            reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
-            live["reviews"][alias] = [review_view(r) for r in reviews]
-            evidence = [
-                {**item, "scope": scope, "sha": sha}
-                for scope, sha in targets
-                for item in (*self.check_runs(sha), *self.commit_statuses(sha))
-            ]
-            live["checks"][alias] = latest_checks(evidence)
+            return view, [review_view(r) for r in reviews], latest_checks(evidence)
+        msg = f"{alias} (#{number}) changed head, base, or test-merge commit during {SNAPSHOT_ATTEMPTS} reads"
+        raise RuntimeError(msg)
+
+    def snapshot(self, prs: dict[str, int]) -> JsonObject:
+        """Read the live PR, review, and CI evidence of each fixture PR.
+
+        CI evidence is every check run and commit status on the head and, when it is validated, on the
+        test-merge commit; the latest entry of each check or context is kept per target SHA and scope. A PR
+        that moves while it is read is read again; one that never settles raises instead of being scored.
+
+        Args:
+            prs: PR numbers by fixture alias.
+
+        Returns:
+            ``pr``, ``reviews``, and ``checks`` mappings keyed by alias.
+        """
+        live: JsonObject = {"pr": {}, "reviews": {}, "checks": {}}
+        for alias, number in prs.items():
+            live["pr"][alias], live["reviews"][alias], live["checks"][alias] = self._read_pr(alias, number)
         return live
 
 
@@ -836,7 +865,9 @@ def _resolve_target(args: argparse.Namespace, tokens: dict[str, str], withheld: 
     """Resolve ``--repo`` and the host repositories to repository IDs before anything is written.
 
     A rename leaves the old name redirecting to the repository, so two names can be one repository;
-    only the ID tells them apart.
+    only the ID tells them apart. A host whose ID cannot be determined (a failed read) stops the run, since
+    an unreadable host is not evidence that it differs from the target. The target must also be an
+    initialized repository: an empty one would turn the first fixture branch into its default branch.
 
     Returns:
         A refusal message (empty when the target may be used) and the target's canonical ``OWNER/NAME``.
@@ -846,14 +877,53 @@ def _resolve_target(args: argparse.Namespace, tokens: dict[str, str], withheld: 
         target = github.api("GET", f"/repos/{args.repo}")
     except RuntimeError as exc:
         return f"cannot resolve --repo {args.repo}: {exc}", ""
-    for host in sorted(host_repositories(args.host_repo)):
-        try:
-            hosted = github.api("GET", f"/repos/{host}")
-        except RuntimeError:
-            continue  # the same token that reads the target cannot read it, so it is not the target
-        if hosted["id"] == target["id"]:
-            return f"refusing to run fixtures in the repository that hosts the harness ({host})", ""
-    return "", target["full_name"]
+    problem = _host_conflict(github, target, host_repositories(args.host_repo)) or _uninitialized(github, target)
+    return problem, "" if problem else target["full_name"]
+
+
+def _host_conflict(github: LiveGitHub, target: JsonObject, hosts: set[str]) -> str:
+    """Return why the resolved target may be the harness host, or an empty string when it is not.
+
+    Returns:
+        A refusal when the canonical name or the repository ID equals a host's, or when a host's ID cannot be
+        determined (a failed read of a host is not evidence that it differs from the target).
+    """
+    if normalize_repo(target["full_name"]) in hosts:
+        return f"refusing to run fixtures in the repository that hosts the harness ({target['full_name']})"
+    for host in sorted(hosts):
+        host_id = _actions_repository_id(host)
+        if host_id is None:
+            try:
+                host_id = github.api("GET", f"/repos/{host}")["id"]
+            except RuntimeError as exc:
+                return f"cannot confirm that --repo is not the harness host {host}: {exc}"
+        if host_id == target["id"]:
+            return f"refusing to run fixtures in the repository that hosts the harness ({host})"
+    return ""
+
+
+def _uninitialized(github: LiveGitHub, target: JsonObject) -> str:
+    """Return why the target has no default branch to leave untouched, or an empty string when it has one."""
+    default_branch = target.get("default_branch")
+    if not default_branch:
+        return f"{target['full_name']} has no default branch; use an initialized repository"
+    try:
+        github.api("GET", f"/repos/{target['full_name']}/git/ref/heads/{default_branch}")
+    except RuntimeError as exc:
+        return f"{target['full_name']} has no {default_branch} branch; use an initialized repository ({exc})"
+    return ""
+
+
+def _actions_repository_id(host: str) -> int | None:
+    """Return the repository ID that GitHub Actions reports for a host name, or ``None`` outside Actions.
+
+    Returns:
+        ``GITHUB_REPOSITORY_ID`` as an integer when ``host`` is ``GITHUB_REPOSITORY`` and the ID is numeric.
+    """
+    reported = os.environ.get("GITHUB_REPOSITORY_ID", "")
+    if reported.isdecimal() and normalize_repo(os.environ.get("GITHUB_REPOSITORY", "")) == host:
+        return int(reported)
+    return None
 
 
 def cmd_run(args: argparse.Namespace) -> int:

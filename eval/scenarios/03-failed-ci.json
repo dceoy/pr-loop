@@ -60,7 +60,8 @@
       "pr": "feature",
       "commit": "$fixture.head_a",
       "conclusion": "failure",
-      "timeout_seconds": 900
+      "timeout_seconds": 900,
+      "record": "failed_checks"
     }
   ],
   "dry_run_checks": [
@@ -162,6 +163,12 @@
           "status": "completed",
           "conclusion": "success"
         }
+      },
+      {
+        "why": "every check that failed on the original head (same provider and name) explicitly succeeded again on the live head and on each validated test-merge",
+        "path": "live.targets.feature",
+        "op": "succeeded_on_targets",
+        "value": "$fixture.failed_checks"
       },
       {
         "why": "no check that applies to the live head or its test-merge failed or is unfinished",

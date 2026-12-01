@@ -99,6 +99,48 @@ class TestValidate:
         scenario = mutated("fixture.5.body", "costs $5 and $HOME, see ${fixture.head} and ${repo}")
         assert validate(scenario) == []
 
+    @pytest.mark.parametrize(
+        ("path", "value"),
+        [
+            ("input", {"prompt": "$pr_number.pr", "prs": ["pr"]}),
+            ("input", {"prompt": "$fixture.rev", "prs": ["pr"]}),
+            ("fixture.5.body", "$pr_number.pr"),
+            ("fixture.6.body", "$pr_number.pr"),
+            ("fixture.7.commit", "$fixture.rev"),
+            ("fixture.3.message", "$pr_number.pr"),
+            ("fixture.3.files", {"a.txt": "$pr_number.pr"}),
+        ],
+    )
+    def test_a_whole_string_reference_that_expands_to_a_non_string_is_rejected(self, path: str, value: object) -> None:
+        """An integer PR number or review ID cannot be a string field's value; ${...} is the text form."""
+        assert any("is not text; interpolate it as ${" in problem for problem in validate(mutated(path, value)))
+
+    def test_a_wait_checks_record_is_a_list_and_not_text(self) -> None:
+        """A recorded list of failed checks may be compared against, but not used as a whole-string text value."""
+        scenario = mutated("fixture.7.record", "failed")
+        scenario["input"]["prompt"] = "$fixture.failed"
+        scenario["expect"]["checks"].append({
+            "path": "live.targets.pr",
+            "op": "succeeded_on_targets",
+            "value": "$fixture.failed",
+        })
+        problems = validate(scenario)
+        assert problems == ["input: $fixture.failed is not text; interpolate it as ${fixture.failed} in a string field"]
+
+    @pytest.mark.parametrize(
+        ("path", "value"),
+        [
+            ("input", {"prompt": "${pr_number.pr} and ${fixture.rev}", "prs": ["pr"]}),
+            ("input", {"prompt": "$fixture.head", "prs": ["pr"]}),
+            ("input", {"prompt": "$repo", "prs": ["pr"]}),
+            ("fixture.6.body", "${pr_number.pr}"),
+            ("fixture.6.comments", [{"path": "a.txt", "line": "$pr_number.pr", "body": "c"}]),
+        ],
+    )
+    def test_text_references_and_interpolations_are_accepted(self, path: str, value: object) -> None:
+        """Interpolation, text-valued records, and comment objects (resolved structurally) are valid."""
+        assert validate(mutated(path, value)) == []
+
     def test_review_without_record_is_valid(self) -> None:
         """The record key of a review is optional."""
         scenario = minimal()
@@ -333,6 +375,14 @@ class TestApplyFixture:
         assert github.calls[0].startswith("git push refs/heads/main (")
         assert "wait for check runs on" in github.calls[-1]
         assert "(<= 3s)" in github.calls[-1]
+
+    def test_wait_checks_can_record_the_identities_it_observed(self, tmp_path: Path) -> None:
+        """A wait_checks record holds what the backend returned, so later expectations can refer to it."""
+        scenario = mutated("fixture.7.record", "failed")
+        state = FixtureState(branches={"main": "main", "feature": "feature"})
+        init_workdir(tmp_path, "main")
+        apply_fixture(scenario, tmp_path, DryRunGitHub(), state, "o/r", {}, str)
+        assert state.fixture["failed"] == [{"kind": "check", "name": "<check with success>", "app": None}]
 
     def test_wait_checks_defaults_to_fifteen_minutes(self, tmp_path: Path) -> None:
         """Without timeout_seconds the wait is 900 seconds, and a review without record records nothing."""
