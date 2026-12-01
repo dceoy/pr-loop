@@ -15,7 +15,7 @@ Use this check for `pr-loop` entry, every triage snapshot, and post-resolution v
 
 ## Propagation-failure trigger
 
-A composing caller may pass a propagation-failure trigger for a stacked PR whose stack sync/rebase failed: the updated parent SHA the PR must incorporate. While that parent SHA is not an ancestor of the live head, treat the PR as a merge-conflict remediation target even when GitHub reports `MERGEABLE`, and resolve it with the procedure below (merging the base that carries that parent SHA). The trigger is satisfied, and stops selecting the PR for resolution, once the parent SHA is verified as an ancestor of the published head, its parent-relative diff is verified, and QA passes. Do not report `MERGE_CONFLICT: none` or `STATUS: complete` for it before then.
+A composing caller may pass a propagation-failure trigger for a stacked PR whose stack sync/rebase failed: the updated parent SHA the PR must incorporate. While the trigger is unsatisfied, treat the PR as a merge-conflict remediation target even when GitHub reports `MERGEABLE`. If the parent SHA is not an ancestor of the live head, resolve it with the procedure below (merging the base that carries that parent SHA). If it already is (for example, the propagation push landed or another writer merged it), do not merge or count an attempt: verify the parent-relative diff on the live head and run QA, and on failure stop with `MERGE_CONFLICT: unresolved` and the reason. The trigger is satisfied, and stops selecting the PR, once the parent SHA is verified as an ancestor of the published head, its parent-relative diff is verified, and QA passes. Do not report `MERGE_CONFLICT: none` or `STATUS: complete` for it before then.
 
 ## Resolution procedure
 
