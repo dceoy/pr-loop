@@ -12,9 +12,8 @@
       "automergeType": "pr"
     },
     {
-      "description": "Require review for updates to Claude Security plugin marketplace",
+      "description": "Allow Git refs without release timestamps",
       "matchDatasources": ["git-refs"],
-      "automerge": false,
       "minimumReleaseAge": null,
       "matchDepNames": ["anthropics/claude-plugins-official"]
     }
