@@ -13,9 +13,15 @@ updated:
 The description must contain exactly one such line outside code examples
 (fenced or indented code blocks) and HTML comments. A fence opened inside a
 list item or blockquote ends with that container, as in CommonMark. A thematic
-break ("* * *") is not read as a list marker. An HTML comment that is not
-closed hides the rest of its block (at the top level, the rest of the body);
-"<!--" inside code is plain text. Code spans may span lines of a paragraph.
+break ("* * *") is not read as a list marker, and an ATX heading ("# x") ends
+the paragraph above it. HTML comments are tracked as in the rendered HTML: a
+comment opened in raw HTML (an HTML block, including one reopened after "-->"
+on the same line) stays open, across blocks and containers, until a raw "-->"
+(in an HTML block or a closed inline comment), and hides everything until then
+(if never, the rest of the body). Inside a paragraph, an inline comment or a
+code span may span lines, but only if it is closed in the same paragraph;
+otherwise its opener is plain text, as in CommonMark. "<!--" and "-->" in code
+or paragraph text are plain text.
 
 Inputs:
     --base SHA --head SHA   compute changed files with `git diff base...head`
@@ -62,6 +68,17 @@ SETEXT_UNDERLINE_RE = re.compile(r"[ ]{0,3}(?:=+|-+)[ \t]*$")
 THEMATIC_BREAK_RE = re.compile(r"[ ]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 # An HTML block that starts with a comment (CommonMark HTML block type 2).
 HTML_COMMENT_BLOCK_RE = re.compile(r"[ ]{0,3}<!--")
+# An HTML block of CommonMark type 6: a block-level tag such as <details>. It
+# may interrupt a paragraph, ends at a blank line, and its lines are raw HTML.
+HTML_BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir"
+    "|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe"
+    "|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary"
+    "|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
+)
+HTML_TAG_BLOCK_RE = re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE)
+# An ATX heading: a one-line block that also ends the paragraph above it.
+ATX_HEADING_RE = re.compile(r"[ ]{0,3}#{1,6}(?:[ \t]|$)")
 # Fences, matched against the rest of a line after its containers.
 # A backtick fence's info string cannot contain a backtick ("```a```" is a
 # code span in a paragraph).
@@ -147,65 +164,130 @@ def starts_block(rest: str) -> bool:
         or FENCE_OPEN_RE.match(rest) is not None
         or THEMATIC_BREAK_RE.match(rest) is not None
         or HTML_COMMENT_BLOCK_RE.match(rest) is not None
+        or HTML_TAG_BLOCK_RE.match(rest) is not None
+        or ATX_HEADING_RE.match(rest) is not None
     )
 
 
-def scan_inline(line: str, span: str | None) -> tuple[str | None, str | None]:
-    """Scan one paragraph line for inline HTML comments and code spans.
+def scan_raw_html(line: str, comment: bool, joined: bool) -> tuple[str | None, bool, bool]:
+    """Scan one line of raw HTML for comments, as a browser does.
 
-    `span` is the closer of a comment ("-->") or code span (its backtick run)
-    left open by an earlier line of the same paragraph. Return the visible
-    text, or None when the line starts inside a span (so it cannot be a
-    declaration), and the closer still open at the end of the line. A closed
-    comment is removed and a closed code span is kept as text; an open span
-    hides the rest of the line. Backslash escapes are honored outside code.
+    `comment` says whether a comment is open where the line starts, and
+    `joined` whether that comment opened after visible text on its line. The
+    whole line is scanned, so a comment closed by "-->" may be followed by
+    another "<!--" that stays open onto the next lines. Return the text of the
+    line outside comments, the comment state at its end, and the new `joined`.
+    The text is None when no new line starts here: the whole line is inside a
+    comment, or the comment it closes had visible text before it, which the
+    text after "-->" continues (the comment's line breaks are removed with it).
     """
     out: list[str] = []
-    starts_hidden = span is not None
+    hidden = comment
     i = 0
-    while i < len(line):
-        if span == COMMENT_CLOSE:
+    while True:
+        if comment:
             close = line.find(COMMENT_CLOSE, i)
             if close < 0:
                 break
-            i, span = close + len(COMMENT_CLOSE), None
+            i, comment = close + len(COMMENT_CLOSE), False
+            hidden = hidden and joined
             continue
-        if span is not None:
-            start = i
-            for run in BACKTICKS_RE.finditer(line, i):
-                if len(run.group()) == len(span):
-                    i, span = run.end(), None
-                    break
-            else:
-                break
-            if not starts_hidden:
-                out.append(line[start:i])
-            continue
-        char = line[i]
-        if char == "\\" and i + 1 < len(line) and line[i + 1] in ASCII_PUNCTUATION:
-            out.append(line[i : i + 2])
-            i += 2
-        elif line.startswith(COMMENT_OPEN, i):
-            short = next((c for c in SHORT_COMMENTS if line.startswith(c, i)), None)
-            if short:
-                i += len(short)
-            else:
-                i, span = i + len(COMMENT_OPEN), COMMENT_CLOSE
-        elif char == "`":
-            run = BACKTICKS_RE.match(line, i)
-            assert run is not None
-            out.append(run.group())
-            i, span = run.end(), run.group()
+        start = line.find(COMMENT_OPEN, i)
+        if start < 0:
+            out.append(line[i:])
+            break
+        out.append(line[i:start])
+        short = next((c for c in SHORT_COMMENTS if line.startswith(c, start)), None)
+        if short:
+            i = start + len(short)
         else:
-            out.append(char)
+            i, comment = start + len(COMMENT_OPEN), True
+            joined = hidden or bool("".join(out).strip())
+    return (None if hidden else "".join(out)), comment, joined
+
+
+def paragraph_lines(parts: list[tuple[str, bool]], comment: bool, joined: bool = False) -> tuple[list[str], bool]:
+    """Resolve the inline comments and code spans of one whole paragraph.
+
+    `parts` are the paragraph's lines (after their containers), each with
+    whether it may hold a declaration. As in CommonMark, an inline comment
+    or code span is recognized only when its closer ("-->", or a backtick run
+    of the same length) occurs later in the same paragraph; an opener without
+    one is plain text and hides nothing. The leftmost opener wins, and
+    backslash escapes are honored outside code. A closed comment is removed
+    with any line break in it, so text after its "-->" continues the line the
+    comment started on. A closed code span is kept as text.
+
+    `comment` says whether a comment opened in raw HTML before the paragraph
+    is still open. Paragraph text is escaped in the HTML, so only the "-->"
+    of the paragraph's first inline comment closes it; until then the
+    paragraph is hidden. The paragraph's own start is inside that comment
+    too, so if the comment opened after visible text on its line (`joined`),
+    the text after "-->" continues that line and is not a line of its own. A
+    paragraph never leaves a comment open, as an unclosed "<!--" in it is
+    text.
+
+    Return the visible lines (split at the line breaks outside comments)
+    that start on an eligible line and not inside a code span, and whether
+    the earlier comment is still open.
+    """
+    if not parts:
+        return [], comment
+    continues_earlier_line = comment and joined
+    text = "\n".join(line for line, _ in parts)
+    hidden = bytearray(len(text))  # inside a comment: removed from the text
+    in_code = bytearray(len(text))  # past the opener of a code span
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
+            i += 2
+        elif text.startswith(COMMENT_OPEN, i):
+            short = next((c for c in SHORT_COMMENTS if text.startswith(c, i)), None)
+            if short:
+                end = i + len(short)
+            else:
+                close = text.find(COMMENT_CLOSE, i + len(COMMENT_OPEN))
+                if close < 0:
+                    i += len(COMMENT_OPEN)
+                    continue
+                end = close + len(COMMENT_CLOSE)
+            # The first raw "-->" also closes a comment open before the
+            # paragraph: everything up to it is inside that comment.
+            begin = 0 if comment else i
+            hidden[begin:end] = b"\1" * (end - begin)
+            comment = False
+            i = end
+        elif text[i] == "`":
+            run = BACKTICKS_RE.match(text, i)
+            assert run is not None
+            closer = next(
+                (r for r in BACKTICKS_RE.finditer(text, run.end()) if len(r.group()) == len(run.group())),
+                None,
+            )
+            if closer is None:
+                i = run.end()
+                continue
+            in_code[i + 1 : closer.end()] = b"\1" * (closer.end() - i - 1)
+            i = closer.end()
+        else:
             i += 1
-    if starts_hidden:
-        return None, span
-    text = "".join(out)
-    if span is not None and span != COMMENT_CLOSE:
-        # An unclosed code span's opener is the last text kept: drop it.
-        text = text[: -len(span)]
-    return text, span
+    if comment:
+        return [], True
+    # The source line each position is on.
+    line_of = [index for index, (line, _) in enumerate(parts) for _ in range(len(line) + 1)]
+    visible: list[str] = []
+    start, chars = 0, []
+    for k, char in enumerate(text + "\n"):
+        if k < len(text) and hidden[k]:
+            continue
+        if char != "\n":
+            chars.append(char)
+            continue
+        starts_line = not (start == 0 and continues_earlier_line)
+        if starts_line and parts[line_of[start]][1] and not (start < len(text) and in_code[start]):
+            visible.append("".join(chars))
+        start, chars = k + 1, []
+    return visible, False
 
 
 def prose_lines(body: str) -> list[str]:
@@ -223,30 +305,53 @@ def prose_lines(body: str) -> list[str]:
     only accepted from plain body text. A thematic break is checked before a
     list marker, as CommonMark gives it precedence.
 
-    HTML comments are recognized only outside code, so "<!--" in a code
-    example stays text. A line that starts with "<!--" opens an HTML block
-    that, like a fence, belongs to its containers and ends after a line
-    containing "-->"; the whole block is hidden. Inside a paragraph, an
-    inline comment or a code span may continue onto later lines (scan_inline);
-    a line that starts inside one is not body text. A span still open when its
-    paragraph ends hides nothing more, as CommonMark then reads its opener as
-    text; an open HTML block hides the rest of its containers, up to the end
-    of the body.
+    HTML blocks follow CommonMark: one that starts with "<!--" (type 2) ends
+    on the first line containing "-->", and one that starts with a block-level
+    tag such as <details> (type 6) ends before a blank line; like a fence,
+    each also ends with its containers. Their lines are raw HTML, scanned to
+    the end of the line for comments (scan_raw_html). Whether a comment is
+    open in the rendered HTML is tracked apart from the blocks: once opened in
+    raw HTML, it hides every later line, across blocks and containers, until a
+    raw "-->" closes it. That is in an HTML block line or at the end of an
+    inline comment; "-->" in a paragraph or in code is escaped text and does
+    not close it. A line of either block is body text without its comments,
+    so text after "-->" counts. "<!--" in code is text. An ATX heading is a
+    one-line block that ends the paragraph above it, so a list item may
+    follow it.
+
+    A paragraph's lines are buffered and resolved together when it ends
+    (paragraph_lines): an inline comment or a code span hides text only if it
+    is closed in the same paragraph. A comment is removed with its line
+    breaks, and a line that starts inside a code span is not body text.
     """
     text = body.replace("\r\n", "\n").replace("\r", "\n")
     lines: list[str] = []
     containers: list[Container] = []
     fence: str | None = None
-    html_block = False
-    paragraph = False
-    inline: str | None = None
+    # The open HTML block: "comment" (type 2) or "tag" (type 6).
+    html_block: str | None = None
+    # Whether an HTML comment is open in the rendered HTML, and whether it
+    # opened in raw HTML after visible text on its line (scan_raw_html).
+    comment = False
+    joined = False
+    # The lines of the open paragraph, each with whether it may hold a
+    # declaration (4+ columns of indentation make a line code-like).
+    paragraph: list[tuple[str, bool]] = []
     # The index of a list item opened empty on the previous line.
     empty_item: int | None = None
 
-    def paragraph_text(line: str) -> str | None:
-        nonlocal inline
-        visible, inline = scan_inline(line, inline)
-        return visible
+    def end_paragraph() -> None:
+        nonlocal comment
+        visible, comment = paragraph_lines(paragraph, comment, joined)
+        lines.extend(visible)
+        paragraph.clear()
+
+    def html_line(line: str) -> None:
+        nonlocal comment, joined
+        visible, comment, joined = scan_raw_html(line, comment, joined)
+        if visible is not None:
+            # A browser drops the leading whitespace of raw HTML text.
+            lines.append(visible.lstrip())
 
     for raw in text.split("\n"):
         rest = raw.expandtabs(4)
@@ -259,31 +364,35 @@ def prose_lines(body: str) -> list[str]:
                 break
             rest = inner
             matched += 1
-        if fence is not None or html_block:
+        if fence is not None or html_block is not None:
             if matched == len(containers):
                 if fence is not None:
                     closer = FENCE_CLOSE_RE.match(rest)
                     if closer and closer.group(1)[0] == fence[0] and len(closer.group(1)) >= len(fence):
                         fence = None
-                elif COMMENT_CLOSE in rest:
-                    html_block = False
+                    continue
+                if html_block == "tag" and not rest.strip():
+                    html_block = None
+                    continue
+                html_line(rest)
+                if html_block == "comment" and COMMENT_CLOSE in rest:
+                    html_block = None
                 continue
-            # The block's container ended, which closes the block too.
+            # The block's container ended, which closes the block too (but
+            # not a comment open in the rendered HTML).
             fence = None
-            html_block = False
-            paragraph, inline = False, None
+            html_block = None
+            end_paragraph()
         elif paragraph and matched == len(containers) and SETEXT_UNDERLINE_RE.match(rest):
             # The paragraph becomes a heading and ends.
-            paragraph, inline = False, None
+            end_paragraph()
             continue
         elif matched < len(containers) and paragraph and rest.strip() and not starts_block(rest):
             # A lazy paragraph continuation line: the containers stay open.
-            visible = paragraph_text(rest)
-            if visible is not None and not rest.startswith("    "):
-                lines.append(visible)
+            paragraph.append((rest, not rest.startswith("    ")))
             continue
         # Only a line that would continue the paragraph itself interrupts it.
-        interrupt = paragraph and matched == len(containers)
+        interrupt = bool(paragraph) and matched == len(containers)
         del containers[matched:]
         empty_item = None
         while (opened := open_container(rest, interrupt=interrupt)) is not None:
@@ -292,27 +401,36 @@ def prose_lines(body: str) -> list[str]:
             containers.append(container)
             if container[0] == "item" and not rest.strip():
                 empty_item = len(containers) - 1
-            paragraph, inline = False, None
+            end_paragraph()
         if not rest.strip() or THEMATIC_BREAK_RE.match(rest):
-            paragraph, inline = False, None
+            end_paragraph()
             continue
         opener = FENCE_OPEN_RE.match(rest)
         if opener:
             fence = opener.group(1)
-            paragraph, inline = False, None
+            end_paragraph()
             continue
-        if HTML_COMMENT_BLOCK_RE.match(rest):
-            # CommonMark ends the block on any line containing "-->",
-            # including its first line ("<!-->" counts).
-            html_block = COMMENT_CLOSE not in rest
-            paragraph, inline = False, None
+        if HTML_COMMENT_BLOCK_RE.match(rest) or HTML_TAG_BLOCK_RE.match(rest):
+            end_paragraph()
+            html_block = "comment" if HTML_COMMENT_BLOCK_RE.match(rest) else "tag"
+            html_line(rest)
+            # CommonMark ends a type 2 block on the first line containing
+            # "-->", including its first line ("<!-->" counts), even where a
+            # comment reopened after it stays open in the rendered HTML.
+            if html_block == "comment" and COMMENT_CLOSE in rest:
+                html_block = None
+            continue
+        if ATX_HEADING_RE.match(rest):
+            # A heading is never a declaration line, and no paragraph
+            # continues after it. An inline comment in it may still close a
+            # comment opened earlier.
+            end_paragraph()
+            _, comment = paragraph_lines([(rest, False)], comment)
             continue
         if rest.startswith("    ") and not paragraph:
             continue
-        visible = paragraph_text(rest)
-        if visible is not None and not rest.startswith("    "):
-            lines.append(visible)
-        paragraph = True
+        paragraph.append((rest, not rest.startswith("    ")))
+    end_paragraph()
     return lines
 
 
@@ -460,7 +578,6 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid after a one-line comment", f"<!-- note -->\n{VALID_NONE}\n", 0),
     ("valid after a short comment", f"<!-->\n{VALID_NONE}\n", 0),
     ("valid with a trailing inline comment", "Model-Impact: none -- typo fix <!-- detail -->", 0),
-    ("valid after a quoted comment the quote's end closes", f"> <!-- note\n\n{VALID_NONE}\n", 0),
     (
         "valid after an inline comment closed in the paragraph",
         f"Summary <!-- a\nb -->\n\n{VALID_NONE}\n",
@@ -478,6 +595,38 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     ("valid digits-only reason", "Model-Impact: none — 123", 0),
     ("valid lazy blockquote continuation", f"> Summary\n{VALID_NONE}\n", 0),
+    ("valid after an unclosed inline comment", "Summary <!-- note\nModel-Impact: updated -- step ↔ action\n", 0),
+    ("valid after a comment reopened mid-line", "Summary <!-- a --> b <!-- c\nModel-Impact: none -- typo\n", 0),
+    ("valid after an unclosed backtick", "Summary ` note\nModel-Impact: updated -- step ↔ action\n", 0),
+    ("valid after an unclosed double backtick", "Summary `` a ` b\nModel-Impact: none -- typo\n", 0),
+    ("valid ordered item 2 after a heading", "# Summary\n2. Model-Impact: none -- typo\n", 0),
+    ("valid ordered item 2 after a level-3 heading", "### Summary\n2. Model-Impact: none -- typo\n", 0),
+    ("valid after an HTML block whose comments all close", "<!-- a --> <!-- b -->\nModel-Impact: none -- typo\n", 0),
+    # A comment reopened in raw HTML is closed only by a raw "-->".
+    (
+        "valid after a reopened comment closed by an HTML block",
+        "<!-- a --> <!-- b\n<!-- c -->\n\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "valid after a reopened comment closed by an inline comment",
+        "<!-- a --> <!-- b\nnote <!-- c -->\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    # A comment's line break is removed with it: the text after "-->"
+    # continues the line "Summary" is on, so it is not a declaration line.
+    (
+        "valid when an inline comment joins a later line to the text before it",
+        "Model-Impact: none -- x\nSummary <!-- a\n--> Model-Impact: none -- y\n",
+        0,
+    ),
+    ("valid after a comment on an HTML block line", "<!-- note --> Model-Impact: none -- typo\n", 0),
+    ("valid in a details block", "<details>\nModel-Impact: none -- typo\n</details>\n", 0),
+    (
+        "valid after a reopened comment closed in a details block",
+        "<details>\n<!-- a --> <!-- b\n-->\nModel-Impact: none -- typo\n</details>\n",
+        0,
+    ),
     ("missing", "Summary only", 1),
     ("malformed kind", "Model-Impact: maybe — something", 1),
     ("empty reason", "Model-Impact: none —", 1),
@@ -539,14 +688,92 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("unterminated indented HTML comment only", "   <!--\n\nModel-Impact: none -- example\n", 1),
     ("unterminated quoted HTML comment only", "> <!-- note\n> Model-Impact: none -- example\n", 1),
     ("multi-line HTML comment only", f"<!--\nnote\n{VALID_NONE}\n-->\n", 1),
+    # A comment reopened after "-->" on an HTML block line stays open.
     (
-        "inline comment left open hides its paragraph (stricter than CommonMark)",
-        "Summary <!-- note\nModel-Impact: none -- example\n",
+        "second comment on an HTML block line only",
+        "<details>\n<!-- note --> <!-- example\nModel-Impact: none -- typo\n-->\n</details>\n",
+        1,
+    ),
+    ("comment reopened on an HTML block's last line only", "<!--\na\n--> <!-- b\nModel-Impact: none -- typo\n-->\n", 1),
+    # "-->" in a paragraph is escaped text: it does not close that comment.
+    (
+        "reopened comment not closed by paragraph text only",
+        "<!-- a --> <!-- b\n-->\nModel-Impact: none -- typo\n",
+        1,
+    ),
+    ("escaped-looking reopener in raw HTML only", "<!-- a --> \\<!-- b\n-->\nModel-Impact: none -- typo\n", 1),
+    # A comment open in the rendered HTML outlives the container it opened in.
+    ("unterminated quoted comment before a blank line only", "> <!-- note\n\nModel-Impact: none -- typo\n", 1),
+    ("comment reopened in a quote only", "> <!-- a --> <!-- b\n\nModel-Impact: none -- typo\n", 1),
+    ("comment reopened in a list item only", "- <!-- a --> <!-- b\nModel-Impact: none -- typo\n", 1),
+    # Text after "-->" on an HTML block line is shown.
+    (
+        "valid when a raw comment closed in a paragraph joins it to the text before it",
+        "Model-Impact: none -- x\n\n<!-- a --> b <!-- c\n--> <!-- d --> Model-Impact: none -- y\n",
+        0,
+    ),
+    (
+        "duplicate after a raw comment closed in a paragraph",
+        "Model-Impact: none -- x\n\n<!-- c\n\nnote <!-- d -->\nModel-Impact: none -- y\n",
         1,
     ),
     (
-        "comment reopened mid-line hides its paragraph (stricter than CommonMark)",
-        "Summary <!-- a --> b <!-- c\nModel-Impact: none -- example\n",
+        "duplicate after a raw comment closed on a later line",
+        "Model-Impact: none -- x\n\n<details>\n<!-- c\n--> Model-Impact: none -- y\n</details>\n",
+        1,
+    ),
+    (
+        "duplicate after a comment on an HTML block line",
+        "<!-- a --> Model-Impact: none -- x\nModel-Impact: none -- y\n",
+        1,
+    ),
+    (
+        "valid when a raw comment joins a later line to the text before it",
+        "Model-Impact: none -- x\n\n<details>\n<!-- a --> b <!-- c\n--> Model-Impact: none -- y\n</details>\n",
+        0,
+    ),
+    (
+        "duplicate after a multi-line comment's closer",
+        "<!--\na\n--> Model-Impact: none -- x\n\nModel-Impact: none -- y\n",
+        1,
+    ),
+    # A type 6 HTML block is raw HTML: Markdown markers in it are text.
+    ("quote marker in a details block only", "<details>\n> Model-Impact: none -- typo\n</details>\n", 1),
+    (
+        "duplicate in a details block",
+        "Model-Impact: none -- typo\n\n<details>\nModel-Impact: updated -- a ↔ b\n</details>\n",
+        1,
+    ),
+    # An inline comment or code span hides lines only if it closes in its
+    # paragraph; otherwise its opener is text and every line still counts.
+    ("inline comment closed on a later line only", "Summary <!-- note\nModel-Impact: none -- example -->\n", 1),
+    ("comment reopened mid-line and closed only", "Summary <!-- a --> b <!-- c\nModel-Impact: none -- x -->\n", 1),
+    ("code span closed on a later line only", "Summary `note\nModel-Impact: none -- example`\n", 1),
+    (
+        "duplicate after an unclosed inline comment",
+        "Model-Impact: none -- typo\nSummary <!-- note\nModel-Impact: updated -- step ↔ action\n",
+        1,
+    ),
+    (
+        "duplicate after a comment reopened mid-line",
+        "Model-Impact: none -- typo\nSummary <!-- a --> b <!-- c\nModel-Impact: updated -- step ↔ action\n",
+        1,
+    ),
+    (
+        "duplicate after an unclosed backtick",
+        "Model-Impact: none -- typo\nSummary ` note\nModel-Impact: updated -- step ↔ action\n",
+        1,
+    ),
+    (
+        "duplicate after an unclosed double backtick",
+        "Model-Impact: none -- typo\nSummary `` a ` b\nModel-Impact: updated -- step ↔ action\n",
+        1,
+    ),
+    # An ATX heading ends the paragraph, so a list item may interrupt nothing
+    # and its fence is closed inside the item.
+    (
+        "code block after a fenced list item under a heading only",
+        "# Examples\n2. ```text\n   example\n   ```\n\n```\nModel-Impact: none -- example\n```\n",
         1,
     ),
     # Other CommonMark block and inline rules that decide what is code.
