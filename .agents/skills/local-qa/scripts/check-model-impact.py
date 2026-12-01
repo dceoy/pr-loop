@@ -269,9 +269,23 @@ class RawHtml:
         self.name = ""
         self.closing = False
         self.joined = False
-        self.code = 0
+        # The <pre> and <code> elements open in raw HTML, by name: a closing
+        # tag only closes an element of its own name.
+        self.open_code = dict.fromkeys(CODE_ELEMENTS, 0)
         # Whether the tag just closed ends a line (BREAK_ELEMENTS).
         self.broke = False
+
+    @property
+    def code(self) -> int:
+        return sum(self.open_code.values())
+
+    def code_tag(self, name: str, closing: bool) -> None:
+        """Open or close a <pre> or <code> element (other names are ignored)."""
+        if name in self.open_code:
+            if not closing:
+                self.open_code[name] += 1
+            elif self.open_code[name]:
+                self.open_code[name] -= 1
 
     def open_tag(self, name: str, closing: bool) -> None:
         self.mode, self.name, self.closing, self.expect_value = "tag", name.lower(), closing, False
@@ -279,8 +293,7 @@ class RawHtml:
     def close_tag(self) -> None:
         self.mode = "data"
         self.broke = self.name in BREAK_ELEMENTS
-        if self.name in CODE_ELEMENTS:
-            self.code = max(0, self.code - 1) if self.closing else self.code + 1
+        self.code_tag(self.name, self.closing)
 
     def scan_tag(self, text: str, i: int) -> int:
         """Advance through a tag that is open at text[i]; return where it stops."""
@@ -518,6 +531,61 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
     return k + 1 if text.startswith(")", k) else None
 
 
+# The markup a paragraph generates with a '"' in it: an inline link or image
+# (<a href="..." or <img src="..."), an autolink (<a href="...">), either
+# angle-bracketed or a bare GFM one, or a raw tag with a '"' attribute.
+AUTOLINK_RE = re.compile(
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
+    r"|(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]"
+)
+
+
+def quoted_value_resume(text: str, quote: str) -> tuple[int, bool] | None:
+    """Where an attribute value left open in raw HTML ends in a paragraph.
+
+    Paragraph text is escaped ('"' becomes "&quot;"), so only the markup a
+    paragraph generates can close a '"' value: the first link, image,
+    autolink or raw tag with a '"'. The rest of that tag is then read as
+    attributes up to its ">", after which the link's (or autolink's) text is
+    shown. Return where the text resumes, and whether that is the text of an
+    inline link (whose "]" and destination follow), or None if nothing in
+    the paragraph closes the value (then it hides all of it).
+    """
+    if quote != '"':
+        return None
+    found: list[tuple[int, int, bool]] = []
+    for opener in re.finditer(r"!?\[", text):
+        depth, k = 0, opener.end()
+        while k < len(text):
+            if text[k] == "\\":
+                k += 2
+                continue
+            if text[k] == "[":
+                depth += 1
+            elif text[k] == "]":
+                if not depth:
+                    break
+                depth -= 1
+            k += 1
+        tail = inline_link_tail_end(text, k + 1) if k < len(text) else None
+        if tail is not None:
+            image = opener.group().startswith("!")
+            found.append((opener.start(), tail if image else opener.end(), not image))
+            break
+    autolink = AUTOLINK_RE.search(text)
+    if autolink:
+        start = autolink.start()
+        found.append((start, start + 1 if text[start] == "<" else start, False))
+    for tag in INLINE_TAG_RE.finditer(text):
+        if '"' in tag.group():
+            found.append((tag.start(), tag.end(), False))
+            break
+    if not found:
+        return None
+    _, resume, link = min(found)
+    return resume, link
+
+
 # Inline raw HTML other than comments and tags, which a browser reads as a
 # bogus comment up to the first ">": a processing instruction (if "?>"
 # closes it in the paragraph), a declaration, or a CDATA section.
@@ -556,8 +624,12 @@ def paragraph_lines(
     then the paragraph is hidden. The paragraph's own start is inside that
     comment too, so if the comment opened after visible text on its line
     (`raw.joined`), the text after "-->" continues that line: it is returned
-    apart, to be joined to that line, and is not a line of its own. A quoted attribute value left open in raw HTML cannot be
-    closed by escaped text, so it hides the whole paragraph. A paragraph never
+    apart, to be joined to that line, and is not a line of its own. A quoted
+    attribute value left open in raw HTML cannot be closed by escaped text,
+    only by the markup the paragraph generates (quoted_value_resume); until
+    then it hides the paragraph, and all of it if nothing closes it. A
+    closing </pre> or </code> closes only an open element of its own name.
+    A paragraph never
     leaves a comment open, as an unclosed "<!--" in it is text.
 
     The link reference definitions a paragraph (not a `heading`) starts with
@@ -570,17 +642,31 @@ def paragraph_lines(
     """
     if not heading:
         parts = parts[reference_definition_lines([line for line, _ in parts]) :]
-    if not parts or raw.mode == "quoted":
+    if not parts:
         return None, []
     comment = raw.mode == "comment"
-    continues_earlier_line = comment and raw.joined
     text = "\n".join(line for line, _ in parts)
     hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
     breaks: set[int] = set()  # the ends of removed tags that end a line (BREAK_ELEMENTS)
-    code_start = 0 if raw.code else None
     brackets = 0  # "[" that may open a link
     i = 0
+    continues_earlier_line = comment and raw.joined
+    if raw.mode == "quoted":
+        # An attribute value left open in raw HTML: hidden up to the markup
+        # that closes it, and its tag (if it ends a line, so does the value).
+        resume = quoted_value_resume(text, raw.quote)
+        if resume is None:
+            return None, []
+        i, link = resume
+        hidden[:i] = b"\1" * i
+        brackets = int(link)
+        continues_earlier_line = raw.joined and raw.name not in BREAK_ELEMENTS
+        if raw.name in BREAK_ELEMENTS and i:
+            breaks.add(i - 1)
+        raw.close_tag()
+        raw.broke = False
+    code_start = 0 if raw.code else None
     while i < len(text):
         tag = INLINE_TAG_RE.match(text, i) if text[i] == "<" else None
         if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
@@ -625,15 +711,12 @@ def paragraph_lines(
             if not comment and (tag.group(2) or tag.group(4)).lower() in BREAK_ELEMENTS:
                 breaks.add(tag.end() - 1)
             if not comment and (tag.group(2) or tag.group(4)).lower() in CODE_ELEMENTS:
-                if tag.group(3):
-                    if raw.code == 1 and code_start is not None:
-                        in_code[code_start:i] = b"\1" * (i - code_start)
-                        code_start = None
-                    raw.code = max(0, raw.code - 1)
-                else:
-                    if raw.code == 0:
-                        code_start = tag.end()
-                    raw.code += 1
+                if not raw.code and not tag.group(3):
+                    code_start = tag.end()
+                raw.code_tag((tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)))
+                if not raw.code and code_start is not None:
+                    in_code[code_start:i] = b"\1" * (i - code_start)
+                    code_start = None
             i = tag.end()
         elif text[i] == "`":
             run = BACKTICKS_RE.match(text, i)
@@ -1337,6 +1420,28 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "declaration inside a comment that joins lines only",
         "<details>\nSummary <!-- note\nModel-Impact: none -- typo\n--> end\n</details>\n",
         1,
+    ),
+    # A closing tag closes only an open element of its name: "</pre>" leaves
+    # a <code> open.
+    ("declaration in raw code after an unmatched closing tag only", "<code>\n</pre>\nModel-Impact: none -- typo\n</code>\n", 1),
+    (
+        "valid beside raw code after an unmatched closing tag",
+        "<code>\n</pre>\nModel-Impact: none -- typo\n</code>\n\nModel-Impact: updated -- a ↔ b\n",
+        0,
+    ),
+    ("inline raw code after an unmatched closing tag only", "<code>x</pre>\nModel-Impact: none -- typo</code>\n", 1),
+    # The '"' of a generated link closes an attribute value left open in raw
+    # HTML: the link text and the lines after it are shown.
+    ("valid after a link closes an open attribute", '<div title="unfinished\n\n[guide](url)\nModel-Impact: updated -- step ↔ action\n', 0),
+    (
+        "duplicate after a link closes an open attribute",
+        'Model-Impact: none -- typo\n\n<div title="unfinished\n\n[guide](url)\nModel-Impact: updated -- step ↔ action\n',
+        1,
+    ),
+    (
+        "valid after an autolink closes an open attribute",
+        '<div title="unfinished\n\nsee <https://example.org>\nModel-Impact: none -- typo\n',
+        0,
     ),
     # An inline link's destination and title are attributes, not text, and
     # a processing instruction in a paragraph is hidden.
