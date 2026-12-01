@@ -388,7 +388,12 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
                 continue
             start_span()
             i, raw.mode = start + len(COMMENT_OPEN), "comment"
-        elif tag and not TAGFILTER_RE.match(line, start):
+        elif TAGFILTER_RE.match(line, start):
+            # Escaped by GFM's tagfilter, opening or closing: text, not a
+            # tag or a "</" bogus comment.
+            emit("<")
+            i = start + 1
+        elif tag:
             start_span()
             raw.open_tag(tag.group(2), closing=bool(tag.group(1)))
             i = tag.end()
@@ -1197,6 +1202,12 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("pre HTML block across a blank line only", "<pre>\n\nModel-Impact: none -- typo\n</pre>\n", 1),
     ("inline raw code in a paragraph only", "<code>Model-Impact: none -- typo</code>\n", 1),
     ("valid after inline raw code closes", "Summary <code>x\n</code>\nModel-Impact: none -- typo\n", 0),
+    # A filtered closing tag is text too, so the declaration after it is not
+    # at the start of a line.
+    ("declaration after a filtered closing tag only", "<script>x\n</script>Model-Impact: none -- typo\n", 1),
+    ("valid after a filtered closing tag on its own line", "<script>x\n</script>\nModel-Impact: none -- typo\n", 0),
+    ("declaration after a filtered closing tag in a details block only", "<details>\n</textarea>Model-Impact: none -- typo\n</details>\n", 1),
+    ("valid after an unclosed filtered closing tag", "<details>\n</script\nModel-Impact: none -- typo\n</details>\n", 0),
     ("valid after a filtered tag, which is text", "<script>x</script>\n\nModel-Impact: none -- typo\n", 0),
     # A comment or tag spanning lines is removed with its line breaks: the
     # text after it joins the line it opened on, kept whole.
