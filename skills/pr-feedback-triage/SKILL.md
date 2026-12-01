@@ -28,7 +28,7 @@ If a reference needed by the current step is missing, return `unsupported`.
 
 ## Procedure
 
-1. Snapshot the live PR, mergeability, feedback, CI targets, and completed failures; assign dispositions and validate CI root causes. A conflicting PR, or one with a caller-supplied propagation-failure trigger (even if GitHub reports `MERGEABLE`), is a merge-conflict remediation target even without feedback or CI failures. If the bounded mergeability check expires without an affirmative result, stop and report the observed state.
+1. Snapshot the live PR, mergeability, feedback, CI targets, and completed failures; assign dispositions and validate CI root causes. A conflicting PR, or one with an unsatisfied caller-supplied propagation-failure trigger (even if GitHub reports `MERGEABLE`), is a merge-conflict remediation target even without feedback or CI failures. If the bounded mergeability check expires without an affirmative result, stop and report the observed state.
 2. Revalidate all action-relevant state. If the PR is a merge-conflict remediation target, first resolve it by merging the base into the head branch and publish that merge on its own, then re-snapshot from step 1 against the pushed SHA; fail closed without publishing when safe resolution is not possible. Apply the smallest needed feedback/CI fix, run real QA, and verify the final diff; commit and conditionally publish, verifying the new remote SHA. If no code fix is needed, retain the analyzed SHA as `expected_head`.
 3. Revalidate `expected_head`, publish required replies, and resolve only eligible threads.
 4. Re-fetch head, base, mergeability, feedback, merge association, and CI. After a published merge resolution, or when a restart shows another writer cleared the conflict, require the bounded mergeability check to return `MERGEABLE` for the current base/head. Restart on unexpected state/association changes. For active remediation targets after a published fix, execute the bounded verification loop: wait for fresh selected CI, then either verify success, apply another evidence-backed fix within budget, or explicitly abandon with a reason. Compare other completed failures with the private ledger; assess each new failure identity/attempt and select any actionable remediation without repeatedly assessing unchanged ineffective attempts. Do not wait for future checks that were not selected for remediation.
@@ -44,7 +44,7 @@ flowchart TD
   B --> C{State still current?}
   C -->|no, bound permits| A
   C -->|no, exhausted| X[Stopped]
-  C -->|yes| MC{Conflicting or propagation-failure trigger?}
+  C -->|yes| MC{Conflicting or unsatisfied propagation-failure trigger?}
   MC -->|mergeability unknown after bound| X
   MC -->|no head-ref write access| X
   MC -->|yes, budget permits| MR[Merge base in isolated checkout, resolve, and run scoped QA]

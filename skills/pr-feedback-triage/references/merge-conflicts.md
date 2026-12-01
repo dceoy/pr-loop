@@ -15,7 +15,7 @@ Use this check for `pr-loop` entry, every triage snapshot, and post-resolution v
 
 ## Propagation-failure trigger
 
-A composing caller may pass a propagation-failure trigger for a stacked PR whose stack sync/rebase failed: the updated parent SHA the PR must incorporate. Treat the PR as a merge-conflict remediation target even when GitHub reports `MERGEABLE`, and resolve it with the procedure below (merging the base that carries that parent SHA). Do not report `MERGE_CONFLICT: none` or `STATUS: complete` for it until the parent SHA is verified as an ancestor of the published head, its parent-relative diff is verified, and QA passes.
+A composing caller may pass a propagation-failure trigger for a stacked PR whose stack sync/rebase failed: the updated parent SHA the PR must incorporate. While that parent SHA is not an ancestor of the live head, treat the PR as a merge-conflict remediation target even when GitHub reports `MERGEABLE`, and resolve it with the procedure below (merging the base that carries that parent SHA). The trigger is satisfied, and stops selecting the PR for resolution, once the parent SHA is verified as an ancestor of the published head, its parent-relative diff is verified, and QA passes. Do not report `MERGE_CONFLICT: none` or `STATUS: complete` for it before then.
 
 ## Resolution procedure
 
@@ -24,7 +24,7 @@ A composing caller may pass a propagation-failure trigger for a stacked PR whose
 3. Resolve each conflicted file with the smallest evidence-backed combination that preserves the intent of **both** sides, using the base and head diffs, linked Issue/PR intent, and tests as evidence. Regenerate generated files such as lockfiles only with the repository's declared tooling. Do not add unrelated changes.
 4. Verify that no conflict markers or unmerged paths remain, review the merge diff against both parents, and run the repository's real QA exercising the combined change. Never weaken tests or gates to make the merge pass.
 5. Commit the merge (two parents: snapshot head and base), revalidate state, publish with the expected-SHA conditional update, and read back the remote head. The new head invalidates prior reviews and prior CI verification of the old head.
-6. Re-snapshot. Mark the target `resolved` only when the bounded mergeability check returns `MERGEABLE` for the published head and current base. If the base moved and the PR conflicts again, repeat within the budget; on exhaustion record `abandoned` with the reason.
+6. Re-snapshot. Mark the target `resolved` only when the bounded mergeability check returns `MERGEABLE` for the published head and current base and any propagation-failure trigger is satisfied. If the base moved and the PR conflicts again, repeat within the budget; on exhaustion record `abandoned` with the reason.
 
 ## Externally cleared conflict
 
