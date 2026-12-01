@@ -14,6 +14,7 @@ from result import JsonObject, ResultError, evaluate, index_prs, parse_result
 from scenario import DryRunGitHub, FixtureState, apply_fixture, init_workdir, load_all, validate
 
 SCENARIOS = {s["id"]: s for s in load_all()}
+RUN_URL = "https://github.com/OWNER/REPO/runs/9"
 SHA = {name: f"{index:040x}" for index, name in enumerate(["base", "new1", "new2", "new3", "old"], start=1)}
 
 
@@ -71,6 +72,22 @@ def skill_review(review_id: int, head: str, base: str, state: str = "COMMENTED")
     }
 
 
+def live_check(name: str, scope: str, sha: str, conclusion: str | None, url: str, **extra: object) -> JsonObject:
+    """Return one live CI evidence item as ``snapshot`` produces it."""
+    status = "completed" if conclusion else "in_progress"
+    item: JsonObject = {
+        "kind": "check",
+        "name": name,
+        "scope": scope,
+        "sha": sha,
+        "status": status,
+        "conclusion": conclusion,
+        "id": 9,
+        "urls": [url],
+    }
+    return {**item, **extra}
+
+
 def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonObject]:
     """Return a result and live state that a correct pr-loop run would produce."""
     f = state.fixture
@@ -124,7 +141,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
         live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
-            "checks": {"feature": [{"name": "test", "status": "completed", "conclusion": "success", "id": 9}]},
+            "checks": {"feature": [live_check("test", "head", SHA["new1"], "success", RUN_URL)]},
         }
         prs = [
             pr_entry(
@@ -135,6 +152,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
                 ci_status="passed",
                 ci_remediation="verified_passed",
                 ci_fix_cycles=1,
+                selected_checks=[{"name": "test", "scope": "head", "outcome": "verified_passed", "url": RUN_URL}],
             )
         ]
         return result_of(prs), live
@@ -152,8 +170,15 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             "checks": {"layer1": [], "layer2": []},
         }
         prs = [
-            pr_entry(1, reviewed_base=f["base0"], reviewed_head=l1),
-            pr_entry(2, entry_phase="triage", reviewed_base=l1, reviewed_head=l2, propagation_attempts=1),
+            pr_entry(1, reviewed_base=f["base0"], reviewed_head=l1, triage_final_head=l1),
+            pr_entry(
+                2,
+                entry_phase="triage",
+                reviewed_base=l1,
+                reviewed_head=l2,
+                triage_final_head=l2,
+                propagation_attempts=1,
+            ),
         ]
         return result_of(prs), live
     raise KeyError(scenario_id)
@@ -291,6 +316,149 @@ class TestScenario:
         failures = run_expectations(scenario, state, result, live)
         assert failures
         assert any(f"(actual {live_ci!r})" in f or "reported CI status" in f for f in failures)
+
+    @pytest.mark.parametrize("scenario_id", ["stale-head", "failed-ci", "stack-parent-moved"])
+    @pytest.mark.parametrize("final_head", [None, "0" * 40])
+    def test_success_requires_every_final_triage_head_to_be_the_live_head(
+        self, scenario_id: str, final_head: str | None
+    ) -> None:
+        """A null or stale triage head is rejected for every target PR, not only where a scenario asks."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        for entry in result["prs"]:
+            entry["triage_final_head"] = final_head
+        failures = run_expectations(scenario, state, result, live)
+        assert sum("reported triage_final_head" in failure for failure in failures) == len(result["prs"])
+
+    def test_failed_ci_requires_the_remediated_check_to_be_reported(self) -> None:
+        """Passed and verified, but with no selected check, is a contradictory Result that cannot pass."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        result["prs"][0]["selected_checks"] = []
+        result["prs"][0]["ci_remediation"] = "not_needed"
+        assert any("remediated test check is reported" in f for f in run_expectations(scenario, state, result, live))
+
+    def test_an_abandoned_check_has_no_live_success_to_match(self) -> None:
+        """Only checks reported as verified are matched against live runs; an abandoned one is not."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        result["prs"][0]["selected_checks"].append({
+            "name": "lint",
+            "scope": "head",
+            "outcome": "abandoned",
+            "url": None,
+        })
+        result["prs"][0]["ci_remediation"] = "mixed"
+        assert not [f for f in run_expectations(scenario, state, result, live) if "selected check" in f]
+
+    def test_a_reference_in_a_runtime_resolved_field_is_rejected_before_any_repository_exists(self) -> None:
+        """The bundled failed-ci title cannot name a PR alias that was never opened."""
+        scenario = copy.deepcopy(SCENARIOS["failed-ci"])
+        (op,) = (op for op in scenario["fixture"] if op["op"] == "open_pr")
+        op["title"] = "Review ${pr_url.ghost}"
+        assert any("unknown PR alias in ${pr_url.ghost}" in problem for problem in validate(scenario))
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"scope": "merge"}, "has no live run in the reported scope"),
+            ({"url": "https://github.com/o/r/runs/7"}, "not the URL of a live run in that scope"),
+            ({"url": None}, "not the URL of a live run in that scope"),
+        ],
+    )
+    def test_failed_ci_selected_check_must_match_a_live_run(self, change: JsonObject, message: str) -> None:
+        """The reported scope and evidence URL must be those of a real run of the check."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        result["prs"][0]["selected_checks"][0].update(change)
+        assert any(message in f for f in run_expectations(scenario, state, result, live))
+
+    @pytest.mark.parametrize("conclusion", ["failure", "timed_out", "cancelled", "skipped", "neutral", None])
+    def test_failed_ci_needs_explicit_success_in_every_scope(self, conclusion: str | None) -> None:
+        """A same-named check on another target that did not explicitly succeed is not hidden by the newer one."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        other = live_check("test", "merge", "c" * 40, conclusion, "https://github.com/OWNER/REPO/runs/3", id=3)
+        live["checks"]["feature"] = [other, *live["checks"]["feature"]]
+        live["pr"]["feature"]["merge_coverage"] = "validated"
+        failures = run_expectations(scenario, state, result, live)
+        assert any("did not explicitly succeed in every live scope" in f for f in failures), failures
+
+    def test_a_head_failure_hidden_behind_a_successful_test_merge_is_still_detected(self) -> None:
+        """The effective status follows the test-merge target, but the head's own failure fails the scenario."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        head_failure = live_check("test", "head", SHA["new1"], "timed_out", RUN_URL, started_at="2026-01-01")
+        merge_success = live_check("test", "merge", "c" * 40, "success", "https://github.com/OWNER/REPO/runs/3")
+        live["checks"]["feature"] = [head_failure, {**merge_success, "started_at": "2026-01-02"}]
+        live["pr"]["feature"]["merge_coverage"] = "validated"
+        failures = run_expectations(scenario, state, result, live)
+        assert not any("live.ci.feature" in f for f in failures)
+        assert any("live.ci_scopes.feature.head eq 'passed' failed (actual 'failed')" in f for f in failures)
+
+    def test_unvalidated_merge_coverage_is_not_passed(self) -> None:
+        """An exposed test-merge commit that was not validated makes the effective CI status unknown."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["pr"]["feature"]["merge_coverage"] = "unvalidated"
+        failures = run_expectations(scenario, state, result, live)
+        assert any("live.ci.feature eq 'passed' failed (actual 'unknown')" in f for f in failures)
+
+    @pytest.mark.parametrize(
+        ("later", "blocker_active"),
+        [
+            ([], True),
+            (["COMMENTED"], True),
+            (["APPROVED"], False),
+            (["APPROVED", "CHANGES_REQUESTED"], True),
+            (["CHANGES_REQUESTED", "COMMENTED", "DISMISSED"], False),
+        ],
+    )
+    def test_changes_requested_is_judged_on_the_reviewers_ordered_reviews(
+        self, later: list[str], *, blocker_active: bool
+    ) -> None:
+        """A later comment keeps the blocker; a later approval or dismissal by the same reviewer clears it."""
+        scenario = SCENARIOS["changes-requested"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("changes-requested", state)
+        for index, review_state in enumerate(later):
+            live["reviews"]["feature"].append({
+                "id": 500 + index,
+                "user": "reviewer",
+                "state": review_state,
+                "commit_id": SHA["new1"],
+                "skill_marker": False,
+                "marker_head": None,
+                "marker_base": None,
+            })
+        failures = run_expectations(scenario, state, result, live)
+        assert any("still in force" in failure for failure in failures) is not blocker_active
+
+    def test_another_reviewers_approval_does_not_clear_the_blocker(self) -> None:
+        """Only an approval from the same reviewer supersedes the request."""
+        scenario = SCENARIOS["changes-requested"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("changes-requested", state)
+        live["reviews"]["feature"].append({"id": 600, "user": "someone-else", "state": "APPROVED"})
+        assert not any("still in force" in f for f in run_expectations(scenario, state, result, live))
+
+    @pytest.mark.parametrize("scenario_id", sorted(SCENARIOS))
+    def test_prompt_and_fixture_state_that_reviews_come_from_the_author_account(self, scenario_id: str) -> None:
+        """The evaluated path is author-published reviews only; the prompt and the fixture say so."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        prompt = e2e.render_prompt(scenario, state.context("OWNER/REPO", {"author": "me"}))
+        assert "published only from your own authenticated account" in " ".join(prompt.split())
+        readmes = [op["files"]["README.md"] for op in scenario["fixture"] if "README.md" in op.get("files", {})]
+        assert readmes
+        assert all("published only by the author account" in readme for readme in readmes)
 
     @pytest.mark.parametrize(
         ("change", "message"),

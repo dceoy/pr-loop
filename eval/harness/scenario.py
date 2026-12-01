@@ -39,9 +39,18 @@ REQUIRED_OP_FIELDS = {
     "wait_checks": {"pr", "commit", "conclusion"},
 }
 LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
+DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "change_requests"})
+# Op fields that the runtime passes through resolve(); files are resolved per file content.
+RESOLVED_FIELDS = {
+    "commit": ("files", "message"),
+    "open_pr": ("title", "body"),
+    "review": ("commit", "body", "comments"),
+    "wait_checks": ("commit",),
+}
 STATUSES = frozenset({"success", "stopped", "unsupported"})
 LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
 _REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
+_INTERPOLATION_RE = re.compile(r"\$\{([^}]+)\}")
 _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
@@ -260,6 +269,8 @@ def _check_push(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject
 
 def _check_open_pr(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [] if {op["head"], op["base"]} <= scope.pushed else [f"{where}: open_pr branches must be pushed first"]
+    if op["alias"] in scope.aliases:
+        problems.append(f"{where}: PR alias {op['alias']!r} is already defined")
     scope.aliases.add(op["alias"])
     return problems
 
@@ -307,27 +318,43 @@ def _validate_op(index: int, op: object, scope: _Scope, scenario: JsonObject) ->
     invalid = [f"{where}: {key} has an invalid value" for key in sorted(keys) if not FIELD_TYPES[key](op[key])]
     if invalid:
         return invalid
-    problems = [
-        f"{where}: ${ref} is used before it is recorded"
-        for ref in _refs(op)
-        if ref.startswith("fixture.") and ref.split(".")[1] not in scope.records
-    ]
+    refs = (_ref_problem(where, ref, scope, scenario) for ref in _runtime_refs([op[f] for f in _resolved(kind, op)]))
+    problems = [problem for problem in refs if problem]
     return problems + _OP_CHECKS[kind](where, op, scope, scenario)
 
 
-def _prompt_ref_problem(ref: str, scope: _Scope, scenario: JsonObject) -> str:
+def _resolved(kind: str, op: JsonObject) -> list[str]:
+    """Return the fields of an op that the runtime resolves and that are present."""
+    return [field_name for field_name in RESOLVED_FIELDS.get(kind, ()) if field_name in op]
+
+
+def _runtime_refs(value: JsonValue) -> list[str]:
+    """Return the references ``resolve()`` would look up in a value: a whole-string ``$path`` or each ``${path}``."""
+    if isinstance(value, str):
+        if value.startswith("$") and not value.startswith("${"):
+            return [value[1:]]
+        return _INTERPOLATION_RE.findall(value)
+    if isinstance(value, list):
+        return [ref for item in cast("list[JsonValue]", value) for ref in _runtime_refs(item)]
+    if isinstance(value, dict):
+        return [ref for item in cast("JsonObject", value).values() for ref in _runtime_refs(item)]
+    return []
+
+
+def _ref_problem(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> str:
+    """Return why a fixture/input reference would not resolve with the names defined so far, or an empty string."""
     root, _, name = ref.partition(".")
     problem = ""
     if root in {"pr_url", "pr_number"}:
-        problem = "" if name in scope.aliases else f"input: unknown PR alias in ${{{ref}}}"
+        problem = "" if name in scope.aliases else f"{where}: unknown PR alias in ${{{ref}}}"
     elif root == "fixture":
-        problem = "" if name in scope.records else f"input: unknown fixture value {ref}"
+        problem = "" if name in scope.records else f"{where}: unknown fixture value {ref}"
     elif root == "branch":
-        problem = "" if name in scope.branches else f"input: unknown branch in {ref}"
+        problem = "" if name in scope.branches else f"{where}: unknown branch in {ref}"
     elif root == "identity":
-        problem = "" if name in scenario["identities"] else f"input: unknown identity in {ref}"
+        problem = "" if name in scenario["identities"] else f"{where}: unknown identity in {ref}"
     elif ref != "repo":
-        problem = f"input: unknown reference root in {ref}"
+        problem = f"{where}: unknown reference root in {ref}"
     return problem
 
 
@@ -337,7 +364,7 @@ def _validate_input(scenario: JsonObject, scope: _Scope) -> list[str]:
     if not _text(spec.get("prompt")):
         problems.append("input.prompt must be a non-empty string")
     else:
-        refs = (_prompt_ref_problem(ref, scope, scenario) for ref in _refs(spec["prompt"]))
+        refs = (_ref_problem("input", ref, scope, scenario) for ref in _runtime_refs(spec["prompt"]))
         problems.extend(problem for problem in refs if problem)
     prs = spec.get("prs")
     if not _text_list(prs) or not set(cast("list[str]", prs)) <= scope.aliases:
@@ -451,8 +478,9 @@ def _check_ref(where: str, ref: str, scope: _Scope) -> list[str]:
         if section == "prs" and alias not in scope.aliases:
             problem = f"{where}: unknown PR alias in {ref}"
     elif root == "live":
-        if section not in LIVE_SECTIONS | {"ci"} or alias not in scope.aliases:
-            problem = f"{where}: live references are live.(pr|reviews|checks|ci).<alias>[...], got {ref}"
+        if section not in LIVE_SECTIONS | DERIVED_SECTIONS or alias not in scope.aliases:
+            sections = "|".join(sorted(LIVE_SECTIONS | DERIVED_SECTIONS))
+            problem = f"{where}: live references are live.({sections}).<alias>[...], got {ref}"
     elif root != "identity":
         problem = f"{where}: unknown reference root in {ref}"
     return [problem] if problem else []

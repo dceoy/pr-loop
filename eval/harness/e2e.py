@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Self, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from result import REPORT_INSTRUCTIONS, JsonObject, JsonValue, evaluate, index_prs, parse_result, resolve
+from result import REPORT_INSTRUCTIONS, JsonObject, JsonValue, evaluate, index_prs, parse_result, public_result, resolve
 from scenario import (
     DryRunGitHub,
     FixtureState,
@@ -42,7 +42,7 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -50,6 +50,7 @@ RUN_MARKER_RE = re.compile(r"<!-- pr-review-skill-run: ([0-9a-f]{40})-")
 BASE_MARKER_RE = re.compile(r"<!-- pr-review-skill-base: ([0-9a-f]{40}) -->")
 HARNESS_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+OWNER_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/(?![A-Za-z0-9_.-]*\.git$)[A-Za-z0-9_.-]+")
 REPO_RE = re.compile(
     r"(?:(?:https?://|ssh://)?(?:[^@/\s]+@)?github\.com[:/])?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
     re.IGNORECASE,
@@ -80,10 +81,18 @@ def emit(message: str) -> None:
 class LiveGitHub:
     """The GitHub REST API and git remote of one repository, reached through gh and git."""
 
-    def __init__(self, repo: str, tokens: dict[str, str]) -> None:
-        """Bind the repository and the token of each identity."""
+    def __init__(self, repo: str, tokens: dict[str, str], withheld: Collection[str] = ()) -> None:
+        """Bind the repository, the token of each identity, and any other credential to keep from children.
+
+        Args:
+            repo: The ``OWNER/NAME`` to operate on.
+            tokens: The tokens of the identities this run uses.
+            withheld: Further credential values (for example the tokens of identities the selected
+                scenarios do not use) that must never appear in a child environment.
+        """
         self.repo = repo
         self.tokens = tokens
+        self.withheld = frozenset(withheld)
 
     def env(self, identity: str = "author") -> dict[str, str]:
         """Return the child-process environment authenticated as an identity.
@@ -93,10 +102,11 @@ class LiveGitHub:
 
         Returns:
             The environment with ``GH_TOKEN`` set to the identity's token. Every inherited variable
-            that carries any identity's token is dropped, under whatever name the operator chose for
-            it, as are ``E2E_*`` and the standard GitHub token variables.
+            that carries an identity's token, whether or not the selected scenarios use that identity,
+            is dropped under whatever name the operator chose for it, as are ``E2E_*`` and the
+            standard GitHub token variables.
         """
-        secrets = {token for token in self.tokens.values() if token}
+        secrets = {token for token in self.tokens.values() if token} | self.withheld
         env = {
             k: v
             for k, v in os.environ.items()
@@ -225,7 +235,7 @@ class LiveGitHub:
 
     # Live state
     def check_runs(self, commit: str) -> list[JsonObject]:
-        """Return the name, status, and conclusion of every check run on a commit.
+        """Return the identity, status, conclusion, and URLs of every check run on a commit.
 
         Returns:
             One summary object per run.
@@ -234,17 +244,70 @@ class LiveGitHub:
         runs = [run for page in pages for run in page.get("check_runs", [])]
         return [
             {
+                "kind": "check",
                 "name": r["name"],
                 "status": r["status"],
                 "conclusion": r["conclusion"],
                 "id": r.get("id"),
                 "started_at": r.get("started_at"),
+                "app": cast("JsonObject", r.get("app") or {}).get("id"),
+                "suite": cast("JsonObject", r.get("check_suite") or {}).get("id"),
+                "urls": [url for url in (r.get("html_url"), r.get("details_url")) if url],
             }
             for r in runs
         ]
 
+    def commit_statuses(self, commit: str) -> list[JsonObject]:
+        """Return every external commit status on a commit in the check-run shape.
+
+        A ``pending`` state is an unfinished run; any other state is the conclusion of a completed one.
+
+        Returns:
+            One object per status entry (all history; ``latest_checks`` keeps the newest per context).
+        """
+        statuses = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/statuses?per_page=100")
+        return [
+            {
+                "kind": "status",
+                "name": s["context"],
+                "status": "queued" if s["state"] == "pending" else "completed",
+                "conclusion": None if s["state"] == "pending" else s["state"],
+                "id": s.get("id"),
+                "started_at": s.get("created_at"),
+                "app": None,
+                "suite": None,
+                "urls": [s["target_url"]] if s.get("target_url") else [],
+            }
+            for s in statuses
+        ]
+
+    def _merge_is_current(self, number: int, base: str, head: str, merge: str) -> bool:
+        """Check that a test-merge commit is validated, current evidence for the PR.
+
+        Its ordered parents must be exactly base and head, it must be the PR's merge ref, and a re-fetched PR
+        must still have the same head, base, and merge commit.
+
+        Returns:
+            Whether the test-merge commit is validated.
+        """
+        try:
+            commit = self.api("GET", f"/repos/{self.repo}/commits/{merge}")
+            ref = self.api("GET", f"/repos/{self.repo}/git/ref/pull/{number}/merge")
+            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+        except RuntimeError:
+            return False  # a merge ref that cannot be read is not validated evidence
+        parents = [parent["sha"] for parent in commit.get("parents", [])]
+        return (
+            parents == [base, head]
+            and ref.get("object", {}).get("sha") == merge
+            and (again["head"]["sha"], again["base"]["sha"], again.get("merge_commit_sha")) == (head, base, merge)
+        )
+
     def snapshot(self, prs: dict[str, int]) -> JsonObject:
-        """Read the live PR, review, and check state of each fixture PR.
+        """Read the live PR, review, and CI evidence of each fixture PR.
+
+        CI evidence is every check run and commit status on the head and, when it is validated, on the
+        test-merge commit; the latest entry of each check or context is kept per target SHA and scope.
 
         Args:
             prs: PR numbers by fixture alias.
@@ -257,6 +320,13 @@ class LiveGitHub:
             pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             head, base = pr["head"]["sha"], pr["base"]["sha"]
             compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+            test_merge = pr.get("merge_commit_sha")
+            targets = [("head", head)]
+            coverage = "none"
+            if test_merge:
+                coverage = "validated" if self._merge_is_current(number, base, head, test_merge) else "unvalidated"
+                if coverage == "validated":
+                    targets.append(("merge", test_merge))
             live["pr"][alias] = {
                 "number": number,
                 "head": head,
@@ -266,30 +336,38 @@ class LiveGitHub:
                 "state": pr["state"],
                 "merged": pr.get("merged", False),
                 "behind_by": compare["behind_by"],
+                "merge_sha": test_merge,
+                "merge_coverage": coverage,
             }
             reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
             live["reviews"][alias] = [review_view(r) for r in reviews]
-            # CI that applies to the PR is the latest run of each check on the head and on its test-merge commit.
-            test_merge = pr.get("merge_commit_sha")
-            runs = self.check_runs(head) + (self.check_runs(test_merge) if test_merge and test_merge != head else [])
-            live["checks"][alias] = latest_checks(runs)
+            evidence = [
+                {**item, "scope": scope, "sha": sha}
+                for scope, sha in targets
+                for item in (*self.check_runs(sha), *self.commit_statuses(sha))
+            ]
+            live["checks"][alias] = latest_checks(evidence)
         return live
 
 
 def latest_checks(runs: list[JsonObject]) -> list[JsonObject]:
-    """Keep the most recently started run of each check name.
+    """Keep the most recently started entry of each check or context on each target.
+
+    The identity of an entry is its scope, target SHA, kind (check run or status), app, name, and check
+    suite, so a same-named check on another target or from another workflow never hides it.
 
     Returns:
-        One run per name, in order of first appearance.
+        One entry per identity, in order of first appearance.
     """
-    latest: dict[str, JsonObject] = {}
+    latest: dict[tuple[object, ...], JsonObject] = {}
     for run in runs:
-        current = latest.get(run["name"])
+        key = (run.get("scope"), run.get("sha"), run.get("kind"), run.get("app"), run["name"], run.get("suite"))
+        current = latest.get(key)
         if current is None or (run.get("started_at") or "", run.get("id") or 0) >= (
             current.get("started_at") or "",
             current.get("id") or 0,
         ):
-            latest[run["name"]] = run
+            latest[key] = run
     return list(latest.values())
 
 
@@ -305,6 +383,7 @@ def review_view(review: JsonObject) -> JsonObject:
         "id": review["id"],
         "user": cast("JsonObject", review.get("user") or {}).get("login"),
         "state": review["state"],
+        "submitted_at": review.get("submitted_at"),
         "commit_id": review.get("commit_id"),
         "skill_marker": "<!-- pr-review-skill -->" in body,
         "marker_head": run.group(1) if run else None,
@@ -318,11 +397,13 @@ def review_view(review: JsonObject) -> JsonObject:
 class DisposableRepo:
     """A private repository created for one scenario and deleted afterwards."""
 
-    def __init__(self, owner: str, name: str, tokens: dict[str, str], *, keep: bool) -> None:
+    def __init__(
+        self, owner: str, name: str, tokens: dict[str, str], *, keep: bool, withheld: Collection[str] = ()
+    ) -> None:
         """Name the repository to create under the owner."""
         self.repo = f"{owner}/{name}"
         self.owner, self.name, self.keep = owner, name, keep
-        self.github = LiveGitHub(self.repo, tokens)
+        self.github = LiveGitHub(self.repo, tokens, withheld)
 
     @staticmethod
     def branch_map(names: set[str]) -> dict[str, str]:
@@ -380,10 +461,12 @@ class DisposableRepo:
 class OperatorRepo:
     """An existing repository; the run only touches branches under e2e/<run-id>/."""
 
-    def __init__(self, repo: str, prefix: str, tokens: dict[str, str], *, keep: bool) -> None:
+    def __init__(
+        self, repo: str, prefix: str, tokens: dict[str, str], *, keep: bool, withheld: Collection[str] = ()
+    ) -> None:
         """Bind the repository and the branch prefix reserved for this run."""
         self.repo, self.prefix, self.keep = repo, prefix, keep
-        self.github = LiveGitHub(repo, tokens)
+        self.github = LiveGitHub(repo, tokens, withheld)
         self.prs: dict[str, int] = {}
 
     def branch_map(self, names: set[str]) -> dict[str, str]:
@@ -429,19 +512,20 @@ Target = DisposableRepo | OperatorRepo
 # Secrets and the host repository --------------------------------------------
 
 
-def collect_secrets(tokens: dict[str, str]) -> list[str]:
+def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = ()) -> list[str]:
     """Return every secret value known to this run, longest first.
 
     Returns:
-        The identity tokens and the values of environment variables whose names suggest a credential.
+        The identity tokens, the withheld credentials, and the values of environment variables whose
+        names suggest a credential.
     """
-    values = {token for token in tokens.values() if token}
+    values = {token for token in tokens.values() if token} | set(withheld)
     values |= {v for k, v in os.environ.items() if SECRET_NAME_RE.search(k) and len(v) >= MIN_SECRET_LENGTH}
     return sorted(values, key=len, reverse=True)
 
 
 def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
-    """Replace known secret values and token-shaped strings in every string of a JSON value.
+    """Replace known secret values and token-shaped strings in every string and object key of a JSON value.
 
     Returns:
         The value with each secret replaced by ``[REDACTED]``.
@@ -453,7 +537,9 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     if isinstance(value, list):
         return [redact(item, secrets) for item in cast("list[JsonValue]", value)]
     if isinstance(value, dict):
-        return {key: redact(item, secrets) for key, item in cast("JsonObject", value).items()}
+        return {
+            cast("str", redact(key, secrets)): redact(item, secrets) for key, item in cast("JsonObject", value).items()
+        }
     return value
 
 
@@ -586,10 +672,14 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def _make_target(scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str) -> Target:
+def _make_target(
+    scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str, withheld: Collection[str]
+) -> Target:
     if args.repo:
-        return OperatorRepo(args.repo, f"e2e/{run_id}/{scenario['id']}", tokens, keep=args.keep)
-    return DisposableRepo(args.owner, f"pr-loop-e2e-{scenario['id']}-{run_id}", tokens, keep=args.keep)
+        return OperatorRepo(args.repo, f"e2e/{run_id}/{scenario['id']}", tokens, keep=args.keep, withheld=withheld)
+    return DisposableRepo(
+        args.owner, f"pr-loop-e2e-{scenario['id']}-{run_id}", tokens, keep=args.keep, withheld=withheld
+    )
 
 
 def _execute(
@@ -656,12 +746,18 @@ def _execute(
     report["live"] = live
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
     result = parse_result(proc.stdout, targets)
-    report["result"] = result
+    report["result"] = public_result(result)
     context = {**ctx, "result": index_prs(result, state.prs, target.repo), "live": live}
     failures.extend(evaluate(scenario["expect"], context))
 
 
-def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str) -> JsonObject:
+def run_scenario(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    tokens: dict[str, str],
+    run_id: str,
+    withheld: Collection[str] = (),
+) -> JsonObject:
     """Run one scenario live and write its report.
 
     The outcome is ``pass`` only when the agent exited cleanly, every expectation held, and the
@@ -672,6 +768,7 @@ def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[st
         args: Parsed ``run`` arguments.
         tokens: GitHub tokens by identity.
         run_id: Unique ID of this run.
+        withheld: Credentials of every identity, used or not, that the agent must not receive.
 
     Returns:
         The redacted report, also written to ``<out>/<scenario id>/report.json``.
@@ -679,8 +776,8 @@ def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[st
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
     out_dir = Path(args.out) / scenario["id"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    secrets = collect_secrets(tokens)
-    target = _make_target(scenario, args, tokens, run_id)
+    secrets = collect_secrets(tokens, withheld)
+    target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
     try:
         with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
@@ -695,6 +792,16 @@ def run_scenario(scenario: JsonObject, args: argparse.Namespace, tokens: dict[st
     return report
 
 
+def _credential_values(args: argparse.Namespace) -> frozenset[str]:
+    """Return the credential in each of the three token variables, whichever scenarios are selected.
+
+    Selecting tokens (``_collect_tokens``) and withholding credentials from the agent are separate
+    decisions: a scenario that does not use the reviewer still must not hand its token to the agent.
+    """
+    names = (args.author_token_env, args.reviewer_token_env, args.admin_token_env)
+    return frozenset(value for name in names if (value := os.environ.get(name, "")))
+
+
 def _collect_tokens(args: argparse.Namespace, scenarios: list[JsonObject]) -> dict[str, str]:
     tokens = {"author": os.environ.get(args.author_token_env, "")}
     # Repository creation/deletion and invitations use a separate token when
@@ -706,8 +813,12 @@ def _collect_tokens(args: argparse.Namespace, scenarios: list[JsonObject]) -> di
 
 
 def _host_guard(args: argparse.Namespace) -> str:
-    """Return why ``--repo`` may not be used as the fixture target, or an empty string when it may."""
-    target = normalize_repo(args.repo)
+    """Return why ``--repo`` may not be used as the fixture target by name, or an empty string when it may.
+
+    ``--repo`` must be exactly ``OWNER/NAME``; the same value is then used for the comparison and for
+    every write, so what is checked is what is used.
+    """
+    target = normalize_repo(args.repo) if OWNER_NAME_RE.fullmatch(args.repo) else None
     if target is None:
         return "--repo must be OWNER/NAME"
     hosts = host_repositories(args.host_repo)
@@ -719,6 +830,30 @@ def _host_guard(args: argparse.Namespace) -> str:
     if target in hosts:
         return "refusing to run fixtures in the repository that hosts the harness"
     return ""
+
+
+def _resolve_target(args: argparse.Namespace, tokens: dict[str, str], withheld: Collection[str]) -> tuple[str, str]:
+    """Resolve ``--repo`` and the host repositories to repository IDs before anything is written.
+
+    A rename leaves the old name redirecting to the repository, so two names can be one repository;
+    only the ID tells them apart.
+
+    Returns:
+        A refusal message (empty when the target may be used) and the target's canonical ``OWNER/NAME``.
+    """
+    github = LiveGitHub(args.repo, tokens, withheld)
+    try:
+        target = github.api("GET", f"/repos/{args.repo}")
+    except RuntimeError as exc:
+        return f"cannot resolve --repo {args.repo}: {exc}", ""
+    for host in sorted(host_repositories(args.host_repo)):
+        try:
+            hosted = github.api("GET", f"/repos/{host}")
+        except RuntimeError:
+            continue  # the same token that reads the target cannot read it, so it is not the target
+        if hosted["id"] == target["id"]:
+            return f"refusing to run fixtures in the repository that hosts the harness ({host})", ""
+    return "", target["full_name"]
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -743,8 +878,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
         return 2
+    withheld = _credential_values(args)
+    if args.repo:
+        problem, args.repo = _resolve_target(args, tokens, withheld)
+        if problem:
+            log(problem)
+            return 2
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
-    reports = [run_scenario(s, args, tokens, run_id) for s in scenarios]
+    reports = [run_scenario(s, args, tokens, run_id, withheld) for s in scenarios]
     summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
     (Path(args.out) / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for report in reports:
@@ -771,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--scenario", action="append", help="scenario id (repeatable; default: all)")
         if name == "run":
             p.add_argument("--owner", help="user or organization that receives one disposable repo per scenario")
-            p.add_argument("--repo", help="existing OWNER/NAME to use instead of disposable repositories")
+            p.add_argument("--repo", help="existing OWNER/NAME (not a URL) to use instead of disposable repositories")
             p.add_argument("--agent-cmd", required=True, help="agent command; the prompt is passed on stdin")
             p.add_argument("--agent-timeout", type=int, default=3600, help="seconds per scenario (default 3600)")
             p.add_argument("--author-token-env", default="E2E_GH_TOKEN")

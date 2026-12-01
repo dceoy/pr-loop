@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import zlib
 from typing import TYPE_CHECKING, Any
 
 import e2e
@@ -76,6 +77,13 @@ class FakeGh:
         self.checks_by_sha: dict[str, list[JsonObject]] = {}
         self.behind_by = 0
         self.fail_method = ""
+        self.statuses_by_sha: dict[str, list[JsonObject]] = {}
+        self.merge_parents: dict[str, list[str]] = {}
+        self.merge_refs: dict[int, str] = {}
+        self.pull_reads: dict[int, int] = {}
+        self.pull_later: dict[int, JsonObject] = {}
+        self.repo_names: dict[str, str] = {}
+        self.missing_repos: set[str] = set()
 
     def __call__(
         self,
@@ -135,6 +143,8 @@ class FakeGh:
         payload: JsonValue = json.loads(input_text) if input_text is not None else None
         token = env["GH_TOKEN"]
         self.requests.append((method, path, payload, token))
+        if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path) and path.lower() in self.missing_repos:
+            return completed(cmd, 1, "", "HTTP 404\n")
         if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
             return completed(cmd, 1, "", "boom\n")
         body = self._route(method, path, token)
@@ -152,6 +162,10 @@ class FakeGh:
             ("GET", r"/reviews\?", self._reviews),
             ("GET", r"/compare/", lambda _path, _tok: {"behind_by": self.behind_by}),
             ("GET", r"/check-runs", self._check_runs),
+            ("GET", r"/commits/[0-9a-f]+/statuses", self._statuses),
+            ("GET", r"/commits/[0-9a-f]+$", self._commit),
+            ("GET", r"/git/ref/pull/\d+/merge$", self._merge_ref),
+            ("GET", r"^/repos/[^/]+/[^/]+$", self._repository),
             ("GET", r"/git/matching-refs/", lambda _path, _tok: self.refs),
             ("GET", r"/pulls/\d+$", self._pull),
         ]
@@ -180,19 +194,44 @@ class FakeGh:
         if number not in self.pull_branches:
             return PULL
         head, base = self.pull_branches[number]
+        self.pull_reads[number] = self.pull_reads.get(number, 0) + 1
+        later = self.pull_later.get(number, {}) if self.pull_reads[number] > 1 else {}
         pull: JsonObject = {
             "head": {"sha": self.remote_heads[head], "ref": head},
             "base": {"sha": self.remote_heads[base], "ref": base},
             "state": "open",
             "merged": False,
         }
-        return {**pull, **self.pull_overrides.get(number, {})}
+        return {**pull, **self.pull_overrides.get(number, {}), **later}
 
     def _reviews(self, path: str, _token: str) -> JsonValue:
         number = int(path.split("/")[-2])
         if number in self.reviews:
             return self.reviews[number]
         return [{"id": 1, "user": {"login": "reviewer-user"}, "state": "APPROVED", "commit_id": HEAD_SHA, "body": None}]
+
+    def _statuses(self, path: str, _token: str) -> JsonValue:
+        sha = path.split("/commits/")[1].split("/", maxsplit=1)[0]
+        return self.statuses_by_sha.get(sha, [])
+
+    def _commit(self, path: str, _token: str) -> JsonValue:
+        sha = path.rsplit("/", 1)[1]
+        return {"sha": sha, "parents": [{"sha": parent} for parent in self.merge_parents.get(sha, [])]}
+
+    def _merge_ref(self, path: str, _token: str) -> JsonValue:
+        number = int(path.split("/")[-2])
+        return {"object": {"sha": self.merge_refs.get(number, "")}}
+
+    def _repository(self, path: str, _token: str) -> JsonValue:
+        full_name = self.repo_names.get(path.removeprefix("/repos/").lower(), path.removeprefix("/repos/"))
+        return {"id": zlib.crc32(full_name.lower().encode()), "full_name": full_name}
+
+    def set_merge(self, number: int, merge: str, parents: list[str], *, ref: bool = True) -> None:
+        """Expose a test-merge commit on a PR with the given ordered parents and, optionally, its merge ref."""
+        self.pull_overrides.setdefault(number, {})["merge_commit_sha"] = merge
+        self.merge_parents[merge] = parents
+        if ref:
+            self.merge_refs[number] = merge
 
     def _check_runs(self, path: str, _token: str) -> JsonValue:
         sha = path.split("/commits/")[1].split("/", maxsplit=1)[0]

@@ -8,13 +8,17 @@ from typing import TYPE_CHECKING
 import pytest
 from result import (
     ResultError,
+    active_change_requests,
+    check_state,
     ci_verdict,
     compare,
     evaluate,
     index_prs,
     lookup,
     parse_result,
+    public_result,
     resolve,
+    scope_verdicts,
     success_binding_failures,
     validate_result,
 )
@@ -31,7 +35,7 @@ CHECK: JsonObject = {
     "outcome": "verified_passed",
     "url": "https://github.com/o/r/runs/1",
 }
-ABANDONED: JsonObject = {"name": "lint", "scope": "test-merge", "outcome": "abandoned", "url": None}
+ABANDONED: JsonObject = {"name": "lint", "scope": "merge", "outcome": "abandoned", "url": None}
 CONTEXT: JsonObject = {"a": {"b": [10, {"c": "deep"}]}, "name": "x"}
 
 
@@ -78,6 +82,14 @@ class TestParse:
             ({"selected_checks": ["x"]}, r"selected_checks\[0\] must be an object"),
             ({"selected_checks": [CHECK, {**CHECK, "name": ""}]}, r"selected_checks\[1\].name must be a non-empty"),
             ({"selected_checks": [{**CHECK, "scope": 3}]}, r"selected_checks\[0\].scope must be a non-empty"),
+            ({"selected_checks": [{**CHECK, "scope": "test-merge"}]}, r"scope 'test-merge' not in \('head', 'merge'\)"),
+            ({"ci_remediation": "verified_passed"}, "contradicts selected_checks outcomes"),
+            ({"ci_remediation": "not_needed", "selected_checks": [CHECK]}, "contradicts selected_checks outcomes"),
+            ({"ci_remediation": "verified_passed", "selected_checks": [ABANDONED]}, "contradicts selected_checks"),
+            ({"ci_remediation": "abandoned", "selected_checks": [CHECK]}, "contradicts selected_checks outcomes"),
+            ({"ci_remediation": "abandoned", "selected_checks": []}, "contradicts selected_checks outcomes"),
+            ({"ci_remediation": "mixed", "selected_checks": [CHECK]}, "contradicts selected_checks outcomes"),
+            ({"ci_remediation": "verified_passed", "selected_checks": [CHECK, ABANDONED]}, "contradicts selected"),
             ({"selected_checks": [{**CHECK, "outcome": "active"}]}, "outcome 'active' not in"),
             ({"selected_checks": [{**CHECK, "url": None}]}, "url must be an https evidence URL"),
             ({"selected_checks": [{**CHECK, "url": "http://x"}]}, "url must be an https evidence URL"),
@@ -111,6 +123,23 @@ class TestParse:
     def test_multi_pr_results_need_no_top_level_pr_fields(self) -> None:
         """Only a single-PR run carries the top-level PR fields."""
         validate_result(result_of([pr_entry(1), pr_entry(2)]))
+
+    @pytest.mark.parametrize(
+        ("remediation", "checks"),
+        [
+            ("not_needed", []),
+            ("verified_passed", [CHECK]),
+            ("abandoned", [ABANDONED]),
+            ("mixed", [CHECK, ABANDONED]),
+            ("incomplete", []),
+            ("incomplete", [CHECK]),
+        ],
+    )
+    def test_remediation_must_agree_with_the_selected_check_outcomes(
+        self, remediation: str, checks: list[JsonObject]
+    ) -> None:
+        """Each remediation value is consistent with the selected-check outcomes it summarizes."""
+        validate_result(result_of([pr_entry(1, ci_remediation=remediation, selected_checks=checks)]))
 
     def test_valid_result_passes(self) -> None:
         """A complete result validates without raising."""
@@ -280,7 +309,17 @@ class TestCiVerdict:
             ),
             ([{"status": "completed", "conclusion": "success"}, {"status": "queued", "conclusion": None}], "pending"),
             ([{"status": "completed", "conclusion": "timed_out"}], "failed"),
-            ([{"status": "completed", "conclusion": "cancelled"}], "failed"),
+            ([{"status": "completed", "conclusion": "cancelled"}], "unknown"),
+            ([{"status": "completed", "conclusion": "stale"}], "unknown"),
+            ([{"status": "completed", "conclusion": None}], "unknown"),
+            ([{"status": "completed", "conclusion": "action_required"}], "failed"),
+            ([{"status": "completed", "conclusion": "startup_failure"}], "failed"),
+            ([{"status": "completed", "conclusion": "error"}], "failed"),
+            ([{"status": "completed", "conclusion": "cancelled"}, {"status": "queued", "conclusion": None}], "pending"),
+            (
+                [{"status": "completed", "conclusion": "cancelled"}, {"status": "completed", "conclusion": "success"}],
+                "unknown",
+            ),
             (
                 [{"status": "completed", "conclusion": "failure"}, {"status": "in_progress", "conclusion": None}],
                 "failed",
@@ -290,6 +329,65 @@ class TestCiVerdict:
     def test_verdict(self, runs: list[JsonObject], verdict: str) -> None:
         """Any non-passing completed run fails; unfinished runs are pending; nothing is unknown."""
         assert ci_verdict(runs) == verdict
+
+    def test_the_validated_test_merge_decides_and_unvalidated_coverage_is_unknown(self) -> None:
+        """Merge results are the effective target when present; exposed but unvalidated merge coverage is unknown."""
+        head_failed: JsonObject = {"scope": "head", "status": "completed", "conclusion": "failure"}
+        merge_passed: JsonObject = {"scope": "merge", "status": "completed", "conclusion": "success"}
+        assert ci_verdict([head_failed, merge_passed], "validated") == "passed"
+        assert scope_verdicts([head_failed, merge_passed], "validated") == {"head": "failed", "merge": "passed"}
+        assert ci_verdict([merge_passed], "unvalidated") == "unknown"
+        assert ci_verdict([head_failed], "unvalidated") == "failed"
+        assert ci_verdict([{**head_failed, "conclusion": "success"}], "unvalidated") == "unknown"
+        assert scope_verdicts([{**head_failed, "conclusion": "success"}], "unvalidated") == {
+            "head": "passed",
+            "merge": "unknown",
+        }
+        assert scope_verdicts([], "validated") == {"head": "unknown"}
+
+    def test_check_state_classifies_runs_and_statuses(self) -> None:
+        """Statuses use the same shape: pending is unfinished, failure and error are failures."""
+        assert check_state({"status": "queued", "conclusion": None}) == "pending"
+        assert check_state({"status": "completed", "conclusion": "error"}) == "failed"
+
+
+class TestChangeRequests:
+    """A reviewer's request for changes is evaluated over that reviewer's ordered reviews."""
+
+    @staticmethod
+    def review(user: str, state: str, at: str = "") -> JsonObject:
+        """Return a review view."""
+        return {"id": len(user + state + at), "user": user, "state": state, "submitted_at": at}
+
+    def test_later_review_states_per_reviewer(self) -> None:
+        """Comments keep a request; approval or dismissal by the same reviewer clears it; others do not."""
+        cr = self.review("r", "CHANGES_REQUESTED", "1")
+        assert [c["user"] for c in active_change_requests([cr, self.review("r", "COMMENTED", "2")])] == ["r"]
+        assert active_change_requests([cr, self.review("r", "APPROVED", "2")]) == []
+        assert active_change_requests([cr, self.review("r", "DISMISSED", "2")]) == []
+        assert len(active_change_requests([cr, self.review("other", "APPROVED", "2")])) == 1
+
+    def test_submission_time_orders_the_reviews(self) -> None:
+        """An approval listed first but submitted later still supersedes the request."""
+        approved = self.review("r", "APPROVED", "2")
+        assert active_change_requests([approved, self.review("r", "CHANGES_REQUESTED", "1")]) == []
+        assert len(active_change_requests([self.review("r", "CHANGES_REQUESTED", "3"), approved])) == 1
+
+
+class TestPublicResult:
+    """Only contract fields of a Result are kept for storage."""
+
+    def test_unknown_fields_and_keys_are_dropped(self) -> None:
+        """Extra top-level, entry, and check keys do not survive."""
+        entry = pr_entry(1, extra_entry="x", selected_checks=[{**CHECK, "extra_check": "y"}])
+        entry["ci_remediation"] = "verified_passed"
+        raw = {**result_of([entry]), "extra": {"secret-key": 1}}
+        kept = public_result(raw)
+        assert "extra" not in kept
+        assert "extra_entry" not in kept["prs"][0]
+        assert kept["prs"][0]["selected_checks"] == [CHECK]
+        assert set(kept) == {"status", "mode", "prs", "outstanding", "pr", "reviewed_head", "triage_final_head"}
+        assert set(public_result(result_of([pr_entry(1), pr_entry(2)]))) == {"status", "mode", "prs", "outstanding"}
 
 
 class TestSuccessBinding:

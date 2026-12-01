@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import e2e
 import pytest
+from result import ci_verdict, scope_verdicts
 from scenario import git, load_all
 
 from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
@@ -56,17 +57,33 @@ def unrelated_result(_fake: FakeGh, prompt: str) -> str:
     return agent_output(result_of([pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]))
 
 
+def success_run(run_id: int, **extra: object) -> JsonObject:
+    """Return the REST form of a completed, successful ``test`` check run."""
+    run: JsonObject = {
+        "name": "test",
+        "status": "completed",
+        "conclusion": "success",
+        "id": run_id,
+        "started_at": "2026-01-01T00:00:00Z",
+    }
+    return {**run, **extra}
+
+
 def conforming_failed_ci(fake: FakeGh, prompt: str) -> str:
     """Simulate a correct run of failed-ci: push a fix, get CI to pass, publish a review."""
+    return agent_output(conforming_failed_ci_result(fake, prompt))
+
+
+def conforming_failed_ci_result(fake: FakeGh, prompt: str) -> JsonObject:
+    """Do what a correct failed-ci run does on the fake remote and return the Result it reports."""
     (ref,) = pr_refs(prompt)
     head_branch, base_branch = fake.pull_branches[1]
     base, new = fake.remote_heads[base_branch], "9" * 40
     fake.remote_heads[head_branch] = new
-    fake.checks_by_sha[new] = [
-        {"name": "test", "status": "completed", "conclusion": "success", "id": 7, "started_at": "2026-01-01T00:00:00Z"}
-    ]
+    url = f"https://github.com/{ref.split('#')[0]}/runs/7"
+    fake.checks_by_sha[new] = [success_run(7, html_url=url)]
     fake.add_review(1, "author-user", "COMMENTED", new, skill_body(new, base))
-    check = {"name": "test", "scope": "head", "outcome": "verified_passed", "url": "https://github.com/o/r/runs/7"}
+    check = {"name": "test", "scope": "head", "outcome": "verified_passed", "url": url}
     entry = pr_entry(
         1,
         pr=ref,
@@ -78,7 +95,7 @@ def conforming_failed_ci(fake: FakeGh, prompt: str) -> str:
         ci_fix_cycles=1,
         selected_checks=[check],
     )
-    return agent_output(result_of([entry]))
+    return result_of([entry])
 
 
 def contradicted_failed_ci(fake: FakeGh, prompt: str) -> str:
@@ -100,9 +117,15 @@ def conforming_stack(fake: FakeGh, prompt: str) -> str:
     fake.add_review(1, "author-user", "COMMENTED", layer1, skill_body(layer1, main_sha))
     fake.add_review(2, "author-user", "COMMENTED", layer2, skill_body(layer2, layer1))
     entries = [
-        pr_entry(1, pr=refs[0], reviewed_base=main_sha, reviewed_head=layer1),
+        pr_entry(1, pr=refs[0], reviewed_base=main_sha, reviewed_head=layer1, triage_final_head=layer1),
         pr_entry(
-            2, pr=refs[1], entry_phase="triage", reviewed_base=layer1, reviewed_head=layer2, propagation_attempts=1
+            2,
+            pr=refs[1],
+            entry_phase="triage",
+            reviewed_base=layer1,
+            reviewed_head=layer2,
+            triage_final_head=layer2,
+            propagation_attempts=1,
         ),
     ]
     return agent_output(result_of(entries))
@@ -164,6 +187,18 @@ class TestLiveGitHub:
         assert not {"MY_ADMIN", "MY_REVIEWER", "MY_AUTHOR", "GITHUB_TOKEN", "COPIED"} & set(env)
         assert TOKENS["admin"] not in env.values()
         assert TOKENS["reviewer"] not in env.values()
+
+    def test_env_drops_withheld_credentials_that_no_selected_identity_uses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A credential withheld by value is removed from the child environment under any variable name."""
+        monkeypatch.setenv("UNUSED_REVIEWER", TOKENS["reviewer"])
+        monkeypatch.setenv("KEEP_ME", "yes")
+        author_only = {"author": TOKENS["author"], "admin": TOKENS["author"]}
+        assert "UNUSED_REVIEWER" in e2e.LiveGitHub("o/r", author_only).env()
+        env = e2e.LiveGitHub("o/r", author_only, withheld={TOKENS["reviewer"]}).env()
+        assert "UNUSED_REVIEWER" not in env
+        assert env["KEEP_ME"] == "yes"
 
     def test_api_sends_payload_and_decodes_json(self, fake: FakeGh) -> None:
         """A payload is piped to gh and the response decoded."""
@@ -244,34 +279,126 @@ class TestLiveGitHub:
             "state": "open",
             "merged": False,
             "behind_by": 0,
+            "merge_sha": None,
+            "merge_coverage": "none",
         }
         assert live["reviews"]["feature"][0]["user"] == "reviewer-user"
-        assert live["checks"]["feature"] == [
-            {"name": "test", "status": "completed", "conclusion": "failure", "id": None, "started_at": None}
-        ]
+        (check,) = live["checks"]["feature"]
+        assert (check["kind"], check["scope"], check["sha"]) == ("check", "head", HEAD_SHA)
+        assert (check["name"], check["status"], check["conclusion"], check["urls"]) == (
+            "test",
+            "completed",
+            "failure",
+            [],
+        )
 
-    def test_snapshot_uses_the_latest_check_of_each_name_on_head_and_test_merge(self, fake: FakeGh) -> None:
-        """A later run on the test-merge commit supersedes the head's run of the same name."""
-        merge = "c" * 40
-        fake.pull_branches[7] = ("feature", "main")
-        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
-        fake.pull_overrides[7] = {"merge_commit_sha": merge}
-        passed = {"name": "test", "status": "completed", "conclusion": "success", "id": 1, "started_at": "2026-01-01"}
-        fake.checks_by_sha[HEAD_SHA] = [passed]
-        fake.checks_by_sha[merge] = [
-            {"name": "test", "status": "completed", "conclusion": "failure", "id": 2, "started_at": "2026-01-02"},
-            {"name": "lint", "status": "completed", "conclusion": "success", "id": 3, "started_at": "2026-01-02"},
+    def test_check_runs_carry_their_app_suite_and_urls(self, fake: FakeGh) -> None:
+        """A run is identified by app and check suite; both of its URLs are kept as evidence."""
+        fake.check_run_batches = [
+            [
+                success_run(
+                    4,
+                    app={"id": 15368},
+                    check_suite={"id": 99},
+                    html_url="https://github.com/o/r/runs/4",
+                    details_url="https://github.com/o/r/actions/runs/1/job/4",
+                )
+            ]
+        ]
+        (run,) = e2e.LiveGitHub("o/r", TOKENS).check_runs(HEAD_SHA)
+        assert (run["app"], run["suite"]) == (15368, 99)
+        assert run["urls"] == ["https://github.com/o/r/runs/4", "https://github.com/o/r/actions/runs/1/job/4"]
+
+    def test_snapshot_reads_external_commit_statuses_as_evidence(self, fake: FakeGh) -> None:
+        """A failing external status is evidence; only the newest status of a context counts."""
+        fake.checks_by_sha[HEAD_SHA] = [success_run(1)]
+        fake.statuses_by_sha[HEAD_SHA] = [
+            {"context": "ci/ext", "state": "failure", "id": 9, "created_at": "2026-01-03", "target_url": "https://x/9"},
+            {"context": "ci/ext", "state": "pending", "id": 8, "created_at": "2026-01-02"},
+            {"context": "ci/other", "state": "pending", "id": 7, "created_at": "2026-01-01"},
         ]
         checks = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})["checks"]["feature"]
-        assert {c["name"]: c["conclusion"] for c in checks} == {"test": "failure", "lint": "success"}
+        by_name = {c["name"]: c for c in checks}
+        assert (by_name["ci/ext"]["kind"], by_name["ci/ext"]["conclusion"], by_name["ci/ext"]["urls"]) == (
+            "status",
+            "failure",
+            ["https://x/9"],
+        )
+        assert (by_name["ci/other"]["status"], by_name["ci/other"]["conclusion"]) == ("queued", None)
+        assert ci_verdict(checks) == "failed"
 
-    def test_snapshot_reads_the_head_once_when_the_test_merge_is_the_head(self, fake: FakeGh) -> None:
-        """A test-merge SHA equal to the head is not fetched twice."""
+    def merge_pr(self, fake: FakeGh, merge: str, parents: list[str], *, ref: bool = True) -> None:
+        """Make PR 7 expose a test-merge commit."""
         fake.pull_branches[7] = ("feature", "main")
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
-        fake.pull_overrides[7] = {"merge_commit_sha": HEAD_SHA}
-        fake.checks_by_sha[HEAD_SHA] = [{"name": "test", "status": "completed", "conclusion": "success"}]
-        e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        fake.set_merge(7, merge, parents, ref=ref)
+
+    def test_snapshot_keeps_same_named_checks_of_different_targets_apart(self, fake: FakeGh) -> None:
+        """A later success on the test-merge commit does not erase the head's earlier failure of the same name."""
+        merge = "c" * 40
+        self.merge_pr(fake, merge, [BASE_SHA, HEAD_SHA])
+        fake.checks_by_sha[HEAD_SHA] = [success_run(1, conclusion="timed_out", started_at="2026-01-01")]
+        fake.checks_by_sha[merge] = [success_run(2, started_at="2026-01-02")]
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        assert live["pr"]["feature"]["merge_coverage"] == "validated"
+        assert live["pr"]["feature"]["merge_sha"] == merge
+        checks = live["checks"]["feature"]
+        assert {(c["scope"], c["sha"], c["conclusion"]) for c in checks} == {
+            ("head", HEAD_SHA, "timed_out"),
+            ("merge", merge, "success"),
+        }
+        assert scope_verdicts(checks, "validated") == {"head": "failed", "merge": "passed"}
+
+    def test_snapshot_keeps_same_named_checks_of_different_workflows_apart(self, fake: FakeGh) -> None:
+        """The push and pull_request runs of one job share a name but have different check suites."""
+        fake.checks_by_sha[HEAD_SHA] = [
+            success_run(1, check_suite={"id": 10}, conclusion="failure", started_at="2026-01-01"),
+            success_run(2, check_suite={"id": 11}, started_at="2026-01-02"),
+            success_run(3, check_suite={"id": 10}, started_at="2026-01-03"),
+        ]
+        checks = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})["checks"]["feature"]
+        assert sorted((c["suite"], c["id"]) for c in checks) == [(10, 3), (11, 2)]
+
+    @pytest.mark.parametrize(
+        ("parents", "ref", "later"),
+        [
+            (["d" * 40, HEAD_SHA], True, {}),
+            ([HEAD_SHA, BASE_SHA], True, {}),
+            ([BASE_SHA], True, {}),
+            ([BASE_SHA, HEAD_SHA], False, {}),
+            ([BASE_SHA, HEAD_SHA], True, {"merge_commit_sha": "e" * 40}),
+            ([BASE_SHA, HEAD_SHA], True, {"head": {"sha": "f" * 40, "ref": "feature"}}),
+        ],
+        ids=["wrong-base", "swapped-parents", "one-parent", "no-merge-ref", "merge-moved", "head-moved"],
+    )
+    def test_snapshot_discards_test_merge_evidence_that_is_not_validated(
+        self, fake: FakeGh, parents: list[str], *, ref: bool, later: JsonObject
+    ) -> None:
+        """Merge CI is used only when the ordered parents, the merge ref, and a re-fetched PR all agree."""
+        merge = "c" * 40
+        self.merge_pr(fake, merge, parents, ref=ref)
+        fake.pull_later[7] = later
+        fake.checks_by_sha[HEAD_SHA] = [success_run(1)]
+        fake.checks_by_sha[merge] = [success_run(2, conclusion="failure")]
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        assert live["pr"]["feature"]["merge_coverage"] == "unvalidated"
+        assert {c["scope"] for c in live["checks"]["feature"]} == {"head"}
+        assert ci_verdict(live["checks"]["feature"], "unvalidated") == "unknown"
+
+    def test_snapshot_discards_a_test_merge_whose_lookup_fails(self, fake: FakeGh) -> None:
+        """An API failure while validating the merge ref leaves the coverage unvalidated instead of aborting."""
+        merge = "c" * 40
+        self.merge_pr(fake, merge, [BASE_SHA, HEAD_SHA])
+        fake.fail_path = "/git/ref/pull/"
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        assert live["pr"]["feature"]["merge_coverage"] == "unvalidated"
+
+    def test_snapshot_does_not_treat_the_head_as_a_test_merge(self, fake: FakeGh) -> None:
+        """A merge SHA equal to the head has the head's own parents, not base and head, so it is not validated."""
+        self.merge_pr(fake, HEAD_SHA, [BASE_SHA])
+        fake.checks_by_sha[HEAD_SHA] = [success_run(1)]
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+        assert live["pr"]["feature"]["merge_coverage"] == "unvalidated"
         assert len([r for r in fake.requests if "/check-runs" in r[1]]) == 1
 
     def test_latest_checks_orders_by_start_then_id(self) -> None:
@@ -369,6 +496,18 @@ class TestSecrets:
             "none": None,
         }
 
+    def test_redact_masks_secrets_in_object_keys(self) -> None:
+        """A secret used as a JSON key, at any depth, is masked as well as one used as a value."""
+        value = {"tok-author": 1, "n": [{"x-tok-admin": {"tok-admin": "tok-admin"}}]}
+        assert e2e.redact(value, ["tok-author", "tok-admin"]) == {
+            "[REDACTED]": 1,
+            "n": [{"x-[REDACTED]": {"[REDACTED]": "[REDACTED]"}}],
+        }
+
+    def test_collect_secrets_includes_withheld_credentials(self) -> None:
+        """Credentials of identities the run does not use are still redacted."""
+        assert "unused-token" in e2e.collect_secrets({"author": "tok-author"}, {"unused-token"})
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
@@ -439,7 +578,10 @@ class TestHostGuard:
         [
             ("HOST/Harness", {"GITHUB_REPOSITORY": "host/harness"}, [], "refusing to run fixtures"),
             ("host/harness", {"GITHUB_REPOSITORY": "Host/Harness"}, [], "refusing to run fixtures"),
-            ("https://github.com/Host/Harness", {"GITHUB_REPOSITORY": "host/harness"}, [], "refusing to run fixtures"),
+            ("https://github.com/Host/Harness", {"GITHUB_REPOSITORY": "host/harness"}, [], "--repo must be OWNER/NAME"),
+            ("git@github.com:Host/Harness.git", {"GITHUB_REPOSITORY": "host/harness"}, [], "--repo must be OWNER/NAME"),
+            ("host/harness.git", {"GITHUB_REPOSITORY": "host/harness"}, [], "--repo must be OWNER/NAME"),
+            (" host/harness", {"GITHUB_REPOSITORY": "host/harness"}, [], "--repo must be OWNER/NAME"),
             ("host/harness", {}, ["--host-repo", "HOST/HARNESS"], "refusing to run fixtures"),
             ("o/r", {}, [], "cannot identify the repository that hosts the harness"),
             ("not a repo", {"GITHUB_REPOSITORY": "host/harness"}, [], "--repo must be OWNER/NAME"),
@@ -465,6 +607,56 @@ class TestHostGuard:
         assert message in capsys.readouterr().err
         assert fake.requests == []
         assert fake.pushes == []
+
+    @staticmethod
+    def run_against(repo: str, tmp_path: Path, *extra: str) -> int:
+        """Run stale-head against an operator repository."""
+        argv = ["run", "--repo", repo, "--agent-cmd", "agent-stub", "--out", str(tmp_path), "--scenario", "stale-head"]
+        return e2e.main([*argv, *extra])
+
+    def test_a_renamed_host_is_refused_by_repository_id_before_any_write(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An old name that GitHub redirects to the host passes the name check but not the ID check."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.repo_names["old/name"] = "Host/Harness"
+        assert self.run_against("old/name", tmp_path) == 2
+        assert "refusing to run fixtures in the repository that hosts the harness (host/harness)" in (
+            capsys.readouterr().err
+        )
+        assert {method for method, *_ in fake.requests} == {"GET"}
+        assert fake.pushes == []
+
+    def test_an_unresolvable_target_is_refused(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A repository that cannot be read cannot be confirmed to differ from the host."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.missing_repos.add("/repos/o/r")
+        assert self.run_against("o/r", tmp_path) == 2
+        assert "cannot resolve --repo o/r" in capsys.readouterr().err
+        assert fake.pushes == []
+
+    def test_the_resolved_canonical_name_is_what_the_run_uses(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Pushes and the cleanup use the repository's current full name, not the spelling that was typed."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.repo_names["old/name"] = "Real/Name"
+        fake.agent = unrelated_result
+        assert self.run_against("old/name", tmp_path) == 1
+        assert "https://github.com/Real/Name.git" in fake.pushes[0]
+        assert ("PATCH", "/repos/Real/Name/pulls/1") in [(m, p) for m, p, _, _ in fake.requests]
+
+    def test_a_host_that_cannot_be_read_does_not_block_a_different_target(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The token that reads the target cannot read a host it is not; that host is skipped."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.missing_repos.add("/repos/host/harness")
+        fake.agent = unrelated_result
+        assert self.run_against("o/r", tmp_path) == 1
+        assert fake.pushes
 
     def test_a_different_repository_is_accepted_when_the_host_is_known(
         self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -665,6 +857,52 @@ class TestCommands:
         assert not {"MY_ADMIN", "MY_REVIEWER", "MY_AUTHOR"} & set(fake.agent_env)
         assert TOKENS["admin"] not in fake.agent_env.values()
         assert TOKENS["reviewer"] not in fake.agent_env.values()
+
+    def test_a_reviewer_token_under_a_custom_name_is_withheld_even_when_no_scenario_uses_the_reviewer(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """failed-ci never needs the reviewer, but the variable that holds its token must not reach the agent."""
+        set_tokens(monkeypatch, MY_AUTHOR="author", MY_ADMIN="admin", MY_REVIEWER="reviewer")
+        monkeypatch.setenv("COPY_OF_REVIEWER", TOKENS["reviewer"])
+        fake.agent = unrelated_result
+        argv = [
+            "run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path),
+            "--author-token-env", "MY_AUTHOR", "--admin-token-env", "MY_ADMIN", "--reviewer-token-env", "MY_REVIEWER",
+            "--scenario", "failed-ci", "--scenario", "stack-parent-moved",
+        ]  # fmt: skip
+        assert e2e.main(argv) == 1
+        assert not {"MY_ADMIN", "MY_REVIEWER", "MY_AUTHOR", "COPY_OF_REVIEWER"} & set(fake.agent_env)
+        assert TOKENS["reviewer"] not in fake.agent_env.values()
+        assert TOKENS["admin"] not in fake.agent_env.values()
+        assert all(request[3] != TOKENS["reviewer"] for request in fake.requests)
+
+    def test_unknown_result_fields_and_secret_keys_never_reach_report_json(self, fake: FakeGh, tmp_path: Path) -> None:
+        """Extra fields of the agent's object, even with a secret as the key, are not stored."""
+
+        def leaking(fake: FakeGh, prompt: str) -> str:
+            payload = conforming_failed_ci_result(fake, prompt)
+            payload[f"note-{TOKENS['admin']}"] = {TOKENS["reviewer"]: TOKENS["author"]}
+            payload["prs"][0][TOKENS["author"]] = "extra"
+            payload["prs"][0]["selected_checks"][0][f"x-{TOKENS['admin']}"] = 1
+            payload["outstanding"] = [f"see {TOKENS['reviewer']}"]
+            return agent_output(payload)
+
+        fake.agent = leaking
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run11")
+        assert report["outcome"] == "pass"
+        text = (tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8")
+        assert not any(token in text for token in TOKENS.values())
+        assert set(report["result"]) == {
+            "status",
+            "mode",
+            "prs",
+            "outstanding",
+            "pr",
+            "reviewed_head",
+            "triage_final_head",
+        }
+        assert set(report["result"]["prs"][0]["selected_checks"][0]) == {"name", "scope", "outcome", "url"}
+        assert report["result"]["outstanding"] == ["see [REDACTED]"]
 
     def test_cmd_run_summarizes_and_exits_nonzero_on_failure(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

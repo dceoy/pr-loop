@@ -94,6 +94,11 @@ class TestValidate:
         """The reference scenario used below has no problems."""
         assert validate(minimal()) == []
 
+    def test_text_that_the_runtime_does_not_resolve_is_not_a_reference(self) -> None:
+        """Only a whole-string $path and ${path} are references; other dollar signs are literal text."""
+        scenario = mutated("fixture.5.body", "costs $5 and $HOME, see ${fixture.head} and ${repo}")
+        assert validate(scenario) == []
+
     def test_review_without_record_is_valid(self) -> None:
         """The record key of a review is optional."""
         scenario = minimal()
@@ -120,10 +125,30 @@ class TestValidate:
             ("fixture.6.identity", "author2", "identity 'author2' is not declared"),
             ("fixture.6.event", "SHRUG", "event must be one of"),
             ("fixture.7.pr", "ghost", "unknown PR alias 'ghost'"),
-            ("fixture.3.message", "uses ${fixture.later}", "$fixture.later is used before it is recorded"),
+            ("fixture.3.message", "uses ${fixture.later}", "fixture[3]: unknown fixture value fixture.later"),
+            ("fixture.3.message", "${fixture.head}", "fixture[3]: unknown fixture value fixture.head"),
+            ("fixture.3.files", {"a.txt": "${identity.stranger}"}, "fixture[3]: unknown identity"),
+            ("fixture.5.title", "Review ${pr_url.ghost}", "fixture[5]: unknown PR alias in ${pr_url.ghost}"),
+            ("fixture.5.title", "Review ${pr_url.pr}", "fixture[5]: unknown PR alias in ${pr_url.pr}"),
+            ("fixture.5.body", "${branch.ghost}", "fixture[5]: unknown branch in branch.ghost"),
+            ("fixture.5.title", "$mystery", "fixture[5]: unknown reference root in mystery"),
+            ("fixture.6.body", "${mystery.value}", "fixture[6]: unknown reference root in mystery.value"),
+            ("fixture.6.comments", [{"body": "${fixture.nope}"}], "fixture[6]: unknown fixture value fixture.nope"),
+            ("fixture.6.commit", "$fixture.nope", "fixture[6]: unknown fixture value fixture.nope"),
+            ("fixture.7.commit", "$fixture.nope", "fixture[7]: unknown fixture value fixture.nope"),
+            (
+                "fixture.7",
+                {"op": "open_pr", "alias": "pr", "head": "feature", "base": "main", "title": "again"},
+                "fixture[7]: PR alias 'pr' is already defined",
+            ),
             ("input", {"prompt": "x ${pr_url.ghost}", "prs": ["pr"]}, "unknown PR alias in ${pr_url.ghost}"),
             ("input", {"prompt": "x", "prs": []}, "input.prs must list created PR aliases"),
             ("input", {"prompt": "x", "prs": ["ghost"]}, "input.prs must list created PR aliases"),
+            (
+                "expect.checks.0",
+                {"path": "live.pr.pr.head", "op": "in", "value": ["${fixture.nope}"]},
+                "expect.checks[0]: unknown fixture value fixture.nope",
+            ),
             ("expect.status", [], "expect.status must be a non-empty subset"),
             ("expect.status", ["success", "weird"], "expect.status must be a non-empty subset"),
             ("expect.checks.0.op", "approx", "needs path, op in"),

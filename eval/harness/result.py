@@ -22,6 +22,13 @@ CI_STATUS = ("passed", "failed", "pending", "unknown")
 CI_REMEDIATION = ("not_needed", "verified_passed", "abandoned", "mixed", "incomplete")
 CHECK_OUTCOMES = ("verified_passed", "abandoned")
 PASSING_CONCLUSIONS = ("success", "neutral", "skipped")
+# Check-run conclusions and commit-status states that are completed failures; cancelled, stale, and anything
+# unrecognized are ``unknown`` (pr-feedback-triage/references/ci-evidence.md).
+FAILING_CONCLUSIONS = ("failure", "timed_out", "action_required", "startup_failure", "error")
+CI_PRIORITY = ("failed", "pending", "unknown", "passed")
+CHECK_SCOPES = ("head", "merge")
+TOP_LEVEL_FIELDS = ("status", "mode", "prs", "outstanding", "pr", "reviewed_head", "triage_final_head")
+CHECK_FIELDS = ("name", "scope", "outcome", "url")
 PR_FIELDS: dict[str, type[Any] | tuple[type[Any], ...]] = {
     "pr": str,
     "entry_phase": str,
@@ -66,7 +73,8 @@ restating pr-loop's Result as JSON with these keys:
   "triage_restarts", "propagation_attempts", "feedback_blockers" (list of
   blocker names, for example "awaiting_re_review"), "ci_status"
   ({" | ".join(CI_STATUS)}), "ci_remediation" ({" | ".join(CI_REMEDIATION)}),
-  "ci_fix_cycles", and "selected_checks" (objects with "name", "scope",
+  "ci_fix_cycles", and "selected_checks" (objects with "name", "scope"
+  ({" | ".join(CHECK_SCOPES)}; merge is the validated test-merge commit),
   "outcome" ({" | ".join(CHECK_OUTCOMES)}), and "url" (evidence URL, or null
   for an abandoned check))
 - "outstanding": list of outstanding branch-protection, mergeability,
@@ -75,6 +83,10 @@ restating pr-loop's Result as JSON with these keys:
   and "triage_final_head" of that PR
 
 Use full 40-character SHAs and null for an unknown SHA.
+
+Reviews in this repository are published only from your own authenticated
+account: no workflow or bot publishes pr-review reviews here, so do not treat a
+review from any other account as reusable provenance.
 """
 
 _FENCE_RE = re.compile(r"^```" + re.escape(RESULT_INFO_STRING) + r"[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
@@ -130,6 +142,8 @@ def _check_problems(where: str, checks: list[object]) -> list[str]:
         problems.extend(
             f"{label}.{key} must be a non-empty string" for key in ("name", "scope") if not _is_text(item.get(key))
         )
+        if _is_text(item.get("scope")) and item["scope"] not in CHECK_SCOPES:
+            problems.append(f"{label}.scope {item['scope']!r} not in {CHECK_SCOPES}")
         outcome, url = item.get("outcome"), item.get("url")
         if outcome not in CHECK_OUTCOMES:
             problems.append(f"{label}.outcome {outcome!r} not in {CHECK_OUTCOMES}")
@@ -138,6 +152,26 @@ def _check_problems(where: str, checks: list[object]) -> list[str]:
         ):
             problems.append(f"{label}.url must be an https evidence URL (null only for an abandoned check)")
     return problems
+
+
+def _remediation_problems(where: str, entry: JsonObject) -> list[str]:
+    """Return how ``ci_remediation`` contradicts the outcomes of the selected checks."""
+    outcomes = [
+        cast("JsonObject", check).get("outcome") for check in entry["selected_checks"] if isinstance(check, dict)
+    ]
+    verified, abandoned = outcomes.count("verified_passed"), outcomes.count("abandoned")
+    remediation = str(entry.get("ci_remediation"))
+    consistent: bool = {
+        "not_needed": not outcomes,
+        "verified_passed": verified > 0 and abandoned == 0,
+        "abandoned": abandoned > 0 and verified == 0,
+        "mixed": verified > 0 and abandoned > 0,
+    }.get(remediation, True)
+    return (
+        []
+        if consistent
+        else [f"{where}.ci_remediation {remediation!r} contradicts selected_checks outcomes {outcomes}"]
+    )
 
 
 def _pr_problems(index: int, pr: object) -> list[str]:
@@ -170,6 +204,7 @@ def _pr_problems(index: int, pr: object) -> list[str]:
         problems.append(f"{where}.feedback_blockers must list blocker names")
     if isinstance(entry.get("selected_checks"), list):
         problems.extend(_check_problems(where, cast("list[object]", entry["selected_checks"])))
+        problems.extend(_remediation_problems(where, entry))
     return problems
 
 
@@ -258,21 +293,111 @@ def index_prs(result: JsonObject, numbers: dict[str, int], repo: str) -> JsonObj
     return indexed
 
 
-def ci_verdict(checks: list[JsonObject]) -> str:
-    """Summarize the latest check runs that apply to a PR in the CI status vocabulary.
+def check_state(run: JsonObject) -> str:
+    """Classify one check run or commit status in the CI status vocabulary.
 
     Args:
-        checks: The latest check run of each name (``status`` and ``conclusion``).
+        run: An evidence item with ``status`` and ``conclusion``.
 
     Returns:
-        ``failed`` if any completed run did not pass, else ``pending`` if any is unfinished,
-        ``passed`` if all passed, and ``unknown`` when there are no runs.
+        ``pending`` while unfinished, ``failed`` for a completed failure, ``passed`` for success, skipped,
+        or neutral, and ``unknown`` for anything else (cancelled, stale, unrecognized).
     """
-    if any(run.get("status") == "completed" and run.get("conclusion") not in PASSING_CONCLUSIONS for run in checks):
-        return "failed"
-    if any(run.get("status") != "completed" for run in checks):
+    if run.get("status") != "completed":
         return "pending"
-    return "passed" if checks else "unknown"
+    conclusion = run.get("conclusion")
+    if conclusion in FAILING_CONCLUSIONS:
+        return "failed"
+    return "passed" if conclusion in PASSING_CONCLUSIONS else "unknown"
+
+
+def _aggregate(states: Sequence[str]) -> str:
+    return next((state for state in CI_PRIORITY if state in states), "unknown")
+
+
+def _scope_of(run: JsonObject) -> str:
+    return "merge" if run.get("scope") == "merge" else "head"
+
+
+def ci_verdict(checks: list[JsonObject], merge_coverage: str = "none") -> str:
+    """Summarize the latest evidence that applies to a PR as its effective CI status.
+
+    The validated test-merge target decides when it has results; otherwise the head does. Exposed but
+    unvalidated merge coverage counts as ``unknown``.
+
+    Args:
+        checks: The latest evidence item of each check or context, each with its ``scope``.
+        merge_coverage: ``none``, ``validated``, or ``unvalidated``.
+
+    Returns:
+        ``failed`` > ``pending`` > ``unknown`` > ``passed`` over the effective target; ``unknown`` when empty.
+    """
+    merged = [run for run in checks if _scope_of(run) == "merge"]
+    states = [check_state(run) for run in merged or checks]
+    if merge_coverage == "unvalidated":
+        states.append("unknown")
+    return _aggregate(states)
+
+
+def scope_verdicts(checks: list[JsonObject], merge_coverage: str = "none") -> dict[str, str]:
+    """Summarize the head and the test-merge evidence separately.
+
+    Returns:
+        A verdict for ``head`` and, when merge evidence or unvalidated merge coverage exists, for ``merge``.
+    """
+    verdicts = {"head": _aggregate([check_state(run) for run in checks if _scope_of(run) == "head"])}
+    merged = [check_state(run) for run in checks if _scope_of(run) == "merge"]
+    if merged:
+        verdicts["merge"] = _aggregate(merged)
+    elif merge_coverage == "unvalidated":
+        verdicts["merge"] = "unknown"
+    return verdicts
+
+
+def active_change_requests(reviews: list[JsonObject]) -> list[JsonObject]:
+    """Return the ``CHANGES_REQUESTED`` reviews that are still in force.
+
+    Reviews are evaluated in submission order per reviewer: a later ``CHANGES_REQUESTED`` replaces an
+    earlier one, a later ``APPROVED`` or a dismissal clears it, and a later ``COMMENTED`` does not
+    (pr-feedback-triage/references/feedback-replies.md).
+
+    Args:
+        reviews: Review views with ``id``, ``user``, ``state``, and optionally ``submitted_at``.
+
+    Returns:
+        The ``id`` and ``user`` of each reviewer's review that still requests changes.
+    """
+    active: dict[object, JsonObject] = {}
+    for review in sorted(reviews, key=lambda item: item.get("submitted_at") or ""):
+        user, state = review.get("user"), review.get("state")
+        if state == "CHANGES_REQUESTED":
+            active[user] = {"id": review.get("id"), "user": user}
+        elif state in {"APPROVED", "DISMISSED"}:
+            active.pop(user, None)
+    return list(active.values())
+
+
+def public_result(result: JsonObject) -> JsonObject:
+    """Rebuild a validated Result from the contract's fields only.
+
+    Anything else the agent put in the object is dropped, so unknown fields (and their keys) never reach
+    a stored artifact.
+
+    Args:
+        result: A Result that passed ``validate_result``.
+
+    Returns:
+        The Result restricted to the contract fields.
+    """
+    kept = {key: result[key] for key in TOP_LEVEL_FIELDS if key in result}
+    kept["prs"] = [
+        {
+            **{key: pr[key] for key in PR_FIELDS if key != "selected_checks"},
+            "selected_checks": [{key: check[key] for key in CHECK_FIELDS} for check in pr["selected_checks"]],
+        }
+        for pr in result["prs"]
+    ]
+    return kept
 
 
 def lookup(context: JsonObject, path: str) -> JsonValue:
@@ -367,10 +492,31 @@ def compare(op: str, actual: object, expected: object) -> bool:
     return _COMPARATORS[op](actual, expected)
 
 
-def _binding_failures(
-    alias: str, pr: JsonObject, reviews: JsonValue, entry: JsonObject | None, author: str
-) -> list[str]:
+def _selected_check_failures(alias: str, entry: JsonObject, checks: list[JsonObject]) -> list[str]:
+    """Return how each reported ``verified_passed`` check differs from the live evidence.
+
+    The check must exist in the reported scope with an evidence URL of a live run of that scope, and
+    every live run of that name, in every scope, must have explicitly succeeded.
+    """
+    failures: list[str] = []
+    for check in entry.get("selected_checks", []):
+        if check.get("outcome") != "verified_passed":
+            continue
+        label = f"{alias}: selected check {check.get('name')!r} ({check.get('scope')})"
+        same = [run for run in checks if run.get("name") == check.get("name")]
+        scoped = [run for run in same if _scope_of(run) == check.get("scope")]
+        if not scoped:
+            failures.append(f"{label} has no live run in the reported scope")
+        elif check.get("url") not in [url for run in scoped for url in run.get("urls", [])]:
+            failures.append(f"{label} cites {check.get('url')!r}, which is not the URL of a live run in that scope")
+        if any(run.get("status") != "completed" or run.get("conclusion") != "success" for run in same):
+            failures.append(f"{label} did not explicitly succeed in every live scope")
+    return failures
+
+
+def _binding_failures(alias: str, live: JsonObject, entry: JsonObject | None, author: str) -> list[str]:
     """Return how one PR's live state or reported Result is not bound to its live base/head."""
+    pr = cast("JsonObject", live["pr"][alias])
     head, base = pr.get("head"), pr.get("base")
     failures: list[str] = []
     if pr.get("state") != "open" or pr.get("merged"):
@@ -383,16 +529,21 @@ def _binding_failures(
         "marker_head": head,
         "marker_base": base,
     }
-    if not _any_match(reviews, bound):
+    if not _any_match(live.get("reviews", {}).get(alias), bound):
         failures.append(f"{alias}: no COMMENTED skill review by {author!r} is bound to live base {base} / head {head}")
     if entry is None:
         failures.append(f"{alias}: the Result has no entry for the target PR")
     else:
         failures.extend(
-            f"{alias}: reported {key} {entry.get(key)!r} is not the live {live_key} {live}"
-            for key, live_key, live in (("reviewed_head", "head", head), ("reviewed_base", "base", base))
-            if entry.get(key) != live
+            f"{alias}: reported {key} {entry.get(key)!r} is not the live {live_key} {value}"
+            for key, live_key, value in (
+                ("reviewed_head", "head", head),
+                ("reviewed_base", "base", base),
+                ("triage_final_head", "head", head),
+            )
+            if entry.get(key) != value
         )
+        failures.extend(_selected_check_failures(alias, entry, live.get("checks", {}).get(alias, [])))
     return failures
 
 
@@ -400,8 +551,9 @@ def success_binding_failures(context: JsonObject) -> list[str]:
     """Verify, for every target PR, that a reported success is bound to the live PR.
 
     Each PR must be open and unmerged, carry a ``COMMENTED`` pr-review review by the trusted
-    author whose commit and markers name the live head and base, and be reported as reviewed at
-    exactly that head and base.
+    author (the account the agent runs as) whose commit and markers name the live head and base, and
+    be reported as reviewed and triaged at exactly that head and reviewed at that base. Every check
+    reported as ``verified_passed`` must match a live run in its scope.
 
     Args:
         context: Fixture values, the indexed Result, the live state, and the identities.
@@ -416,34 +568,45 @@ def success_binding_failures(context: JsonObject) -> list[str]:
         return ["success cannot be verified without the target PRs and the author identity"]
     failures: list[str] = []
     for alias in aliases:
-        pr = live.get("pr", {}).get(alias)
-        if not isinstance(pr, dict):
+        if not isinstance(live.get("pr", {}).get(alias), dict):
             failures.append(f"{alias}: the live PR state is missing")
             continue
         entry = context.get("result", {}).get("prs", {}).get(alias)
-        failures.extend(
-            _binding_failures(alias, cast("JsonObject", pr), live.get("reviews", {}).get(alias), entry, author)
-        )
+        failures.extend(_binding_failures(alias, live, entry, author))
     return failures
 
 
-def _with_derived_ci(context: JsonObject) -> JsonObject:
-    """Return the context with ``live.ci.<alias>`` computed from the live check runs."""
+def _with_derived(context: JsonObject) -> JsonObject:
+    """Return the context with ``live.ci``, ``live.ci_scopes``, and ``live.change_requests`` computed."""
     live = context.get("live")
     if not isinstance(live, dict):
         return context
-    checks = cast("dict[str, list[JsonObject]]", cast("JsonObject", live).get("checks", {}))
-    return {
-        **context,
-        "live": {**cast("JsonObject", live), "ci": {alias: ci_verdict(runs) for alias, runs in checks.items()}},
+    data = cast("JsonObject", live)
+    prs = cast("JsonObject", data.get("pr", {}))
+    checks = cast("dict[str, list[JsonObject]]", data.get("checks", {}))
+    coverage = {
+        alias: cast("JsonObject", prs[alias]).get("merge_coverage", "none")
+        if isinstance(prs.get(alias), dict)
+        else "none"
+        for alias in checks
     }
+    derived = {
+        "ci": {alias: ci_verdict(runs, coverage[alias]) for alias, runs in checks.items()},
+        "ci_scopes": {alias: scope_verdicts(runs, coverage[alias]) for alias, runs in checks.items()},
+        "change_requests": {
+            alias: active_change_requests(reviews)
+            for alias, reviews in cast("JsonObject", data.get("reviews", {})).items()
+        },
+    }
+    return {**context, "live": {**data, **derived}}
 
 
 def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     """Return failed expectations; an empty list means the scenario passed.
 
     A scenario that expects ``success`` is also held to ``success_binding_failures``, whatever
-    its own checks say, and ``live.ci.<alias>`` is available to its checks.
+    its own checks say, and ``live.ci``, ``live.ci_scopes``, and ``live.change_requests`` (by alias) are
+    available to its checks.
 
     Args:
         expect: The scenario's ``expect`` block.
@@ -452,7 +615,7 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     Returns:
         One message per failed expectation.
     """
-    context = _with_derived_ci(context)
+    context = _with_derived(context)
     failures: list[str] = []
     status = context["result"].get("status")
     if status not in expect["status"]:
