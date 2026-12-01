@@ -309,7 +309,8 @@ TriageParentMoved ==
 
 (* Triage stopped only by awaiting_re_review: proceed to review on the    *)
 (* initial triage-first pass, stop otherwise. The blocker is preserved,   *)
-(* so a later triage cannot complete until a new review lifts it.         *)
+(* so a later triage cannot complete until a later approval (EnvReview)   *)
+(* or a dismissal of the existing review (EnvDismiss) lifts it.           *)
 TriageAwaitingReReview ==
     /\ TriageReady
     /\ awaitingReReview
