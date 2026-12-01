@@ -6,7 +6,7 @@
 
 - [`issue-to-pr`](skills/issue-to-pr/SKILL.md): plan one or more same-repository Issues as single, independent, or stacked PRs, then create and verify each PR.
 - [`pr-review`](skills/pr-review/SKILL.md): review one frozen PR head with adaptive risk-driven analysis and verified `COMMENT` publication.
-- [`pr-feedback-triage`](skills/pr-feedback-triage/SKILL.md): reconcile feedback and failed current-head CI, apply focused fixes, and finish replies/resolutions.
+- [`pr-feedback-triage`](skills/pr-feedback-triage/SKILL.md): reconcile feedback, failed current-head CI, and merge conflicts, apply focused fixes, and finish replies/resolutions.
 - [`pr-loop`](skills/pr-loop/SKILL.md): compose those phases across each PR in dependency order until every final base/head snapshot is reviewed, published feedback is reconciled, and completed CI failures are assessed.
 
 Each standalone skill owns its own mechanics and result contract. The composite skill reuses those procedures without duplicating their policies.
@@ -16,13 +16,13 @@ Each standalone skill owns its own mechanics and result contract. The composite 
 ```mermaid
 flowchart LR
   I[Issue] --> P[issue-to-pr] --> PR[One or more pull requests]
-  PR --> Q{Published reviews or inline feedback?}
+  PR --> Q{Published reviews, inline feedback, or conflicts?}
   Q -->|yes| T[Initial pr-feedback-triage]
   T -->|complete or only awaiting re-review| V{Exact base/head reviewed?}
   T -->|other blocker| X[Stopped]
   Q -->|no| V
   V -->|no| R[pr-review<br/>frozen head]
-  V -->|yes| F[pr-feedback-triage<br/>feedback + current-head CI]
+  V -->|yes| F[pr-feedback-triage<br/>feedback + current-head CI + conflicts]
   R --> F
   F --> D{Post-triage state?}
   D -->|head changed| R
@@ -34,7 +34,7 @@ flowchart LR
 
 `issue-to-pr` defaults to one PR. It creates independent PRs for unrelated changes or stacked PRs when successive changes depend on earlier ones, including when an Issue explicitly requires multiple PRs. Each stack is a linear chain rooted at the target branch; independent branches remain separate. See [multi-PR behavior](skills/issue-to-pr/references/multi-pr.md).
 
-For an existing pull request with submitted reviews or inline review comments (including feedback on earlier heads), `pr-loop` runs `pr-feedback-triage` first; otherwise it starts at review verification. A published `pr-review` is reused only when its authenticated author/workflow provenance and persisted review commit plus base/head markers verify the exact current pair; otherwise a new review follows triage. An initial triage stopped **only** by an active `CHANGES_REQUESTED` approval blocker can still proceed to review after all fixes and checks are verified, but cannot report success while approval remains outstanding. The entry decision is made once per PR. Only the requested PR is processed unless a requested stack can be verified. Stacked PR feedback is reconciled bottom-up; changes to a lower layer invalidate affected downstream reviews.
+For an existing pull request with submitted reviews or inline review comments (including feedback on earlier heads), or one GitHub reports as conflicting with its base, `pr-loop` runs `pr-feedback-triage` first; otherwise it starts at review verification. A published `pr-review` is reused only when its authenticated author/workflow provenance and persisted review commit plus base/head markers verify the exact current pair; otherwise a new review follows triage. An initial triage stopped **only** by an active `CHANGES_REQUESTED` approval blocker can still proceed to review after all fixes and checks are verified, but cannot report success while approval remains outstanding. The entry decision is made once per PR. Only the requested PR is processed unless a requested stack can be verified. Stacked PR feedback is reconciled bottom-up; changes to a lower layer invalidate affected downstream reviews, and a descendant that conflicts during propagation is routed through triage's merge-conflict resolution.
 
 ## Core guarantees
 
@@ -43,8 +43,9 @@ For an existing pull request with submitted reviews or inline review comments (i
 - Frozen-head review: `pr-review` analyzes one immutable snapshot and, when composed, publishes explicitly against that reviewed SHA.
 - Live-head triage: `pr-feedback-triage` follows current head/feedback changes, diagnoses completed current-head CI failures, and rejects stale prepared actions before mutation.
 - Model-directed recovery: triage autonomously diagnoses recoverable failures and chooses safe, bounded remediation without relaxing QA or publication gates.
-- Final-head/base review: if triage or stack propagation changes a reviewed head or base, `pr-loop` requires another review of the affected snapshot before success.
-- Fail closed: unsafe repository state, unresolved required QA/publication failures, stale state, exhausted mandatory review/reconciliation limits, missing mandatory capabilities, unresolved actionable feedback, or active `CHANGES_REQUESTED` reviews stop the relevant procedure.
+- Merge-conflict resolution: triage merges the current base into a conflicting PR branch (never rebases or force-pushes), resolves conflicts preserving both sides' intent, runs real QA, publishes with an expected-SHA update, and verifies GitHub no longer reports a conflict, within 3 conflict-resolution attempts per PR. Conflicts needing a semantic decision, binary/modify-delete/rename conflicts, or unestablished combined content are aborted without publishing and reported.
+- Final-head/base review: if triage (including a merge-conflict resolution) or stack propagation changes a reviewed head or base, `pr-loop` requires another review of the affected snapshot before success.
+- Fail closed: unsafe repository state, unresolved required QA/publication failures, stale state, exhausted mandatory review/reconciliation limits, missing mandatory capabilities, unresolved actionable feedback, unresolved merge conflicts, or active `CHANGES_REQUESTED` reviews stop the relevant procedure.
 - No third-party wait: triage published bot/human feedback, but never await pending or running third-party reviews or future comments.
 - CI remediation: completed failed checks are diagnosed and fixed when in scope; only selected repaired checks are polled (up to 15 minutes per new head), while unrelated pending checks are not. Each fix requires fresh SHA-bound success or explicit abandonment.
 - Completion is not merge readiness: final-head CI status (passed/failed/pending/unknown), branch protection, and deployment/acceptance checks are reported separately; no protections are bypassed and no merge is implied.
@@ -52,7 +53,7 @@ For an existing pull request with submitted reviews or inline review comments (i
 ## Requirements
 
 - Git and authenticated GitHub access through `gh` or an equivalent integration.
-- A coding-agent runtime with GitHub/repository access and finite loop bounds. `pr-loop` defaults to 3 review rounds per PR and 3 graph passes for multi-PR runs; `pr-feedback-triage` defaults to 9 restarts per PR.
+- A coding-agent runtime with GitHub/repository access and finite loop bounds. `pr-loop` defaults to 3 review rounds per PR and 3 graph passes for multi-PR runs; `pr-feedback-triage` defaults to 9 restarts and 3 conflict-resolution attempts per PR.
 - For GitHub-native stacked PR linkage, repository support and a suitable stack-aware client (such as `gh stack`) are required. The skills do not install tools; when unavailable, they may produce explicitly identified ordinary branch-based dependent PRs using safe repository APIs.
 
 ## Reusable workflow
