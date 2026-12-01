@@ -39,7 +39,6 @@ For an existing pull request with submitted reviews or inline review comments (i
 ## Core guarantees
 
 - Signed publications: the publishing agent and model are self-declared for information, not authentication.
-
 - Single writer: at most one repository writer is active during a mutation phase, and GitHub mutations are serialized against validated state.
 - Exact implementation base: `issue-to-pr` pins the target base and each dependent layer's verified parent, and publishes fresh verified PR branches.
 - Frozen-head review: `pr-review` analyzes one immutable snapshot and, when composed, publishes explicitly against that reviewed SHA.
