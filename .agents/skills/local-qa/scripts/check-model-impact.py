@@ -463,6 +463,67 @@ def reference_definition_end(text: str, i: int) -> int | None:
     return None
 
 
+def link_whitespace_end(text: str, i: int) -> int:
+    """Skip spaces and tabs with at most one line ending, as in a link."""
+    space = REFERENCE_SPACE_RE.match(text, i)
+    assert space is not None
+    return space.end()
+
+
+def link_destination_end(text: str, i: int) -> int | None:
+    """Return the end of a link destination at text[i] (possibly empty), or None.
+
+    As in CommonMark: in "<>" (on one line), or a run without ASCII space or
+    control characters and with balanced parentheses. Other Unicode spaces
+    (such as U+3000) are part of the destination.
+    """
+    if text.startswith("<", i):
+        angle = REFERENCE_ANGLE_DESTINATION_RE.match(text, i)
+        return angle.end() if angle else None
+    k, depth = i, 0
+    while k < len(text):
+        char = text[k]
+        if char == "\\" and k + 1 < len(text) and text[k + 1] in ASCII_PUNCTUATION:
+            k += 2
+            continue
+        if ord(char) <= 0x20 or char == "\x7f":
+            break
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if not depth:
+                break
+            depth -= 1
+        k += 1
+    return None if depth else k
+
+
+def inline_link_tail_end(text: str, i: int) -> int | None:
+    """Return the end of an inline link's "(destination "title")" at text[i].
+
+    The destination and the title (which may span lines) are attributes of
+    the rendered link, not body text. None if text[i:] is not one.
+    """
+    if not text.startswith("(", i):
+        return None
+    k = link_whitespace_end(text, i + 1)
+    end = link_destination_end(text, k)
+    if end is None:
+        return None
+    k = link_whitespace_end(text, end)
+    if k > end:
+        title = REFERENCE_TITLE_RE.match(text, k)
+        if title:
+            k = link_whitespace_end(text, title.end())
+    return k + 1 if text.startswith(")", k) else None
+
+
+# Inline raw HTML other than comments and tags, which a browser reads as a
+# bogus comment up to the first ">": a processing instruction (if "?>"
+# closes it in the paragraph), a declaration, or a CDATA section.
+INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Za-z][^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
+
+
 def reference_definition_lines(lines: list[str]) -> int:
     """Return how many of a paragraph's first lines are link reference
     definitions, which render nothing, titles included."""
@@ -518,11 +579,30 @@ def paragraph_lines(
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
     breaks: set[int] = set()  # the ends of removed tags that end a line (BREAK_ELEMENTS)
     code_start = 0 if raw.code else None
+    brackets = 0  # "[" that may open a link
     i = 0
     while i < len(text):
         tag = INLINE_TAG_RE.match(text, i) if text[i] == "<" else None
         if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
             i += 2
+        elif text[i] == "[":
+            brackets += 1
+            i += 1
+        elif text[i] == "]":
+            # An inline link's destination and title are attributes, not
+            # text: neither a tag nor a line in them counts.
+            tail = inline_link_tail_end(text, i + 1) if brackets else None
+            brackets = max(0, brackets - 1)
+            if tail is None:
+                i += 1
+                continue
+            hidden[i + 1 : tail] = b"\1" * (tail - i - 1)
+            i = tail
+        elif not comment and (bogus := INLINE_BOGUS_RE.match(text, i)):
+            # Hidden up to its first ">", where a browser ends it.
+            end = text.index(">", i) + 1
+            hidden[i:end] = b"\1" * (end - i)
+            i = end
         elif text.startswith(COMMENT_OPEN, i):
             short = next((c for c in SHORT_COMMENTS if text.startswith(c, i)), None)
             if short:
@@ -1258,6 +1338,33 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "<details>\nSummary <!-- note\nModel-Impact: none -- typo\n--> end\n</details>\n",
         1,
     ),
+    # An inline link's destination and title are attributes, not text, and
+    # a processing instruction in a paragraph is hidden.
+    (
+        "valid after a tag in a link title",
+        'Summary [guide](guide "<code>")\nModel-Impact: updated -- step ↔ action\n',
+        0,
+    ),
+    (
+        "duplicate after a tag in a link title",
+        'Model-Impact: none -- typo\n\nSummary [guide](guide "<code>")\nModel-Impact: updated -- step ↔ action\n',
+        1,
+    ),
+    ("declaration in a multi-line link title only", 'Summary [guide](guide "notes\nModel-Impact: none -- typo\n")\n', 1),
+    (
+        "valid beside a declaration in a multi-line link title",
+        'Model-Impact: updated -- a ↔ b\n\nSummary [guide](guide "notes\nModel-Impact: none -- typo\n")\n',
+        0,
+    ),
+    ("valid after a link title left open, which is text", 'Summary [guide](guide "notes\nModel-Impact: none -- typo\n', 0),
+    ("declaration in a processing instruction only", "Summary <?example\nModel-Impact: none -- typo\n?>\n", 1),
+    (
+        "valid beside a declaration in a processing instruction",
+        "Model-Impact: updated -- a ↔ b\n\nSummary <?example\nModel-Impact: none -- typo\n?>\n",
+        0,
+    ),
+    ("valid after an unclosed processing instruction, which is text", "Summary <?example\nModel-Impact: none -- typo\n", 0),
+    ("declaration in a CDATA section only", "Summary <![CDATA[x\nModel-Impact: none -- typo\n]]>\n", 1),
     # Link reference definitions render nothing, multi-line titles included.
     (
         "declaration in a multi-line reference title only",
