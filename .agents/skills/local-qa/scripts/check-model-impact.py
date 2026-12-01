@@ -679,7 +679,10 @@ def paragraph_lines(
     hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
     breaks: set[int] = set()  # the ends of removed tags that end a line (breaks_line)
-    brackets = 0  # "[" that may open a link
+    # The "[" and "![" that may open a link or image, as in CommonMark's
+    # delimiter stack: [start, image, active]. Once a link forms, the "["
+    # before it are inactive (a link cannot contain a link).
+    openers: list[list] = []
     i = 0
     continues_earlier_line = comment and raw.joined
     if raw.mode == "quoted":
@@ -690,7 +693,8 @@ def paragraph_lines(
             return None, []
         i, link = resume
         hidden[:i] = b"\1" * i
-        brackets = int(link)
+        if link:
+            openers.append([i - 1, False, True])
         raw.close_tag()
         continues_earlier_line = raw.joined and not raw.broke
         if raw.broke and i:
@@ -701,18 +705,28 @@ def paragraph_lines(
         tag = INLINE_TAG_RE.match(text, i) if text[i] == "<" else None
         if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
             i += 2
-        elif text[i] == "[":
-            brackets += 1
-            i += 1
+        elif text[i] == "[" or text.startswith("![", i):
+            image = text[i] == "!"
+            openers.append([i, image, True])
+            i += 2 if image else 1
         elif text[i] == "]":
             # An inline link's destination and title are attributes, not
-            # text: neither a tag nor a line in them counts.
-            tail = inline_link_tail_end(text, i + 1) if brackets else None
-            brackets = max(0, brackets - 1)
+            # text: neither a tag nor a line in them counts. The label of
+            # an image is its alt attribute, not text, either.
+            opener = openers.pop() if openers else None
+            tail = inline_link_tail_end(text, i + 1) if opener and opener[2] else None
             if tail is None:
                 i += 1
                 continue
-            hidden[i + 1 : tail] = b"\1" * (tail - i - 1)
+            start, image, _ = opener
+            if image:
+                hidden[start:tail] = b"\1" * (tail - start)
+                breaks.difference_update(range(start, tail))
+            else:
+                hidden[i + 1 : tail] = b"\1" * (tail - i - 1)
+                for earlier in openers:
+                    if not earlier[1]:
+                        earlier[2] = False
             i = tail
         elif not comment and (bogus := INLINE_BOGUS_RE.match(text, i)):
             # Hidden up to its first ">", where a browser ends it.
@@ -1520,6 +1534,24 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         0,
     ),
     ("valid after a link title left open, which is text", 'Summary [guide](guide "notes\nModel-Impact: none -- typo\n', 0),
+    # A link cannot contain a link: once "[guide](g)" forms, the outer "["
+    # is text and so is the "(...)" after it. An image's label is its alt
+    # attribute, not text.
+    ('valid after a link nested in brackets', 'Summary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n', 0),
+    (
+        "duplicate after a link nested in brackets",
+        'Model-Impact: updated -- step ↔ action\n\nSummary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n',
+        1,
+    ),
+    ("declaration in an image's alt text only", "Summary ![a<br>Model-Impact: none -- typo](diagram.png)\n", 1),
+    ("declaration in a multi-line alt text only", "Summary ![a\nModel-Impact: none -- typo](d.png)\n", 1),
+    (
+        "valid beside a declaration in an image's alt text",
+        "Model-Impact: updated -- step ↔ action\n\nSummary ![a<br>Model-Impact: none -- typo](diagram.png)\n",
+        0,
+    ),
+    ("valid after an image", "Summary ![a](d.png)<br>Model-Impact: none -- typo\n", 0),
+    ("declaration in the title of a link around an image only", 'Summary [![logo](a.png)](https://x.org "t\nModel-Impact: none -- typo\n")\n', 1),
     ("declaration in a processing instruction only", "Summary <?example\nModel-Impact: none -- typo\n?>\n", 1),
     (
         "valid beside a declaration in a processing instruction",
