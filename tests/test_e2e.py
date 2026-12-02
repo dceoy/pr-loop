@@ -1693,6 +1693,27 @@ class TestCommands:
         assert fake.requests == []
         assert not (tmp_path / "out").exists()
 
+    def test_cmd_run_checks_the_agent_sandbox_with_the_output_directory_it_writes_to(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The preflight's area hides the run's ``--out`` exactly as each scenario's agent area does."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out = tmp_path / "out"
+        out.mkdir()
+        areas: list[e2e.AgentArea] = []
+
+        def recording(command: list[str], area: e2e.AgentArea) -> list[str]:
+            areas.append(area)
+            return command
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", recording)
+        fake.agent = conforming_failed_ci
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "failed-ci"]
+        assert e2e.main(argv) == 0
+        preflight, scenario = areas
+        assert out.resolve() in preflight.hidden
+        assert out.resolve() in scenario.hidden
+
     def test_validate_command_lists_scenarios(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Validate prints one ok line per scenario."""
         assert e2e.main(["validate"]) == 0

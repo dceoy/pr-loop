@@ -711,6 +711,63 @@ class TestAgentPreflight:
             f"the agent sandbox shows {home.resolve() / '.ssh'} of the operator's home; check --agent-bind"
         )
 
+    @pytest.mark.parametrize("above", [False, True], ids=["home", "parent"])
+    def test_sharing_the_home_or_a_directory_above_it_is_refused_whatever_the_home_holds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, above: bool
+    ) -> None:
+        """A home that holds only the way to another shared directory is still refused, and nothing is launched.
+
+        The home's listing would show only ``.local`` (the way to ``.local/bin``), yet the home itself (or its parent)
+        being shared shows ``.local/share`` and everything else in it.
+        """
+        home = tmp_path / "account" / "home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "share").mkdir()
+        monkeypatch.setenv("HOME", str(home))
+
+        def never(command: list[str], area: e2e.AgentArea) -> list[str]:
+            raise AssertionError((command, area))
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", never)
+        exposed = home.parent if above else home
+        problem = e2e.agent_sandbox_problem("agent-stub", [str(exposed), str(home / ".local" / "bin")])
+        assert problem == (
+            f"--agent-bind {exposed} would show all of the operator's home {home.resolve()}; share a directory in it"
+        )
+
+    def test_the_preflight_hides_the_real_output_directory_and_gets_no_credential(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The area is built with the run's ``--out``, and the environment holds ``PATH`` and the area's directories.
+
+        A host ``GH_TOKEN`` (which may be any identity's) and an agent credential named by ``--agent-env`` stay out of
+        the preflight, which only looks the program up.
+        """
+        out = tmp_path / "out"
+        out.mkdir()
+        monkeypatch.setenv("GH_TOKEN", "reviewer-token-value")
+        monkeypatch.setenv("MODEL_AUTH", "agent-credential-value")
+        monkeypatch.setenv("LANG", "C.UTF-8")
+        seen: list[tuple[e2e.AgentArea, dict[str, str]]] = []
+        launcher = e2e.AGENT_LAUNCHER
+
+        def recording(command: list[str], area: e2e.AgentArea) -> list[str]:
+            seen.append((area, {}))
+            return launcher(command, area)
+
+        def bounded(
+            argv: list[str], data: bytes, env: dict[str, str], timeout: float, limits: tuple[int, int], **kw: Path
+        ) -> tuple[int, bytes, bytes]:
+            seen[-1][1].update(env)
+            return run_bounded(argv, data, env, timeout, limits, **kw)
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", recording)
+        monkeypatch.setattr(e2e, "run_bounded", bounded)
+        assert not e2e.agent_sandbox_problem("agent-stub", [], out.resolve())
+        ((area, env),) = seen
+        assert out.resolve() in area.hidden
+        assert env == {"PATH": os.environ["PATH"], "HOME": str(area.home), "TMPDIR": str(area.tmp)}
+
     def test_a_host_service_socket_in_the_sandbox_is_reported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1025,3 +1082,23 @@ class TestRealSandbox:
         proc = e2e.run_agent(shlex.join(map(str, [*PYTHON, script, system, checkout])), "", area, dict(os.environ), 60)
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == {"system": ["other-tool", "pr-loop"], "checkout": []}
+
+    def test_the_preflight_does_not_find_a_program_that_the_output_directory_hides(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A program shared from under ``--out`` is covered in the run, so the preflight given that ``--out`` misses it.
+
+        Without ``--out`` the same sandbox finds it, which shows that the preflight hides what the run hides.
+        """
+        tools = tmp_path / "out" / "tools"
+        tools.mkdir(parents=True)
+        program = tools / "agent-under-out"
+        program.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        program.chmod(0o755)
+        (tmp_path / "system-tmp").mkdir()
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "system-tmp"))
+        monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("HOME", str(tmp_path / "no-home"))
+        assert not e2e.agent_sandbox_problem("agent-under-out", [str(tools)])
+        problem = e2e.agent_sandbox_problem("agent-under-out", [str(tools)], (tmp_path / "out").resolve())
+        assert problem.startswith("the agent command 'agent-under-out' is not found in the agent sandbox")

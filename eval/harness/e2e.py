@@ -1038,28 +1038,34 @@ def host_service_sockets() -> list[Path]:
     return [*HOST_SERVICE_SOCKETS, *([Path(docker.removeprefix("unix://"))] if docker.startswith("unix://") else [])]
 
 
-def agent_sandbox_problem(command: str = "true", shared: Sequence[str] = ()) -> str:
+def agent_sandbox_problem(command: str = "true", shared: Sequence[str] = (), out: Path | None = None) -> str:
     """Return why the agent sandbox cannot run the agent here as intended, or an empty string when it can.
 
-    ``AGENT_PREFLIGHT`` is run through ``AGENT_LAUNCHER``, with the area and environment a scenario's agent gets,
-    before anything is created on GitHub. The run stops when the sandbox cannot start, when the agent's program is
-    not found in it, when the operator's home shows anything but the way to a directory that the sandbox mounts
-    (``--agent-bind`` of the home itself, or of a directory above it, shows all of it), or when a host service socket
-    (``host_service_sockets``) is visible.
+    ``AGENT_PREFLIGHT`` is run through ``AGENT_LAUNCHER`` before anything is created on GitHub, in an area built by the
+    rules a scenario's agent gets (``agent_area`` with the real ``--out``, so what the run hides is hidden here too)
+    and with nothing of the harness's environment but ``PATH``, which is all that finding the program needs; no
+    credential reaches it. The run stops when ``--agent-bind`` names the operator's home or a directory above it
+    (that shows all of the home, whatever it holds), when the sandbox cannot start, when the agent's program is not
+    found in it, when the operator's home shows anything but the way to a directory that the sandbox mounts, or when a
+    host service socket (``host_service_sockets``) is visible.
 
     Args:
         command: The agent command; its program is looked up in the sandbox.
         shared: The ``--agent-bind`` directories.
+        out: The resolved ``--out`` that the run writes to, if any.
     """
     home = Path(os.environ.get("HOME") or Path("~").expanduser()).resolve()
+    if above := [str(path) for path in map(Path, shared) if home.is_relative_to(path.resolve())]:
+        return f"--agent-bind {', '.join(above)} would show all of the operator's home {home}; share a directory in it"
     with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-agent-sandbox-") as tmp:
         scratch = Path(tmp)
         (scratch / "agent").mkdir()
-        area = agent_area(scratch, scratch, None, shared)
+        area = agent_area(scratch, out or scratch, None, shared)
         program = (shlex.split(command) or [""])[0]
         argv = ["/bin/sh", "-c", AGENT_PREFLIGHT, "sh", program, str(home), *map(str, host_service_sockets())]
+        env = agent_environment({"PATH": os.environ.get("PATH", os.defpath)}, area)
         try:
-            proc = launch_agent(argv, "", area, agent_environment(dict(os.environ), area), 60)
+            proc = launch_agent(argv, "", area, env, 60)
         except OSError as exc:
             return f"the agent runs in the bubblewrap sandbox (bwrap), which cannot start: {exc}"
     if proc.returncode != 0:
@@ -1649,7 +1655,7 @@ def _sandboxes_problem(scenarios: list[JsonObject], args: argparse.Namespace) ->
     Returns:
         The problem, or an empty string when every sandbox the run needs works.
     """
-    if problem := agent_sandbox_problem(args.agent_cmd, args.agent_bind):
+    if problem := agent_sandbox_problem(args.agent_cmd, args.agent_bind, Path(args.out).resolve()):
         return problem
     return sandbox_problem() if any(scenario["expect"].get("head_checks") for scenario in scenarios) else ""
 
