@@ -97,6 +97,49 @@ TAGFILTER_RE = re.compile(
 )
 BACKTICKS_RE = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset(string.punctuation)
+# The P-category characters that GitHub does not count as punctuation in the
+# emphasis flanking rules (added to Unicode after its table), as code point ranges.
+NEWER_PUNCTUATION = (
+    (0x61D, 0x61D),
+    (0x9FD, 0x9FD),
+    (0xA76, 0xA76),
+    (0xC77, 0xC77),
+    (0xC84, 0xC84),
+    (0x1B7D, 0x1B7E),
+    (0x2E43, 0x2E4F),
+    (0x2E52, 0x2E5D),
+    (0xA8FC, 0xA8FC),
+    (0x10EAD, 0x10EAD),
+    (0x10F55, 0x10F59),
+    (0x10F86, 0x10F89),
+    (0x111DB, 0x111DB),
+    (0x111DD, 0x111DF),
+    (0x112A9, 0x112A9),
+    (0x1144B, 0x1144F),
+    (0x1145A, 0x1145B),
+    (0x1145D, 0x1145D),
+    (0x115CA, 0x115D7),
+    (0x11660, 0x1166C),
+    (0x116B9, 0x116B9),
+    (0x1173C, 0x1173E),
+    (0x1183B, 0x1183B),
+    (0x11944, 0x11946),
+    (0x119E2, 0x119E2),
+    (0x11A3F, 0x11A46),
+    (0x11A9A, 0x11A9C),
+    (0x11A9E, 0x11AA2),
+    (0x11B00, 0x11B09),
+    (0x11C41, 0x11C45),
+    (0x11C70, 0x11C71),
+    (0x11EF7, 0x11EF8),
+    (0x11F43, 0x11F4F),
+    (0x11FFF, 0x11FFF),
+    (0x12FF1, 0x12FF2),
+    (0x16E97, 0x16E9A),
+    (0x16FE2, 0x16FE2),
+    (0x1DA87, 0x1DA8B),
+    (0x1E95E, 0x1E95F),
+)
 # Container markers, matched against a line whose tabs are expanded: one
 # blockquote marker (with its optional space), or one list-item marker
 # followed by a space or the end of the line.
@@ -1391,13 +1434,36 @@ def paragraph_lines(  # ruff: ignore[complex-structure, too-many-branches, too-m
 def is_unicode_punctuation(char: str) -> bool:
     """Tell whether a character is punctuation for the emphasis flanking rules.
 
+    GitHub's table is the Unicode P categories of an older Unicode version
+    (checked by rendering every code point up to U+2FFFF) plus ASCII
+    punctuation: not the S categories, apart from the ASCII symbols and
+    U+166D, and not the P characters added after that version.
+
     Args:
         char: One character.
 
     Returns:
-        True for ASCII punctuation and the Unicode P and S categories.
+        True for a character GitHub counts as punctuation.
     """
-    return char in ASCII_PUNCTUATION or unicodedata.category(char)[0] in "PS"
+    if char in ASCII_PUNCTUATION or char == "\u166d":
+        return True
+    code = ord(char)
+    return unicodedata.category(char)[0] == "P" and not any(low <= code <= high for low, high in NEWER_PUNCTUATION)
+
+
+def is_flanking_space(char: str) -> bool:
+    """Tell whether a character is whitespace for the emphasis flanking rules.
+
+    GitHub counts tab, line feed, form feed, carriage return and the Unicode
+    Zs spaces, but not U+000B or U+0085, which render as ordinary characters.
+
+    Args:
+        char: One character.
+
+    Returns:
+        True for a character GitHub counts as whitespace.
+    """
+    return char in "\t\n\f\r" or unicodedata.category(char) == "Zs"
 
 
 def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- the CommonMark delimiter-stack algorithm
@@ -1425,7 +1491,7 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
     for offset, mark, width in runs:
         before = text[offset - 1] if offset > start else "["
         after = text[offset + width] if offset + width < end else "]"
-        white_before, white_after = before.isspace(), after.isspace()
+        white_before, white_after = is_flanking_space(before), is_flanking_space(after)
         punct_before, punct_after = is_unicode_punctuation(before), is_unicode_punctuation(after)
         left = not white_after and (not punct_after or white_before or punct_before)
         right = not white_before and (not punct_before or white_after or punct_after)
@@ -2453,6 +2519,23 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
             "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n"
         ),
         0,
+    ),
+    # Emphasis flanking uses GitHub's own whitespace and punctuation sets.
+    ("emphasis closes after a symbol character", "[*Model-Impact: none -- typo\u2665*a](doc)\n", 0),
+    ("emphasis closes after U+0085, which is not whitespace", "[*Model-Impact: none -- typo\u0085*](doc)\n", 0),
+    ("emphasis closes after a vertical tab, which is not whitespace", "[*Model-Impact: none -- typo\v*](doc)\n", 0),
+    ("emphasis closes after newer punctuation GitHub does not know", "[*Model-Impact: none -- typo\u2e43*a](doc)\n", 0),
+    ("emphasis stays open after punctuation GitHub knows", "[*Model-Impact: none -- typo\u2e41*a](doc)\n", 1),
+    (
+        "emphasis stays open after U+166D, which GitHub counts as punctuation",
+        "[*Model-Impact: none -- typo\u166d*a](doc)\n",
+        1,
+    ),
+    ("emphasis stays open after a no-break space", "[*Model-Impact: none -- typo\u00a0*](doc)\n", 1),
+    (
+        "duplicate declaration in an emphasis label after a symbol character",
+        "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo\u2665*a](doc)\n",
+        1,
     ),
     # A label of only U+00A0 (or a vertical tab) is a label GFM defines.
     (
