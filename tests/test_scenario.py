@@ -217,6 +217,15 @@ class TestValidate:
         """Each broken definition yields a message naming the defect."""
         assert any(message in problem for problem in validate(mutated(path, value)))
 
+    @pytest.mark.parametrize("branch", ["main", "feature"])
+    def test_a_pr_from_a_branch_into_itself_is_rejected_although_it_is_pushed(self, branch: str) -> None:
+        """GitHub refuses a PR whose head is its base, so the definition fails before any fixture is created."""
+        scenario = mutated("fixture.5.head", branch)
+        scenario["fixture"][5]["base"] = branch
+        assert validate(scenario) == [
+            f"fixture[5]: open_pr head and base are both {branch!r}; a PR needs two different branches"
+        ]
+
     @pytest.mark.parametrize(
         ("path", "value"),
         [
