@@ -285,6 +285,7 @@ def starts_block(rest: str) -> bool:
 # matched as rendered (without it), and the reason of a declaration is still
 # checked for the placeholder (declarations).
 HOLE_OPEN, HOLE_CLOSE = "\ue000", "\ue001"
+INPUT_MARKER_MAP = str.maketrans({HOLE_OPEN: "\ue002", HOLE_CLOSE: "\ue003"})
 HOLE_RE = re.compile(f"{HOLE_OPEN}([^{HOLE_CLOSE}]*){HOLE_CLOSE}")
 
 
@@ -1181,7 +1182,9 @@ def read_prose_lines(
     is closed in the same paragraph. A comment is removed with its line
     breaks, and a line that starts inside a code span is not body text.
     """
-    text = body.replace("\r\n", "\n").replace("\r", "\n").replace(HOLE_OPEN, "").replace(HOLE_CLOSE, "")
+    # A body character that equals an internal marker is kept, as another
+    # ordinary private-use character, so it cannot be read as a placeholder hole.
+    text = body.replace("\r\n", "\n").replace("\r", "\n").translate(INPUT_MARKER_MAP)
     # The rendered lines, each with whether it may hold a declaration.
     lines: list[tuple[str, bool]] = []
     containers: list[Container] = []
@@ -2191,6 +2194,21 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'a tag name runs past a Unicode space, so it does not break the line',
         '<details>\nIntro <div\u3000x>Model-Impact: none -- typo\n</details>\n',
+        1,
+    ),
+    (
+        'marker character inside the key is kept and breaks the declaration',
+        'Model-\ue000Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'marker character inside the key does not fabricate a second declaration',
+        'Model-Impact: updated -- a ↔ b\n\nModel-\ue000Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'closing marker character inside the key is kept and breaks the declaration',
+        'Model-\ue001Impact: none -- typo\n',
         1,
     ),
     (
