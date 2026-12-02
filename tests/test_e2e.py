@@ -495,7 +495,7 @@ class TestLiveGitHub:
         with pytest.raises(
             RuntimeError,
             match=r"feature \(#7\) changed head, base, test-merge commit, or branch, "
-            r"or went back to an undecided mergeability, during 3 reads",
+            r"or went between an undecided and a decided mergeability while its evidence was read, during 3 reads",
         ):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
 
@@ -1920,6 +1920,34 @@ class TestCommands:
         assert [review["state"] for review in live["reviews"]["feature"]] == ["CHANGES_REQUESTED"]
         assert [(check["id"], check["conclusion"]) for check in live["checks"]["feature"]] == [(8, "failure")]
 
+    def test_a_mergeability_first_decided_on_the_read_after_the_evidence_has_the_evidence_read_again(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``null`` up to the bound of the wait, then ``true`` only on the read after the reviews and CI, same pair.
+
+        The evidence was read while GitHub had not decided; the verdict that the read after it shows is not scored with
+        that evidence. The reviews and CI are read again under it, so a review and a failed re-run that landed while
+        GitHub computed it are what the snapshot holds.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 1)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [None, None, True]
+        fake.checks_by_sha[HEAD_SHA] = [success_run(7)]
+
+        def while_deciding(number: int, reads: int) -> None:
+            if (number, reads) == (1, 3):  # the read after the evidence, the first that answers true
+                fake.add_review(1, "reviewer-user", "CHANGES_REQUESTED", HEAD_SHA, "please fix")
+                fake.checks_by_sha[HEAD_SHA].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+        fake.on_pull_read = while_deciding
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert live["pr"]["feature"]["mergeable"] is True
+        # The first read and its one re-read (null), the read after the evidence (true), and the confirming read.
+        assert self.pull_reads(fake, 1) == 4
+        assert [review["state"] for review in live["reviews"]["feature"]] == ["CHANGES_REQUESTED"]
+        assert [(check["id"], check["conclusion"]) for check in live["checks"]["feature"]] == [(8, "failure")]
+
     def test_a_mergeability_that_keeps_going_back_to_null_is_not_scored(
         self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1928,7 +1956,8 @@ class TestCommands:
         fake.pull_branches[1] = ("feature", "main")
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
         fake.mergeable_reads[1] = [True, None] * e2e.SNAPSHOT_ATTEMPTS
-        with pytest.raises(RuntimeError, match="went back to an undecided mergeability, during 3 reads"):
+        undecided = "went between an undecided and a decided mergeability while its evidence was read, during 3 reads"
+        with pytest.raises(RuntimeError, match=undecided):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
         assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
 

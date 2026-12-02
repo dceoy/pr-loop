@@ -491,23 +491,24 @@ class LiveGitHub:
         before it. The PR is read again after the evidence and must still have the same head, base, test-merge commit,
         and branch refs as the read the evidence was taken for.
 
-        A PR whose mergeability was decided before the evidence was read and is ``null`` again on the read after it
-        (GitHub computing the same pair again) is not scored on that ``null``: the read after the evidence becomes the
-        first read of the next attempt, which waits for the verdict (``_settled_pull``) and then reads the reviews and
-        CI again.
+        The evidence is scored only with a verdict that was already there when it was read. A PR whose mergeability was
+        decided before the evidence was read and is ``null`` again on the read after it (GitHub computing the same pair
+        again), or was still ``null`` at the bound of the wait and is decided only on the read after the evidence, is
+        not scored on that read: it becomes the first read of the next attempt, which waits for the verdict
+        (``_settled_pull``) if there is none yet and then reads the reviews and CI again.
 
         Returns:
             The PR view, its review views, and the latest evidence per target SHA and scope.
 
         Raises:
-            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes, or its decided
-                mergeability is ``null`` again after the evidence, during every attempt, so no stable set of evidence
-                exists.
+            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes, or its mergeability goes
+                from decided to ``null`` or from ``null`` to decided while the evidence is read, during every attempt,
+                so no stable set of evidence exists.
         """
-        undecided: JsonObject | None = None  # a read after the evidence whose mergeability went back to null
+        carried: JsonObject | None = None  # a read after the evidence whose verdict the evidence was not read under
         for _ in range(SNAPSHOT_ATTEMPTS):
-            first = undecided or self.api("GET", f"/repos/{self.repo}/pulls/{number}")
-            undecided = None
+            first = carried or self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            carried = None
             pr = self._settled_pull(number, first)
             if _evidence_binding(pr) != _evidence_binding(first):
                 continue  # the PR moved while its mergeability was awaited; its verdict belongs to another pair
@@ -528,8 +529,10 @@ class LiveGitHub:
             again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             if _evidence_binding(again) != _evidence_binding(pr):
                 continue  # the PR moved while it was read; what was read describes a head that is no longer live
-            if again.get("mergeable") is None and pr.get("mergeable") is not None:
-                undecided = again  # the verdict the evidence was read under is gone; wait for the next one, then reread
+            if (again.get("mergeable") is None) != (pr.get("mergeable") is None):
+                # The verdict the evidence was read under is gone, or there was none and one came only now: read the
+                # evidence again under the next verdict.
+                carried = again
                 continue
             # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
             view: JsonObject = {
@@ -547,8 +550,8 @@ class LiveGitHub:
             }
             return view, [review_view(r) for r in reviews], latest_checks(evidence)
         msg = (
-            f"{alias} (#{number}) changed head, base, test-merge commit, or branch, or went back to an undecided "
-            f"mergeability, during {SNAPSHOT_ATTEMPTS} reads"
+            f"{alias} (#{number}) changed head, base, test-merge commit, or branch, or went between an undecided and a "
+            f"decided mergeability while its evidence was read, during {SNAPSHOT_ATTEMPTS} reads"
         )
         raise RuntimeError(msg)
 
