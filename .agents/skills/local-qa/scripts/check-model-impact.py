@@ -769,7 +769,7 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
                 i += 1
                 continue
             tail, dest, title = formed
-            attrs = f' title="{escape_html(title)}"' if title is not None else ""
+            attrs = f' title="{escape_html(html.unescape(title))}"' if title is not None else ""
             if image:
                 alt = escape_html(text[label_start:i])
                 del chunks[index:]
@@ -2056,6 +2056,18 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "valid beside a declaration in a multi-line reference title",
         '[guide]: https://example.org "x\nModel-Impact: updated -- a ↔ b\n"\n\nModel-Impact: none -- typo\n',
         0,
+    ),
+    # A reference title's character references are decoded in the attribute,
+    # so a decoded quote closes an open attribute (as on GitHub).
+    (
+        "valid after a decoded quote in a reference title closes an attribute",
+        "[g]: doc \"it&apos;s\"\n\n<div title='unfinished\n\n[g]\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "duplicate after a decoded quote in a reference title closes an attribute",
+        "Model-Impact: updated -- step ↔ action\n\n[g]: doc \"it&apos;s\"\n\n<div title='unfinished\n\n[g]\nModel-Impact: none -- typo\n",
+        1,
     ),
     ("valid after a reference with a one-line title", '[guide]: https://example.org "title"\nModel-Impact: none -- typo\n', 0),
     ("valid after a reference without a title", "[guide]: https://example.org\nModel-Impact: none -- typo\n", 0),
