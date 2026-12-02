@@ -7,7 +7,6 @@ either the live GitHub API or a dry-run recorder that only logs the calls.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
@@ -270,59 +269,127 @@ class OutputLimitError(RuntimeError):
 def run_bounded(
     argv: list[str], data: bytes, env: dict[str, str], timeout: float, limits: tuple[int, int]
 ) -> tuple[int, bytes, bytes]:
-    """Run a command and read its standard output and error while it runs, never holding more than a bound of either.
+    """Run a command, feed its standard input and read its output while it runs, all under one deadline.
+
+    Standard input is written without blocking as the command reads it, so a command that stops before it reads
+    its input is killed at the deadline like any other; neither output stream is ever held beyond its bound.
 
     Args:
         argv: The command.
-        data: Its standard input (written at once and closed; the probe reads it before anything else runs).
+        data: Its standard input (closed once written, or as soon as the command stops reading it).
         env: Its environment.
         timeout: Seconds before it is killed.
         limits: The most bytes kept of standard output and of standard error.
 
+    A stream that exceeds its limit raises ``OutputLimitError`` and a command that does not finish in time raises
+    ``subprocess.TimeoutExpired``; either way the command is killed at once.
+
     Returns:
         The exit status, standard output, and standard error.
-
-    Raises:
-        OutputLimitError: A stream exceeded its limit (the command is killed as soon as it does).
-        subprocess.TimeoutExpired: The command did not finish in time (it is killed).
     """
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
     )
-    stdin, stdout, stderr = (cast("IO[bytes]", stream) for stream in (proc.stdin, proc.stdout, proc.stderr))
-    kept = {stdout.fileno(): bytearray(), stderr.fileno(): bytearray()}
-    bounds = {stdout.fileno(): limits[0], stderr.fileno(): limits[1]}
+    streams = cast("tuple[IO[bytes], IO[bytes], IO[bytes]]", (proc.stdin, proc.stdout, proc.stderr))
     try:
-        with contextlib.suppress(BrokenPipeError):  # a launcher that exits without reading its input
-            stdin.write(data)
-        with contextlib.suppress(BrokenPipeError):
-            stdin.close()
-        with selectors.DefaultSelector() as selector:
-            for stream in (stdout, stderr):
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                for key, _ in selector.select(remaining):
-                    chunk = os.read(key.fd, READ_CHUNK)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    kept[key.fd] += chunk
-                    if len(kept[key.fd]) > bounds[key.fd]:
-                        name = "standard output" if key.fd == stdout.fileno() else "standard error"
-                        msg = f"{argv[0]} wrote more than {bounds[key.fd]} bytes to its {name}"
-                        raise OutputLimitError(msg)
+        os.set_blocking(streams[0].fileno(), False)
+        out, err = _exchange(argv, streams, data, (deadline, timeout), limits)
         code = proc.wait(timeout=max(deadline - time.monotonic(), 0))
-        return code, bytes(kept[stdout.fileno()]), bytes(kept[stderr.fileno()])
+        return code, out, err
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        stdout.close()
-        stderr.close()
+        for stream in streams:
+            stream.close()
+
+
+def _exchange(
+    argv: list[str],
+    streams: tuple[IO[bytes], IO[bytes], IO[bytes]],
+    data: bytes,
+    deadline: tuple[float, float],
+    limits: tuple[int, int],
+) -> tuple[bytes, bytes]:
+    """Feed a running command's standard input and read both of its outputs until they close or a limit is hit.
+
+    Args:
+        argv: The command (for messages).
+        streams: Its standard input (non-blocking), output, and error.
+        data: The input to write.
+        deadline: The monotonic time by which everything must be done, and the timeout it was computed from.
+        limits: The most bytes kept of standard output and of standard error.
+
+    Returns:
+        Standard output and standard error.
+
+    Raises:
+        subprocess.TimeoutExpired: The deadline passed first.
+    """
+    stdin, stdout, stderr = streams
+    out, err = _Output("standard output", limits[0]), _Output("standard error", limits[1])
+    outputs = {stdout.fileno(): out, stderr.fileno(): err}
+    pending = memoryview(data)
+    with selectors.DefaultSelector() as selector:
+        for stream in (stdout, stderr):
+            selector.register(stream, selectors.EVENT_READ)
+        if pending:
+            selector.register(stdin, selectors.EVENT_WRITE)
+        else:
+            stdin.close()
+        while selector.get_map():
+            remaining = deadline[0] - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, deadline[1])
+            for key, _ in selector.select(remaining):
+                if key.fileobj is stdin:
+                    pending = _feed(key.fd, pending)
+                    done = not pending
+                else:
+                    done = outputs[key.fd].read(key.fd, argv[0])
+                if done:
+                    selector.unregister(key.fileobj)
+                    cast("IO[bytes]", key.fileobj).close()
+    return bytes(out.kept), bytes(err.kept)
+
+
+def _feed(fd: int, pending: memoryview) -> memoryview:
+    """Write what the pipe takes now of a command's pending input, without blocking.
+
+    Returns:
+        The input still to write; empty once all of it is written or the command closed its end (it exited or will
+        never read the rest).
+    """
+    try:
+        return pending[os.write(fd, pending[:READ_CHUNK]) :]
+    except BrokenPipeError:  # a launcher that exits without reading its input
+        return pending[:0]
+
+
+@dataclass
+class _Output:
+    """One output stream of a command run by ``run_bounded``: what was read of it and how much may be kept."""
+
+    name: str
+    limit: int
+    kept: bytearray = field(default_factory=bytearray)
+
+    def read(self, fd: int, program: str) -> bool:
+        """Read what is available.
+
+        Returns:
+            Whether the stream is at its end.
+
+        Raises:
+            OutputLimitError: The stream passed its limit.
+        """
+        chunk = os.read(fd, READ_CHUNK)
+        self.kept += chunk
+        if len(self.kept) > self.limit:
+            msg = f"{program} wrote more than {self.limit} bytes to its {self.name}"
+            raise OutputLimitError(msg)
+        return not chunk
 
 
 def load(path: Path) -> JsonObject:

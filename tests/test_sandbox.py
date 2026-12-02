@@ -363,6 +363,18 @@ class TestRunBounded:
         with pytest.raises(scenario_module.subprocess.TimeoutExpired):
             self.run("import time\ntime.sleep(60)\n", timeout=0.5)
 
+    def test_a_command_that_stops_before_reading_a_large_input_is_killed_at_the_deadline(self) -> None:
+        """Input larger than a pipe, given to a command that never reads it, does not hold off the timeout."""
+        started = time.monotonic()
+        with pytest.raises(scenario_module.subprocess.TimeoutExpired):
+            self.run("import time\ntime.sleep(60)\n", b"x" * (4 << 20), timeout=1)
+        assert time.monotonic() - started < 30
+
+    def test_a_large_input_that_is_read_reaches_the_command(self) -> None:
+        """Input many pipes long is fed while the command reads it, and all of it arrives."""
+        script = "import sys\nsys.stdout.write(str(len(sys.stdin.buffer.read())))\n"
+        assert self.run(script, b"x" * (4 << 20)) == (0, str(4 << 20).encode(), b"")
+
     def test_a_command_that_ignores_its_input_still_returns(self) -> None:
         """Input larger than a pipe, written to a command that exits without reading it, is dropped."""
         assert self.run("pass", b"x" * (1 << 20)) == (0, b"", b"")
