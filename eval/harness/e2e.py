@@ -91,6 +91,8 @@ URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
 # The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
 # summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
 HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
+# Stands for gh's message about a failed request whose path is percent-encoded (``LiveGitHub._call``).
+ENCODED_PATH_NOTE = "gh's message is left out, as it may quote the percent-encoded path"
 ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
 CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
@@ -268,14 +270,15 @@ class LiveGitHub:
             check=False,
         )
         if proc.returncode != 0:
-            # The diagnostic names the path as written before it was percent-encoded for sending (``ref_path``), in gh's
-            # output too: a secret in an encoded ref is no longer spelled as itself, so redaction would not find it. gh
-            # may quote the whole URL or only a part of it (GitHub names a missing ref by its last component), so each
-            # encoded component of the path is written back wherever the output holds it, the longest first.
-            detail = proc.stderr.strip() or proc.stdout.strip()
-            for part in sorted({part for part in path.split("/") if unquote(part) != part}, key=len, reverse=True):
-                detail = detail.replace(part, unquote(part))
-            msg = f"gh api {method} {unquote(path)} failed: {detail}"
+            # The diagnostic names the path as written before it was percent-encoded for sending (``ref_path``): a
+            # secret in an encoded ref is no longer spelled as itself, so redaction would not find it. gh's own message
+            # may quote the path encoded (the whole URL, the last component, or any part of it, encoded once or more),
+            # and no rewriting of that text is sure to give back the ref as written, so for such a path it is left out
+            # and only gh's exit status is shown.
+            if unquote(path) != path:
+                msg = f"gh api {method} {unquote(path)} failed with exit status {proc.returncode} ({ENCODED_PATH_NOTE})"
+            else:
+                msg = f"gh api {method} {path} failed: {proc.stderr.strip() or proc.stdout.strip()}"
             raise RuntimeError(msg)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
