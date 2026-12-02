@@ -546,6 +546,11 @@ def link_whitespace_end(text: str, i: int) -> int:
     return space.end()
 
 
+# GitHub (cmark) accepts nested parentheses to depth 32 in a destination and
+# rejects the link at depth 33.
+MAX_DESTINATION_PAREN_DEPTH = 32
+
+
 def link_destination_end(text: str, i: int) -> int | None:
     """Return the end of a link destination at text[i] (possibly empty), or None.
 
@@ -566,6 +571,8 @@ def link_destination_end(text: str, i: int) -> int | None:
             break
         if char == "(":
             depth += 1
+            if depth > MAX_DESTINATION_PAREN_DEPTH:
+                return None
         elif char == ")":
             if not depth:
                 break
@@ -1971,6 +1978,33 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         0,
     ),
     ("valid after a reference with a non-ASCII path", "[guide]: docs/日本語　版 \"notes\"\nModel-Impact: none -- typo\n", 0),
+    # A destination nests parentheses at most 32 deep, as on GitHub: at 33 the
+    # reference (or inline link) is not one and the declaration is visible.
+    (
+        "declaration visible after a reference destination nested 33 deep",
+        '[guide]: a' + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        0,
+    ),
+    (
+        "declaration hidden in a reference title after a destination nested 32 deep",
+        '[guide]: a' + "(" * 32 + "b" + ")" * 32 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        1,
+    ),
+    (
+        "declaration visible beside a valid one after a destination nested 33 deep",
+        'Model-Impact: updated -- step ↔ action\n\n[guide]: a' + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        1,
+    ),
+    (
+        "declaration visible after an inline destination nested 33 deep",
+        "[guide](a" + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n")\n',
+        0,
+    ),
+    (
+        "declaration hidden in an inline title after a destination nested 32 deep",
+        "[guide](a" + "(" * 32 + "b" + ")" * 32 + ' "notes\nModel-Impact: none -- typo\n")\n',
+        1,
+    ),
     ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
     ("declaration only in a reference image alt", "[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 1),
     ("declaration in a reference image alt beside a valid one", "Model-Impact: updated -- step ↔ action\n\n[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 0),
