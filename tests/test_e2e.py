@@ -1287,7 +1287,7 @@ class TestCommands:
         assert e2e.main([*argv, "--save-transcripts"]) == 0
         assert list((elsewhere / "failed-ci").iterdir()) == []
         assert sorted(path.name for path in elsewhere.iterdir()) == ["failed-ci"]
-        assert sorted(path.name for path in moved.iterdir()) == ["failed-ci", "summary.json"]
+        assert sorted(path.name for path in moved.iterdir()) == ["failed-ci", "scenarios.json", "summary.json"]
         assert json.loads((moved / "failed-ci" / "report.json").read_text(encoding="utf-8"))["outcome"] == "pass"
         assert json.loads((moved / "summary.json").read_text(encoding="utf-8"))["failed-ci"]["outcome"] == "pass"
 
@@ -1328,7 +1328,7 @@ class TestCommands:
         argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out)]
         assert e2e.main([*argv, "--save-transcripts"]) == 1
         everything = sorted(path.name for path in out.iterdir())
-        assert everything == sorted([*SCENARIOS, "summary.json"])
+        assert everything == sorted([*SCENARIOS, "scenarios.json", "summary.json"])
         assert all(len(list((out / name).iterdir())) == len(e2e.SCENARIO_OUTPUTS) for name in SCENARIOS)
         (out / "changes-requested" / "notes.md").write_text("mine\n", encoding="utf-8")
         (out / "notes").mkdir()
@@ -1344,6 +1344,7 @@ class TestCommands:
             "changes-requested",
             "failed-ci",
             "notes",
+            "scenarios.json",
             "stack-parent-moved",
             "summary.json",
         ]
@@ -1352,6 +1353,62 @@ class TestCommands:
         assert (out / "notes" / "report.json").read_text(encoding="utf-8") == "{}\n"
         assert (elsewhere / "report.json").read_text(encoding="utf-8") == "{}\n"
         assert list(json.loads((out / "summary.json").read_text(encoding="utf-8"))) == ["failed-ci"]
+
+    def test_a_scenario_renamed_since_an_earlier_run_leaves_no_output_under_its_old_id(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A renamed scenario's transcripts are removed by the next run, which does not save any.
+
+        The old ID is no longer defined, so only the IDs that the earlier run recorded in ``--out`` lead the later run
+        to it.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        definitions, out = tmp_path / "scenarios", tmp_path / "out"
+        definitions.mkdir()
+        monkeypatch.setattr("scenario.SCENARIO_DIR", definitions)
+        (definitions / "failed-ci.json").write_text(json.dumps(SCENARIOS["failed-ci"]), encoding="utf-8")
+        fake.agent = conforming_failed_ci
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out)]
+        assert e2e.main([*argv, "--save-transcripts"]) == 0
+        assert len(list((out / "failed-ci").iterdir())) == len(e2e.SCENARIO_OUTPUTS)
+        assert json.loads((out / "scenarios.json").read_text(encoding="utf-8")) == ["failed-ci"]
+        (definitions / "failed-ci.json").unlink()
+        (definitions / "ci-failure.json").write_text(
+            json.dumps({**SCENARIOS["failed-ci"], "id": "ci-failure"}), encoding="utf-8"
+        )
+        install(monkeypatch).agent = conforming_failed_ci  # a fresh remote for the second run
+        assert e2e.main(argv) == 0
+        assert sorted(path.name for path in out.iterdir()) == ["ci-failure", "scenarios.json", "summary.json"]
+        assert sorted(path.name for path in (out / "ci-failure").iterdir()) == ["prompt.txt", "report.json"]
+        assert json.loads((out / "scenarios.json").read_text(encoding="utf-8")) == ["ci-failure"]
+
+    @pytest.mark.parametrize(
+        "manifest",
+        ['["old-id", "../outside", "", 3, {"id": "x"}, "Upper"]', "not json", '{"old-id": 1}', "directory", "link"],
+    )
+    def test_only_scenario_ids_that_an_earlier_run_recorded_are_cleaned_up(self, tmp_path: Path, manifest: str) -> None:
+        """A recorded entry that is not one safe path component is never used; a malformed manifest records nothing.
+
+        A manifest that is a directory, or a link (to a list that names ``old-id``), is not read either.
+        """
+        out = tmp_path / "out"
+        for directory in (out / "old-id", tmp_path / "outside", tmp_path / "linked"):
+            directory.mkdir(parents=True)
+            (directory / "report.json").write_text("{}\n", encoding="utf-8")
+        if manifest == "directory":
+            (out / "scenarios.json").mkdir()
+        elif manifest == "link":
+            (tmp_path / "linked" / "list.json").write_text('["old-id"]', encoding="utf-8")
+            (out / "scenarios.json").symlink_to(tmp_path / "linked" / "list.json")
+        else:
+            (out / "scenarios.json").write_text(manifest, encoding="utf-8")
+        with e2e.OutputRoot(str(out)) as root:
+            recorded = root.recorded()
+            root.discard_earlier_run([])
+        assert recorded == (["old-id"] if manifest.startswith("[") else [])
+        assert (out / "old-id").exists() == (not recorded)
+        assert (tmp_path / "outside" / "report.json").exists()
+        assert (tmp_path / "linked" / "report.json").exists()
 
     def test_a_run_that_fails_before_its_prompt_leaves_no_prompt_or_summary_of_an_earlier_run(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

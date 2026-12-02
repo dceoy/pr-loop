@@ -1360,11 +1360,15 @@ def _execute(
 
 
 # What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
-# defined scenario, selected or not) and again when the scenario starts, so a reused --out never shows a file of an
-# earlier run (a transcript not asked for again, a prompt that was never rendered, or the report of a scenario that this
-# run did not select) beside this run's reports.
+# defined scenario, selected or not, and of every scenario that an earlier run recorded in MANIFEST) and again when the
+# scenario starts, so a reused --out never shows a file of an earlier run (a transcript not asked for again, a prompt
+# that was never rendered, the report of a scenario that this run did not select, or the outputs of a scenario whose
+# definition has since been renamed or deleted) beside this run's reports.
 SCENARIO_OUTPUTS = ("prompt.txt", "report.json", "agent-output.txt", "agent-stderr.txt")
 SUMMARY = "summary.json"
+# The IDs of the scenarios a run writes, recorded in --out before the first of them starts; not an ID (no dot).
+MANIFEST = "scenarios.json"
+MAX_MANIFEST = 1 << 20
 
 
 def discard_outputs(directory: int, names: Sequence[str]) -> None:
@@ -1433,15 +1437,16 @@ class OutputRoot:
         """Remove what an earlier run left in the root: ``summary.json``, and each scenario's outputs and directory.
 
         Only the names the harness writes are removed: ``summary.json`` in the root and ``SCENARIO_OUTPUTS`` in the
-        directory of each given scenario ID (every scenario that is defined, not only the selected ones), which is then
-        removed too when nothing else is left in it. A name that is not a real directory (a symbolic link or a file) is
-        neither followed nor touched.
+        directory of each given scenario ID (every scenario that is defined, not only the selected ones) and of each ID
+        that an earlier run recorded (``recorded``; a scenario since renamed or deleted), which is then removed too when
+        nothing else is left in it. A name that is not a real directory (a symbolic link or a file) is neither followed
+        nor touched.
 
         Args:
             scenario_ids: The IDs of the defined scenarios.
         """
         discard_outputs(self.fd, (SUMMARY,))
-        for scenario_id in scenario_ids:
+        for scenario_id in sorted({*scenario_ids, *self.recorded()}):
             try:
                 directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
             except OSError:
@@ -1452,6 +1457,33 @@ class OutputRoot:
                 os.close(directory)
             with contextlib.suppress(OSError):  # it still holds something the harness did not write
                 os.rmdir(scenario_id, dir_fd=self.fd)
+
+    def recorded(self) -> list[str]:
+        """Return the scenario IDs that an earlier run recorded in ``MANIFEST``.
+
+        The manifest is read without following a link at its name; anything that is not a JSON list (no manifest, a
+        directory, unreadable or malformed content) records nothing, and only entries that are scenario IDs (one safe
+        path component, ``SCENARIO_ID_RE``) are taken.
+
+        Returns:
+            The recorded IDs.
+        """
+        try:
+            handle = os.open(MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+            with os.fdopen(handle, "rb") as stream:
+                ids = json.loads(stream.read(MAX_MANIFEST))
+        except (OSError, ValueError):
+            return []
+        items = cast("list[object]", ids) if isinstance(ids, list) else []
+        return [item for item in items if isinstance(item, str) and SCENARIO_ID_RE.fullmatch(item)]
+
+    def record(self, scenario_ids: Iterable[str]) -> None:
+        """Record in ``MANIFEST`` the IDs of the scenarios this run writes, so a later run removes their outputs.
+
+        Args:
+            scenario_ids: The IDs of the selected scenarios.
+        """
+        write_output(self.fd, MANIFEST, json.dumps(sorted(set(scenario_ids))) + "\n")
 
     def scenario(self, scenario_id: str) -> int:
         """Create and open the directory of a scenario's prompt and report directly under the root.
@@ -1694,8 +1726,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
     with OutputRoot(args.out) as out:
         # A run that stops early leaves no summary of an earlier run, and one that selects fewer scenarios than an
-        # earlier run leaves no report or transcript of the scenarios it did not select.
+        # earlier run (or follows a renamed scenario) leaves no report or transcript of the scenarios it does not run.
         out.discard_earlier_run(scenario["id"] for scenario in load_all())
+        out.record(scenario["id"] for scenario in scenarios)
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
         write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
