@@ -45,12 +45,15 @@ Exit status: 0 when no watched path changed or a valid declaration is present,
 from __future__ import annotations
 
 import argparse
+import html
 import os
 import re
 import subprocess
 import sys
 import tempfile
 from fnmatch import fnmatchcase
+from typing import NamedTuple
+from urllib.parse import quote
 
 PROSE_PATTERNS = (
     "README.md",
@@ -289,7 +292,11 @@ class RawHtml:
     and `code` counts the <pre> and <code> elements open in raw HTML.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, labels: frozenset[str] | set[str] = frozenset()) -> None:
+        # The link reference labels defined in the body (normalized), which
+        # make "[label]" a link, and those found while reading it.
+        self.labels = labels
+        self.found_labels: set[str] = set()
         self.mode = "data"
         self.quote = ""
         self.expect_value = False
@@ -542,11 +549,12 @@ def link_destination_end(text: str, i: int) -> int | None:
     return None if depth else k
 
 
-def inline_link_tail_end(text: str, i: int) -> int | None:
-    """Return the end of an inline link's "(destination "title")" at text[i].
+def inline_link_parts(text: str, i: int) -> tuple[int, str, str | None] | None:
+    """Parse an inline link's "(destination "title")" at text[i].
 
-    The destination and the title (which may span lines) are attributes of
-    the rendered link, not body text. None if text[i:] is not one.
+    Return its end, the destination and the title (None if it has none), or
+    None if text[i:] is not one. The destination and the title (which may
+    span lines) are attributes of the rendered link, not body text.
     """
     if not text.startswith("(", i):
         return None
@@ -554,67 +562,224 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
     end = link_destination_end(text, k)
     if end is None:
         return None
+    dest, title = text[k:end].strip("<>"), None
     k = link_whitespace_end(text, end)
     if k > end:
-        title = REFERENCE_TITLE_RE.match(text, k)
-        if title:
-            k = link_whitespace_end(text, title.end())
-    return k + 1 if text.startswith(")", k) else None
+        found = REFERENCE_TITLE_RE.match(text, k)
+        if found:
+            title = found.group()[1:-1]
+            k = link_whitespace_end(text, found.end())
+    return (k + 1, dest, title) if text.startswith(")", k) else None
 
 
-# The markup a paragraph generates with a '"' in it: an inline link or image
-# (<a href="..." or <img src="..."), an autolink (<a href="...">), either
-# angle-bracketed or a bare GFM one, or a raw tag with a '"' attribute.
-AUTOLINK_RE = re.compile(
+def inline_link_tail_end(text: str, i: int) -> int | None:
+    """Return the end of an inline link's "(destination "title")" at text[i]."""
+    parts = inline_link_parts(text, i)
+    return parts[0] if parts else None
+
+
+# An autolink the renderer turns into <a href="...">: "<scheme:...>", an
+# email in "<>", or a bare GFM one (http(s)://, www., an email address).
+ANGLE_AUTOLINK_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
-    r"|(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]"
 )
+BARE_AUTOLINK_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]+"
+    r"|(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+)
+ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+REFERENCE_BRACKET_RE = re.compile(r"\[((?:[^\\\[\]]|\\[\s\S]){0,999})\]")
 
 
-def quoted_value_resume(text: str, quote: str) -> tuple[int, bool] | None:
+class Chunk(NamedTuple):
+    """A piece of the HTML a paragraph is rendered to.
+
+    `resume` is the source offset where the visible text continues if a tag
+    left open before the paragraph ends inside this piece; `link` is the
+    "[" of an inline link whose label then follows; `code` is the source
+    range of a code span the text then continues in.
+    """
+
+    out: str
+    resume: int
+    link: int | None = None
+    code: tuple[int, int] | None = None
+
+
+def escape_html(value: str) -> str:
+    """Escape text as the renderer does: "'" stays as it is."""
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def normalize_label(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
+def inline_chunks(text: str, labels: frozenset[str] | set[str]) -> list[Chunk]:
+    """Render a paragraph's inline markdown to the characters and tags of its HTML.
+
+    Only what decides where an attribute value or tag left open before the
+    paragraph ends matters: the quote characters and the ">" of the output.
+    A soft line break is "<br>", text is escaped ('"' is "&quot;", "'" is
+    not), a code span, link, image, autolink or emphasis is the tag it
+    renders to, and raw HTML passes through as it is. A link's "[" is
+    resolved as in CommonMark (an inline destination, or a reference
+    defined in the body), not by looking for "](" in the text.
+    """
+    chunks: list[Chunk] = []
+    openers: list[list] = []  # [chunk index, offset, image, active]
+    closers: dict[int, int] = {}  # emphasis closers: offset -> run length
+    n, i = len(text), 0
+
+    def put(out: str, resume: int, **extra) -> None:
+        chunks.append(Chunk(out, resume, **extra))
+
+    def chars(start: int, end: int, **extra) -> None:
+        for k in range(start, end):
+            put(escape_html(text[k]), k + 1, **extra)
+
+    def href(dest: str) -> str:
+        return escape_html(quote(dest, safe="/:@?#[]!$&()*+,;=-._~%"))
+
+    while i < n:
+        char = text[i]
+        if char == "\\" and i + 1 < n and text[i + 1] in ASCII_PUNCTUATION:
+            put(escape_html(text[i + 1]), i + 2)
+            i += 2
+        elif char == "\n":
+            put("<br>\n", i + 1)
+            i += 1
+        elif char == "&" and (entity := ENTITY_RE.match(text, i)):
+            decoded = html.unescape(entity.group())
+            put(escape_html(decoded) if decoded != entity.group() else "&amp;", entity.end() if decoded != entity.group() else i + 1)
+            i = entity.end() if decoded != entity.group() else i + 1
+        elif char == "[" or text.startswith("![", i):
+            image = char == "!"
+            width = 2 if image else 1
+            openers.append([len(chunks), i, image, True])
+            put(text[i : i + width], i + width)
+            i += width
+        elif char == "]":
+            opener = openers.pop() if openers else None
+            formed = None
+            if opener and opener[3]:
+                index, start, image, _ = opener
+                label_start = start + (2 if image else 1)
+                inline = inline_link_parts(text, i + 1)
+                if inline:
+                    formed = inline
+                else:
+                    ref = REFERENCE_BRACKET_RE.match(text, i + 1) if text.startswith("[", i + 1) else None
+                    name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:i]
+                    if normalize_label(name) in labels and (ref or not text.startswith("(", i + 1)):
+                        formed = (ref.end() if ref else i + 1, "x", None)
+            if formed is None:
+                put("]", i + 1)
+                i += 1
+                continue
+            tail, dest, title = formed
+            attrs = f' title="{escape_html(title)}"' if title is not None else ""
+            if image:
+                alt = escape_html(text[label_start:i])
+                del chunks[index:]
+                put(f'<img src="{href(dest)}" alt="{alt}"{attrs} />', tail)
+            else:
+                chunks[index] = Chunk(f'<a href="{href(dest)}"{attrs}>', start + 1, link=start)
+                put("</a>", tail)
+                for earlier in openers:
+                    if not earlier[2]:
+                        earlier[3] = False
+            i = tail
+        elif char == "`":
+            run = BACKTICKS_RE.match(text, i)
+            assert run is not None
+            closer = next((r for r in BACKTICKS_RE.finditer(text, run.end()) if len(r.group()) == len(run.group())), None)
+            if closer is None:
+                put(run.group(), run.end())
+                i = run.end()
+                continue
+            put("<code>", run.end(), code=(run.end(), closer.end()))
+            for k in range(run.end(), closer.start()):
+                put(" " if text[k] == "\n" else escape_html(text[k]), k + 1, code=(k + 1, closer.end()))
+            put("</code>", closer.end())
+            i = closer.end()
+        elif char == "<":
+            if text.startswith(COMMENT_OPEN, i) and (close := text.find(COMMENT_CLOSE, i + len(COMMENT_OPEN))) >= 0:
+                end = close + len(COMMENT_CLOSE)
+            elif bogus := INLINE_BOGUS_RE.match(text, i):
+                end = text.index(">", i) + 1 if not bogus.group().startswith("<![CDATA[") else bogus.end()
+            elif (angle := ANGLE_AUTOLINK_RE.match(text, i)) is not None:
+                inner = angle.group()[1:-1]
+                put(f'<a href="{href(inner)}">', i + 1)
+                chars(i + 1, angle.end() - 1)
+                put("</a>", angle.end())
+                i = angle.end()
+                continue
+            elif (tag := INLINE_TAG_RE.match(text, i)) and not TAGFILTER_RE.match(text, i):
+                end = tag.end()
+            else:
+                put("&lt;", i + 1)
+                i += 1
+                continue
+            for k in range(i, end):
+                put(text[k], k + 1)
+            i = end
+        elif char in "*_~" and (run := re.compile(re.escape(char) + "+").match(text, i)):
+            width = len(run.group())
+            tag_name = "del" if char == "~" else ("strong" if width >= 2 else "em")
+            nxt = text[run.end()] if run.end() < n else " "
+            prev = text[i - 1] if i else " "
+            if i in closers:
+                put(f"</{tag_name}>", run.end())
+            elif width <= (2 if char == "~" else 3) and not nxt.isspace() and not (char == "_" and prev.isalnum()):
+                later = next(
+                    (
+                        r
+                        for r in re.finditer(re.escape(char * width) + r"(?!" + re.escape(char) + ")", text[run.end() :])
+                        if not text[run.end() + r.start() - 1].isspace()
+                        and not (char == "_" and run.end() + r.end() < n and text[run.end() + r.end()].isalnum())
+                    ),
+                    None,
+                )
+                if later:
+                    closers[run.end() + later.start()] = width
+                    put(f"<{tag_name}>", run.end())
+                else:
+                    put(run.group(), run.end())
+            else:
+                put(run.group(), run.end())
+            i = run.end()
+        else:
+            if (bare := BARE_AUTOLINK_RE.match(text, i)) and char != "&":
+                put(f'<a href="{href(bare.group())}">', i)
+                chars(i, bare.end())
+                put("</a>", bare.end())
+                i = bare.end()
+            else:
+                put(escape_html(char), i + 1)
+                i += 1
+    return chunks
+
+
+def quoted_value_resume(text: str, raw: RawHtml) -> Chunk | None:
     """Where an attribute value left open in raw HTML ends in a paragraph.
 
-    Paragraph text is escaped ('"' becomes "&quot;"), so only the markup a
-    paragraph generates can close a '"' value: the first link, image,
-    autolink or raw tag with a '"'. The rest of that tag is then read as
-    attributes up to its ">", after which the link's (or autolink's) text is
-    shown. Return where the text resumes, and whether that is the text of an
-    inline link (whose "]" and destination follow), or None if nothing in
-    the paragraph closes the value (then it hides all of it).
+    The paragraph's HTML (inline_chunks) is read by the tag tokenizer: the
+    value ends at its quote character in the output ('"' only in generated
+    markup or raw HTML, as text is escaped; "'" also in text and code), and
+    the tag then runs to the next ">" of the output (a link's, a "<br>",
+    the end tag of the paragraph). Return the piece of output that closes
+    the tag, which says where the text resumes, or None if the paragraph
+    does not close the value (then it hides all of it).
     """
-    if quote != '"':
-        return None
-    found: list[tuple[int, int, bool]] = []
-    for opener in re.finditer(r"!?\[", text):
-        depth, k = 0, opener.end()
-        while k < len(text):
-            if text[k] == "\\":
-                k += 2
-                continue
-            if text[k] == "[":
-                depth += 1
-            elif text[k] == "]":
-                if not depth:
-                    break
-                depth -= 1
-            k += 1
-        tail = inline_link_tail_end(text, k + 1) if k < len(text) else None
-        if tail is not None:
-            image = opener.group().startswith("!")
-            found.append((opener.start(), tail if image else opener.end(), not image))
-            break
-    autolink = AUTOLINK_RE.search(text)
-    if autolink:
-        start = autolink.start()
-        found.append((start, start + 1 if text[start] == "<" else start, False))
-    for tag in INLINE_TAG_RE.finditer(text):
-        if '"' in tag.group():
-            found.append((tag.start(), tag.end(), False))
-            break
-    if not found:
-        return None
-    _, resume, link = min(found)
-    return resume, link
+    for chunk in inline_chunks(text, raw.labels):
+        raw.scan_tag(chunk.out, 0)
+        if raw.mode == "data":
+            return chunk
+    if raw.mode == "tag":
+        raw.scan_tag("</p>", 0)
+        return Chunk("", len(text))
+    return None
 
 
 # Inline raw HTML other than comments and tags, which a browser reads as a
@@ -625,14 +790,18 @@ def quoted_value_resume(text: str, quote: str) -> tuple[int, bool] | None:
 INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+\s[^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
 
 
-def reference_definition_lines(lines: list[str]) -> int:
+def reference_definition_lines(lines: list[str]) -> tuple[int, set[str]]:
     """Return how many of a paragraph's first lines are link reference
-    definitions, which render nothing, titles included."""
+    definitions, which render nothing, titles included, and their labels
+    (normalized)."""
     text = "\n".join(line.lstrip(" \t") for line in lines)
-    i = 0
+    i, labels = 0, set()
     while i < len(text) and (end := reference_definition_end(text, i)) is not None:
+        label = REFERENCE_LABEL_RE.match(text, i)
+        assert label is not None
+        labels.add(normalize_label(label.group(1)))
         i = end
-    return len(lines) if i >= len(text) else text.count("\n", 0, i)
+    return (len(lines) if i >= len(text) else text.count("\n", 0, i)), labels
 
 
 def paragraph_lines(
@@ -659,8 +828,10 @@ def paragraph_lines(
     (`raw.joined`), the text after "-->" continues that line: it is returned
     apart, to be joined to that line, and is not a line of its own. A quoted
     attribute value left open in raw HTML cannot be closed by escaped text,
-    only by the markup the paragraph generates (quoted_value_resume); until
-    then it hides the paragraph, and all of it if nothing closes it. A
+    only by the quote character in the HTML the paragraph is rendered to
+    (inline_chunks, quoted_value_resume); the tag then runs to the next ">"
+    of that output. Until then it hides the paragraph, and all of it if
+    nothing closes it. A
     closing </pre> or </code> closes only an open element of its own name.
     A paragraph never
     leaves a comment open, as an unclosed "<!--" in it is text.
@@ -674,7 +845,9 @@ def paragraph_lines(
     visible character is not in a code span or a raw <pre> or <code>.
     """
     if not heading:
-        parts = parts[reference_definition_lines([line for line, _ in parts]) :]
+        count, labels = reference_definition_lines([line for line, _ in parts])
+        raw.found_labels |= labels
+        parts = parts[count:]
     if not parts:
         return None, []
     comment = raw.mode == "comment"
@@ -691,17 +864,20 @@ def paragraph_lines(
     if raw.mode == "quoted":
         # An attribute value left open in raw HTML: hidden up to the markup
         # that closes it, and its tag (if it ends a line, so does the value).
-        resume = quoted_value_resume(text, raw.quote)
+        resume = quoted_value_resume(text, raw)
         if resume is None:
             return None, []
-        i, link = resume
+        i = resume.resume
         hidden[:i] = b"\1" * i
-        if link:
-            openers.append([i - 1, False, True])
-        raw.close_tag()
+        if resume.link is not None:
+            openers.append([resume.link, False, True])
+        if resume.code:
+            # The text resumes inside a code span, which it still is.
+            in_code[i : resume.code[1]] = b"\1" * (resume.code[1] - i)
+            i = resume.code[1]
         continues_earlier_line = raw.joined and not raw.broke
-        if raw.broke and i:
-            breaks.add(i - 1)
+        if raw.broke and resume.resume:
+            breaks.add(resume.resume - 1)
         raw.broke = False
     code_start = 0 if raw.code else None
     while i < len(text):
@@ -811,6 +987,19 @@ def paragraph_lines(
 
 
 def prose_lines(body: str) -> list[str]:
+    """Return the body lines that are not HTML comments or code examples (see
+    read_prose_lines), with the link reference labels defined anywhere in the
+    body, which decide what a paragraph renders to, found by reading it again."""
+    labels: set[str] = set()
+    for _ in range(4):
+        lines, found = read_prose_lines(body, labels)
+        if found == labels:
+            break
+        labels |= found
+    return lines
+
+
+def read_prose_lines(body: str, labels: set[str]) -> tuple[list[str], set[str]]:
     """Return the body lines that are not HTML comments or code examples.
 
     Blockquotes and list items are tracked as CommonMark containers. A fence
@@ -857,7 +1046,7 @@ def prose_lines(body: str) -> list[str]:
     # The end pattern of the open HTML block (html_block_start).
     html_block: re.Pattern[str] | None = None
     # The state of the raw HTML read so far (RawHtml).
-    html_state = RawHtml()
+    html_state = RawHtml(labels)
     # The lines of the open paragraph, each with whether it may hold a
     # declaration (4+ columns of indentation make a line code-like).
     paragraph: list[tuple[str, bool]] = []
@@ -981,7 +1170,7 @@ def prose_lines(body: str) -> list[str]:
             continue
         paragraph.append((rest, not rest.startswith("    ")))
     end_paragraph()
-    return [line for line, eligible in lines if eligible]
+    return [line for line, eligible in lines if eligible], html_state.found_labels
 
 
 def declarations(body: str) -> list[str]:
@@ -1605,6 +1794,46 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     ("valid after a reference with a non-ASCII path", "[guide]: docs/日本語　版 \"notes\"\nModel-Impact: none -- typo\n", 0),
     ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
+    (
+        'open double-quoted value not closed by a link example in a code span',
+        '<div title="unfinished\n\n`[guide](url)`\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open double-quoted value closed by a real inline link',
+        '<div title="unfinished\n\n[guide](url)\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open double-quoted value closed by a real reference link',
+        '[guide]: doc\n\n<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open double-quoted value not closed by an undefined reference',
+        '<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open double-quoted value not closed by a reference example in a code span',
+        '[guide]: doc\n\n<div title="unfinished\n\n`[guide]`\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open single-quoted value closed by an apostrophe in the text',
+        "<div title='unfinished\n\nit's fine\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        'open single-quoted value with no apostrophe stays open',
+        "<div title='unfinished\n\nit is fine\nModel-Impact: none -- typo\n",
+        1,
+    ),
+    (
+        'open single-quoted value closed by an apostrophe in a code span',
+        "<div title='unfinished\n\n`it's`\nModel-Impact: none -- typo\n",
+        0,
+    ),
 )
 WATCHED_PATHS = (
     "README.md",
