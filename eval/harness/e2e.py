@@ -118,6 +118,8 @@ MAX_AGENT_STDERR = 16 << 20
 # compactly and its writing stops once it would pass this, and what would go past it is cut with TRANSCRIPT_CUT.
 MAX_SAVED_TRANSCRIPT = 32 << 20
 TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
+# Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
+UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
 # Writes a redacted Result block as compactly as JSON allows, a piece at a time (iterencode).
 COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
@@ -868,8 +870,11 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``).
 
     What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
-    passes ``limit`` characters, so a small deeply nested block never becomes a large string, and the redacted text is
-    cut where it would pass ``limit``, with ``TRANSCRIPT_CUT`` saying so.
+    passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
+    becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
+    ``limit``, with ``TRANSCRIPT_CUT`` saying so. A block that decodes but is too deeply nested to redact or write again
+    is stored as ``UNREDACTABLE_RESULT`` between its fences; it is valid JSON, so redacting it as prose would replace a
+    number that equals a secret and leave text that no longer reads as JSON.
 
     Args:
         text: The output stream.
@@ -884,15 +889,17 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     for block in RESULT_BLOCK_RE.finditer(text):
         try:
             value = json.loads(block.group(1))
-            written = capped_json(redact(value, secrets), limit)
         except (ValueError, RecursionError):
             continue  # not JSON: its string literals are redacted one by one with the prose
-        if not stored.add(
-            _redacted_prose(text[last : block.start()], secrets),
-            text[block.start() : block.start(1)],
-            None if written is None else written + "\n",
-            text[block.end(1) : block.end()],
-        ):
+        opening, closing = text[block.start() : block.start(1)], text[block.end(1) : block.end()]
+        if not stored.add(_redacted_prose(text[last : block.start()], secrets), opening):
+            return stored.text()
+        try:
+            # What is left after the text before the block; the body, its line end, and the closing fence must fit.
+            written = capped_json(redact(value, secrets), stored.room() - len(closing) - 1)
+        except RecursionError:
+            written = UNREDACTABLE_RESULT[:-1]
+        if not stored.add(None if written is None else written + "\n", closing):
             return stored.text()
         last = block.end()
     stored.add(_redacted_prose(text[last:], secrets))
@@ -937,6 +944,10 @@ class _CappedText:
             self.pieces.append(piece)
             self.size += len(piece)
         return True
+
+    def room(self) -> int:
+        """Return how many more characters fit before the limit."""
+        return self.limit - self.size
 
     def text(self) -> str:
         """Return the text put together so far."""

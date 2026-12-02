@@ -1047,6 +1047,37 @@ class TestProxyAndJsonRedaction:
         assert written == expected
         assert peak < 4 * len(expected)
 
+    @pytest.mark.parametrize("limit", [48, 52], ids=["body", "closing-fence"])
+    def test_a_result_that_fits_alone_but_not_after_the_text_before_it_is_left_out_whole(self, limit: int) -> None:
+        """What is left of the limit after the prose and the opening fence decides; no part of the body is stored.
+
+        The body (22 characters) is within either limit on its own. At 48 it does not fit after ``pre`` and the opening
+        fence; at 52 it does, but its closing fence does not.
+        """
+        transcript = 'pre\n```json pr-loop-result\n{"field":"xxxxxxxxxx"}\n```\n'
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=limit)
+        assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=limit)
+
+    def test_prose_before_a_result_that_passes_the_limit_is_cut_before_the_result_is_written(self) -> None:
+        """The text before a Result is cut where it passes the limit; the block is not decoded into what is stored."""
+        transcript = "x" * 100 + '\n```json pr-loop-result\n{"a": 1}\n```\n'
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=60)
+        assert stored == "x" * 60 + e2e.TRANSCRIPT_CUT.format(limit=60)
+
+    def test_a_result_too_deeply_nested_to_redact_is_left_out_with_a_note_not_redacted_as_prose(self) -> None:
+        """A block that decodes but cannot be redacted and written again is not treated as text that is not JSON.
+
+        Redacted as prose, its number equal to a passed value would become an unquoted ``[REDACTED]``; instead the
+        block's body is replaced by a note, and the prose around it is still redacted.
+        """
+        deep = "[" * 1100 + "12345678" + "]" * 1100
+        assert json.loads(deep)  # the block is valid JSON that the decoder accepts
+        transcript = f"value 12345678\n```json pr-loop-result\n{deep}\n```\nafter 12345678\n"
+        stored = e2e.redact_transcript(transcript, ["12345678"])
+        assert stored == (
+            "value [REDACTED]\n```json pr-loop-result\n" + e2e.UNREDACTABLE_RESULT + "```\nafter [REDACTED]\n"
+        )
+
     def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
         """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""
         transcript = '```json pr-loop-result\n{"a": 1}\n```\n' + "x" * 100
