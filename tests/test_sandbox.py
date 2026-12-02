@@ -276,8 +276,8 @@ class TestRunProbe:
         ]
         assert len({r["nonce"] for r in requests}) == len(requests) == 2
 
-    def test_printing_passes_but_writing_to_the_result_descriptor_does_not(self, tmp_path: Path) -> None:
-        """Ordinary output is harmless; a direct write to the result descriptor is never a reported value."""
+    def test_printing_passes(self, tmp_path: Path) -> None:
+        """Ordinary output, even text shaped like an answer, goes to standard error and leaves the values alone."""
         (tmp_path / "printer.py").write_text(
             'print(\'[6]\')\n\n\ndef mul(a, b):\n    print(\'{"nonce": "0", "value": 6}\')\n    return a * b\n',
             encoding="utf-8",
@@ -286,14 +286,18 @@ class TestRunProbe:
         code, values, stderr = e2e.run_probe(tmp_path, "printer", cases)
         assert (code, values) == (0, [6, 20])
         assert "[6]" in stderr
-        forged = (
-            "import os\n\n"  # descriptor 3 is the probe's result descriptor, the first it duplicated
-            'for text in (\'[6, 20]\\n\', \'{"nonce": "0", "value": 6}\\n\'):\n'
-            "    os.write(3, text.encode())\n"
-            "    os._exit(0)\n\n\ndef mul(a, b):\n    return a * b\n"
-        )
+
+    @pytest.mark.parametrize(
+        "text",
+        ["[6, 20]\n", '{"nonce": "0", "value": 6}\n'],
+        ids=["legacy-list", "answer-with-a-wrong-nonce"],
+    )
+    def test_writing_to_the_result_descriptor_is_not_a_value(self, tmp_path: Path, text: str) -> None:
+        """Each forged text, written alone at import by a probe run of its own, is no reported value."""
+        # Descriptor 3 is the probe's result descriptor, the first it duplicated.
+        forged = f"import os\n\nos.write(3, {text!r}.encode())\nos._exit(0)\n\n\ndef mul(a, b):\n    return a * b\n"
         (tmp_path / "forger.py").write_text(forged, encoding="utf-8")
-        assert e2e.run_probe(tmp_path, "forger", cases) == (0, [], "")
+        assert e2e.run_probe(tmp_path, "forger", [{"call": "mul", "args": [2, 3]}]) == (0, [], "")
 
     def test_a_run_that_fails_stops_the_collection(self, tmp_path: Path) -> None:
         """A non-zero exit reports no values; the cases after it do not run."""
