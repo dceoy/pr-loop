@@ -113,8 +113,9 @@ MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe ru
 # that writes more is stopped and its scenario is an error, so its output never exhausts the harness's memory.
 MAX_AGENT_OUTPUT = 16 << 20
 MAX_AGENT_STDERR = 16 << 20
-# Characters of a transcript as it is stored (--save-transcripts), after redaction: a Result block is written again
-# compactly and its writing stops once it would pass this, and what would go past it is cut with TRANSCRIPT_CUT.
+# Characters of a transcript as it is stored (--save-transcripts), after redaction and before the TRANSCRIPT_CUT note: a
+# Result block is written again compactly and its writing stops once it would pass this, and what would go past it is
+# cut with TRANSCRIPT_CUT.
 MAX_SAVED_TRANSCRIPT = 32 << 20
 TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
 # Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
@@ -883,14 +884,15 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
     passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
-    ``limit``, with ``TRANSCRIPT_CUT`` saying so. A block that decodes but is too deeply nested to redact or write again
-    is stored as ``UNREDACTABLE_RESULT`` between its fences; it is valid JSON, so redacting it as prose would replace a
-    number that equals a secret and leave text that no longer reads as JSON.
+    ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it). A block that
+    decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
+    the note with its line end and closing fence whole or not at all, like a body; it is valid JSON, so redacting it as
+    prose would replace a number that equals a secret and leave text that no longer reads as JSON.
 
     Args:
         text: The output stream.
         secrets: The values to redact.
-        limit: The most characters of redacted output that are kept.
+        limit: The most characters of redacted output that are kept, not counting the ``TRANSCRIPT_CUT`` note.
 
     Returns:
         The text, with no secret left in it as written or as any JSON string in it decodes.
@@ -905,11 +907,13 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         opening, closing = text[block.start() : block.start(1)], text[block.end(1) : block.end()]
         if not stored.add(_redacted_prose(text[last : block.start()], secrets), opening):
             return stored.text()
+        # What is left after the text before the block; the body (or the note for it), its line end, and the closing
+        # fence must fit together, or none of them is stored.
+        room = stored.room() - len(closing) - 1
         try:
-            # What is left after the text before the block; the body, its line end, and the closing fence must fit.
-            written = capped_json(redact(value, secrets), stored.room() - len(closing) - 1, secrets)
+            written = capped_json(redact(value, secrets), room, secrets)
         except RecursionError:
-            written = UNREDACTABLE_RESULT[:-1]
+            written = UNREDACTABLE_RESULT[:-1] if len(UNREDACTABLE_RESULT) - 1 <= room else None
         if not stored.add(None if written is None else written + "\n", closing):
             return stored.text()
         last = block.end()

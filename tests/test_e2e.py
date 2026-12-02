@@ -1096,6 +1096,27 @@ class TestProxyAndJsonRedaction:
         stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=limit)
         assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=limit)
 
+    @staticmethod
+    def too_deep(_value: JsonValue, _limit: int, _secrets: Sequence[str] = ()) -> NoReturn:
+        """Stand for the redaction of a decoded block that is nested too deeply to redact or write again."""
+        raise RecursionError
+
+    @pytest.mark.parametrize("short", [2, 0], ids=["note", "closing-fence"])
+    def test_the_note_for_a_result_too_deep_to_redact_is_left_out_whole_where_it_does_not_fit(
+        self, monkeypatch: pytest.MonkeyPatch, short: int
+    ) -> None:
+        """The note that stands for the body, its line end, and the closing fence fit together or are all left out.
+
+        With ``short`` 2 the note itself does not fit after the opening fence; with 0 the note and its line end do, but
+        the closing fence does not. Either way, nothing of the note or of the fence is stored before the cut.
+        """
+        monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        before = "pre\n```json pr-loop-result\n"
+        transcript = f"{before}[1]\n```\n"
+        limit = len(before) + len(e2e.UNREDACTABLE_RESULT) - short
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=limit)
+        assert stored == before + e2e.TRANSCRIPT_CUT.format(limit=limit)
+
     def test_prose_before_a_result_that_passes_the_limit_is_cut_before_the_result_is_written(self) -> None:
         """The text before a Result is cut where it passes the limit; the block is not decoded into what is stored."""
         transcript = "x" * 100 + '\n```json pr-loop-result\n{"a": 1}\n```\n'
