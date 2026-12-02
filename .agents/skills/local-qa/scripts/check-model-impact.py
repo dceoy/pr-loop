@@ -274,14 +274,28 @@ def starts_block(rest: str) -> bool:
     )
 
 
-def placeholder_end(text: str, i: int) -> int | None:
-    """Return the end of a known template placeholder at text[i], or None.
+# A known template placeholder that the rendered HTML drops (it parses as a
+# tag) leaves this marker, with its text, in the line: the line is counted and
+# matched as rendered (without it), and the reason of a declaration is still
+# checked for the placeholder (declarations).
+HOLE_OPEN, HOLE_CLOSE = "\ue000", "\ue001"
+HOLE_RE = re.compile(f"{HOLE_OPEN}([^{HOLE_CLOSE}]*){HOLE_CLOSE}")
 
-    "<concrete reason ...>" parses as a tag, which the rendered HTML drops;
-    it is kept as text, so validate() still finds the unfilled template.
-    """
+
+def placeholder_end(text: str, i: int) -> int | None:
+    """Return the end of a known template placeholder at text[i], or None."""
     angle = ANGLE_RE.match(text, i)
     return angle.end() if angle and normalize_placeholder(angle.group(1)) in KNOWN_PLACEHOLDERS else None
+
+
+def lstrip_visible(text: str) -> str:
+    """Strip the leading whitespace of a line and the placeholders before it."""
+    while True:
+        stripped = text.lstrip()
+        hole = HOLE_RE.match(stripped)
+        if not hole:
+            return stripped
+        text = stripped[hole.end() :]
 
 
 class RawHtml:
@@ -464,11 +478,10 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
             # tag or a "</" bogus comment.
             emit("<")
             i = start + 1
-        elif (end := placeholder_end(line, start)) is not None:
-            emit(line[start:end])
-            i = end
         elif tag:
             start_span()
+            if (end := placeholder_end(line, start)) is not None:
+                out[-1][0] += f"{HOLE_OPEN}{line[start:end]}{HOLE_CLOSE}"
             raw.open_tag(tag.group(2), closing=bool(tag.group(1)))
             i = tag.end()
         elif line.startswith(("<!", "<?"), start) or (
@@ -859,6 +872,7 @@ def paragraph_lines(
     hidden = bytearray(len(text))  # inside a comment or tag: removed from the text
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
     breaks: set[int] = set()  # the ends of removed tags that end a line (breaks_line)
+    holes: dict[int, str] = {}  # the placeholders removed as tags, by offset
     # The "[" and "![" that may open a link or image, as in CommonMark's
     # delimiter stack: [start, image, active]. Once a link forms, the "["
     # before it are inactive (a link cannot contain a link).
@@ -932,11 +946,11 @@ def paragraph_lines(
             hidden[begin:end] = b"\1" * (end - begin)
             comment = False
             i = end
-        elif not comment and (end := placeholder_end(text, i)) is not None:
-            i = end
         elif tag and not TAGFILTER_RE.match(text, i):
             # A tag inside a comment open from before is part of the comment.
             hidden[i : tag.end()] = b"\1" * (tag.end() - i)
+            if not comment and placeholder_end(text, i) is not None:
+                holes[i] = text[i : tag.end()]
             if not comment:
                 was_code = raw.code
                 if raw.breaks_line(
@@ -976,6 +990,8 @@ def paragraph_lines(
     visible: list[tuple[str, bool]] = []
     start, chars, first = 0, [], None
     for k, char in enumerate(text + "\n"):
+        if k in holes:
+            chars.append(f"{HOLE_OPEN}{holes[k]}{HOLE_CLOSE}")
         if k < len(text) and hidden[k] and k not in breaks:
             continue
         if char != "\n" and k not in breaks:
@@ -1044,7 +1060,7 @@ def read_prose_lines(body: str, labels: set[str]) -> tuple[list[str], set[str]]:
     is closed in the same paragraph. A comment is removed with its line
     breaks, and a line that starts inside a code span is not body text.
     """
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = body.replace("\r\n", "\n").replace("\r", "\n").replace(HOLE_OPEN, "").replace(HOLE_CLOSE, "")
     # The rendered lines, each with whether it may hold a declaration.
     lines: list[tuple[str, bool]] = []
     containers: list[Container] = []
@@ -1083,7 +1099,7 @@ def read_prose_lines(body: str, labels: set[str]) -> tuple[list[str], set[str]]:
                 continue_line(text)
             else:
                 # A browser drops the leading whitespace of raw HTML text.
-                lines.append((text.lstrip(), eligible))
+                lines.append((lstrip_visible(text), eligible))
 
     for raw in text.split("\n"):
         rest = raw.expandtabs(4)
@@ -1180,7 +1196,28 @@ def read_prose_lines(body: str, labels: set[str]) -> tuple[list[str], set[str]]:
 
 
 def declarations(body: str) -> list[str]:
-    return [m.group(1) for line in prose_lines(body) if (m := DECL_LINE_RE.match(line))]
+    """The values of the declaration lines of the rendered body.
+
+    A line is matched as rendered, without the placeholders the HTML drops;
+    the placeholders in the value are put back, so validate() still finds an
+    unfilled template in the reason. One before the key is not in the value.
+    """
+    values = []
+    for line in prose_lines(body):
+        plain, holes, last = "", [], 0
+        for hole in HOLE_RE.finditer(line):
+            plain += line[last : hole.start()]
+            holes.append((len(plain), hole.group(1)))
+            last = hole.end()
+        plain += line[last:]
+        if decl := DECL_LINE_RE.match(plain):
+            value = decl.group(1)
+            for offset, text in reversed(holes):
+                if offset >= decl.start(1):
+                    cut = min(offset - decl.start(1), len(value))
+                    value = value[:cut] + text + value[cut:]
+            values.append(value)
+    return values
 
 
 def normalize_placeholder(inner: str) -> str:
@@ -1914,6 +1951,51 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'a tag name runs past a Unicode space, so it does not break the line',
         '<details>\nIntro <div\u3000x>Model-Impact: none -- typo\n</details>\n',
         1,
+    ),
+    (
+        'placeholder glued before a second declaration does not hide it',
+        'Model-Impact: updated -- a ↔ b\n\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'placeholder glued before a second declaration in an HTML block does not hide it',
+        '<div>\nModel-Impact: updated -- a ↔ b\n\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n',
+        1,
+    ),
+    (
+        'placeholder before the only declaration in an HTML block is not part of it',
+        '<div>\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n',
+        0,
+    ),
+    (
+        'placeholder before the only declaration in a paragraph is not part of it',
+        '<concrete reason the other side is unaffected>Model-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'known placeholder inside the reason is rejected',
+        'Model-Impact: none -- <concrete reason the other side is unaffected> typo\n',
+        1,
+    ),
+    (
+        'known placeholder inside the reason of a declaration in an HTML block is rejected',
+        '<div>\nModel-Impact: none -- <concrete reason the other side is unaffected> typo\n</div>\n',
+        1,
+    ),
+    (
+        'placeholder glued before a declaration in code is not counted',
+        'Model-Impact: updated -- a ↔ b\n\n```\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n```\n',
+        0,
+    ),
+    (
+        'placeholder glued before a declaration in a comment is not counted',
+        'Model-Impact: updated -- a ↔ b\n\n<!--\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n-->\n',
+        0,
+    ),
+    (
+        'placeholder glued before a declaration in a reference title is not counted',
+        'Model-Impact: updated -- a ↔ b\n\n[g]: d "t\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n"\n',
+        0,
     ),
 )
 WATCHED_PATHS = (
