@@ -154,15 +154,15 @@ INLINE_TAG_RE = re.compile(
 BLANK_LINE_END = re.compile(r"(?!)")
 HTML_BLOCK_STARTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
-        re.compile(r"[ ]{0,3}<(?:script|pre|style|textarea)(?:[ \t>]|$)", re.IGNORECASE),
-        re.compile(r"</(?:script|pre|style|textarea)>", re.IGNORECASE),
+        re.compile(r"[ ]{0,3}<(?:script|pre|style|textarea)(?:[ \t>]|$)", re.IGNORECASE | re.ASCII),
+        re.compile(r"</(?:script|pre|style|textarea)>", re.IGNORECASE | re.ASCII),
     ),
     (re.compile(r"[ ]{0,3}<!--"), re.compile(r"-->")),
     (re.compile(r"[ ]{0,3}<\?"), re.compile(r"\?>")),
     # Type 4 in cmark-gfm (GitHub): "<!" and an uppercase ASCII letter.
     (re.compile(r"[ ]{0,3}<![A-Z]"), re.compile(r">")),
     (re.compile(r"[ ]{0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
-    (re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE), BLANK_LINE_END),
+    (re.compile(rf"[ ]{{0,3}}</?(?:{HTML_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE | re.ASCII), BLANK_LINE_END),
 )
 # Type 7: a line holding only one complete open or closing tag of any other
 # name, such as <span>. Unlike types 1-6, it cannot interrupt a paragraph.
@@ -2355,6 +2355,26 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'closing tag name with U+017F, duplicate declaration',
         'Model-Impact: updated -- a ↔ b\n\n<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n',
         1,
+    ),
+    (
+        'U+017F in a type 1 start tag is not an HTML block, so the fenced declaration shows',
+        '<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n',
+        1,
+    ),
+    (
+        'U+017F in a type 1 start tag, duplicate declaration',
+        'Model-Impact: updated -- step ↔ action\n\n<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n',
+        0,
+    ),
+    (
+        'U+212A in a type 6 start tag is not an HTML block, so the fenced declaration shows',
+        '<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n',
+        1,
+    ),
+    (
+        'U+212A in a type 6 start tag, duplicate declaration',
+        'Model-Impact: updated -- step ↔ action\n\n<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n',
+        0,
     ),
     (
         'closing script tag with a Unicode space is not escaped, so the declaration shows',
