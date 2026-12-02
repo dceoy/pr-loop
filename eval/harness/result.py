@@ -273,8 +273,14 @@ def _pr_problems(index: int, pr: object) -> list[str]:
 
 
 def _target_problems(prs: list[object], expected_prs: Sequence[str]) -> list[str]:
-    """Return how the reported PR order, coverage, and duplicates differ from the target PRs."""
-    reported = [str(cast("JsonObject", pr).get("pr", "")).lower() for pr in prs if isinstance(pr, dict)]
+    """Return how the reported PR order, coverage, and duplicates differ from the target PRs.
+
+    Only a ``pr`` that is a string is matched: one of another type (or a missing one) already has its own diagnostic
+    (``_pr_problems``), and turning it into text here would spell its content (``str`` of a list is its ``repr``)
+    before a diagnostic could show it redacted.
+    """
+    refs = [cast("JsonObject", pr).get("pr") for pr in prs if isinstance(pr, dict)]
+    reported = [ref.lower() for ref in refs if isinstance(ref, str)]
     wanted = [ref.lower() for ref in expected_prs]
     problems: list[str] = []
     if duplicated := sorted({ref for ref in reported if reported.count(ref) > 1}):

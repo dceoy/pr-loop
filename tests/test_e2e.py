@@ -901,6 +901,43 @@ class TestProxyAndJsonRedaction:
         assert f"      {mismatch}\n" in printed
         self.assert_no_spelling_of_quoted([*stored.values(), printed])
 
+    def test_a_pr_of_the_wrong_type_is_left_to_its_type_diagnostic_and_never_spelled(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A list-typed ``pr`` holding the credential is reported by its type; the target check does not quote it."""
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            (ref,) = pr_refs(prompt)
+            entry = pr_entry(1, pr=[self.QUOTED])
+            return agent_output(result_of([entry], pr=ref, reviewed_head=entry["reviewed_head"]))
+
+        fake.agent = agent
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "stale-head")
+        (failure,) = json.loads(stored["report.json"])["failures"]
+        assert failure.startswith("ResultError: ")
+        assert "prs[0].pr has type list" in failure
+        assert "outside the target" not in failure
+        assert json.loads(stored["summary.json"]) == {"stale-head": {"outcome": "error", "failures": [failure]}}
+        assert printed == f"error stale-head\n      {failure}\n"
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
+    def test_checks_without_the_awaited_conclusion_are_shown_redacted_by_name(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The fixture's wait for a failed check names each run from GitHub by its redacted fields, nothing more."""
+        fake.check_run_batches = [
+            [{"name": f"lint {self.QUOTED}", "status": "completed", "conclusion": "success", "id": 4, "suite": 9}]
+        ]
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "failed-ci")
+        (failure,) = json.loads(stored["report.json"])["failures"]
+        assert failure.startswith("RuntimeError: checks on ")
+        assert failure.endswith(
+            " completed without a failure run: [{'name': 'lint [REDACTED]', 'workflow': None, 'conclusion': 'success'}]"
+        )
+        assert json.loads(stored["summary.json"]) == {"failed-ci": {"outcome": "error", "failures": [failure]}}
+        assert printed == f"error failed-ci\n      {failure}\n"
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
         with result_module.diagnostics_redacted(lambda _value: "[REDACTED]"):

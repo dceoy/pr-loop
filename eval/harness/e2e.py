@@ -47,6 +47,7 @@ from result import (
     parse_result,
     public_result,
     resolve,
+    shown,
 )
 from scenario import (
     SCENARIO_ID_RE,
@@ -352,7 +353,9 @@ class LiveGitHub:
                 if matching:
                     identities = [{key: run[key] for key in IDENTITY_FIELDS} for run in matching]
                     return [identity for index, identity in enumerate(identities) if identity not in identities[:index]]
-                msg = f"checks on {commit} completed without a {conclusion} run: {runs}"
+                # Only what tells the runs apart is shown, each value from GitHub redacted before it is formatted.
+                seen = shown([{key: run[key] for key in ("name", "workflow", "conclusion")} for run in runs])
+                msg = f"checks on {commit} completed without a {conclusion} run: {seen}"
                 raise RuntimeError(msg)
             time.sleep(CHECK_POLL_SECONDS)
         msg = f"checks on {commit} did not complete within {timeout_seconds}s"
@@ -1555,18 +1558,18 @@ def _execute(
     report["live"] = live
     _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live, out_root)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
-    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted, before it
-    # is formatted, so a secret that formatting respells (repr doubles a backslash) never reaches a stored failure.
-    with diagnostics_redacted(lambda value: redact(value, secrets)):
-        result = parse_result(proc.stdout, targets)
-        report["result"] = public_result(result)
-        context = {
-            **ctx,
-            "target_prs": list(scenario["input"]["prs"]),
-            "result": index_prs(result, state.prs, target.repo),
-            "live": live,
-        }
-        failures.extend(evaluate(scenario["expect"], context))
+    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted (the caller
+    # runs this under ``diagnostics_redacted``), before it is formatted, so a secret that formatting respells (repr
+    # doubles a backslash) never reaches a stored failure.
+    result = parse_result(proc.stdout, targets)
+    report["result"] = public_result(result)
+    context = {
+        **ctx,
+        "target_prs": list(scenario["input"]["prs"]),
+        "result": index_prs(result, state.prs, target.repo),
+        "live": live,
+    }
+    failures.extend(evaluate(scenario["expect"], context))
 
 
 # What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
@@ -1822,7 +1825,12 @@ def _run_scenario(
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
     try:
-        with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
+        # Every diagnostic of the run (the fixture's, the grader's, the Result's) shows an outside value redacted.
+        with (
+            target,
+            tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp,
+            diagnostics_redacted(lambda value: redact(value, secrets)),
+        ):
             _execute(scenario, args, target, Path(tmp), report, secrets, out)
     except Exception as exc:  # ruff: ignore[blind-except]
         # Record every failure, including cleanup, in the report instead of aborting the run.
