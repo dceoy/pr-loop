@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import sys
 import zlib
 from pathlib import Path
@@ -1268,6 +1269,44 @@ class TestCommands:
         install(monkeypatch).agent = conforming_failed_ci  # a fresh remote for the second run
         assert e2e.main(argv) == 0
         assert sorted(path.name for path in (tmp_path / "failed-ci").iterdir()) == ["prompt.txt", "report.json"]
+
+    def test_a_run_of_fewer_scenarios_keeps_no_output_of_the_scenarios_it_did_not_select(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """After a full run with transcripts, a run of one scenario leaves only that scenario's outputs in ``--out``.
+
+        Names the harness does not write, and a link at a scenario's name, are left alone and not followed.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author", E2E_REVIEWER_TOKEN="reviewer")
+        fake.agent = unrelated_result
+        out = tmp_path / "out"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out)]
+        assert e2e.main([*argv, "--save-transcripts"]) == 1
+        everything = sorted(path.name for path in out.iterdir())
+        assert everything == sorted([*SCENARIOS, "summary.json"])
+        assert all(len(list((out / name).iterdir())) == len(e2e.SCENARIO_OUTPUTS) for name in SCENARIOS)
+        (out / "changes-requested" / "notes.md").write_text("mine\n", encoding="utf-8")
+        (out / "notes").mkdir()
+        (out / "notes" / "report.json").write_text("{}\n", encoding="utf-8")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "report.json").write_text("{}\n", encoding="utf-8")
+        shutil.rmtree(out / "stack-parent-moved")
+        (out / "stack-parent-moved").symlink_to(elsewhere)
+        install(monkeypatch).agent = conforming_failed_ci  # a fresh remote for the second run
+        assert e2e.main([*argv, "--scenario", "failed-ci"]) == 0
+        assert sorted(path.name for path in out.iterdir()) == [
+            "changes-requested",
+            "failed-ci",
+            "notes",
+            "stack-parent-moved",
+            "summary.json",
+        ]
+        assert sorted(path.name for path in (out / "failed-ci").iterdir()) == ["prompt.txt", "report.json"]
+        assert sorted(path.name for path in (out / "changes-requested").iterdir()) == ["notes.md"]
+        assert (out / "notes" / "report.json").read_text(encoding="utf-8") == "{}\n"
+        assert (elsewhere / "report.json").read_text(encoding="utf-8") == "{}\n"
+        assert list(json.loads((out / "summary.json").read_text(encoding="utf-8"))) == ["failed-ci"]
 
     def test_a_run_that_fails_before_its_prompt_leaves_no_prompt_or_summary_of_an_earlier_run(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -58,7 +58,7 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -1202,9 +1202,10 @@ def _execute(
     failures.extend(evaluate(scenario["expect"], context))
 
 
-# What a scenario's run writes into its directory; each name is removed when the scenario starts, so a reused --out
-# never shows a file of an earlier run (a transcript not asked for again, or a prompt that was never rendered) beside
-# this run's report.
+# What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
+# defined scenario, selected or not) and again when the scenario starts, so a reused --out never shows a file of an
+# earlier run (a transcript not asked for again, a prompt that was never rendered, or the report of a scenario that this
+# run did not select) beside this run's reports.
 SCENARIO_OUTPUTS = ("prompt.txt", "report.json", "agent-output.txt", "agent-stderr.txt")
 SUMMARY = "summary.json"
 
@@ -1270,6 +1271,30 @@ class OutputRoot:
     ) -> None:
         """Close the root's descriptor."""
         os.close(self.fd)
+
+    def discard_earlier_run(self, scenario_ids: Iterable[str]) -> None:
+        """Remove what an earlier run left in the root: ``summary.json``, and each scenario's outputs and directory.
+
+        Only the names the harness writes are removed: ``summary.json`` in the root and ``SCENARIO_OUTPUTS`` in the
+        directory of each given scenario ID (every scenario that is defined, not only the selected ones), which is then
+        removed too when nothing else is left in it. A name that is not a real directory (a symbolic link or a file) is
+        neither followed nor touched.
+
+        Args:
+            scenario_ids: The IDs of the defined scenarios.
+        """
+        discard_outputs(self.fd, (SUMMARY,))
+        for scenario_id in scenario_ids:
+            try:
+                directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+            except OSError:
+                continue  # absent, or not a real directory: nothing of the harness's is in it
+            try:
+                discard_outputs(directory, SCENARIO_OUTPUTS)
+            finally:
+                os.close(directory)
+            with contextlib.suppress(OSError):  # it still holds something the harness did not write
+                os.rmdir(scenario_id, dir_fd=self.fd)
 
     def scenario(self, scenario_id: str) -> int:
         """Create and open the directory of a scenario's prompt and report directly under the root.
@@ -1511,7 +1536,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 2
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
     with OutputRoot(args.out) as out:
-        discard_outputs(out.fd, (SUMMARY,))  # a run that stops early leaves no summary of an earlier run
+        # A run that stops early leaves no summary of an earlier run, and one that selects fewer scenarios than an
+        # earlier run leaves no report or transcript of the scenarios it did not select.
+        out.discard_earlier_run(scenario["id"] for scenario in load_all())
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
         write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
