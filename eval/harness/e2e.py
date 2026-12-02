@@ -113,6 +113,12 @@ MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe ru
 # that writes more is stopped and its scenario is an error, so its output never exhausts the harness's memory.
 MAX_AGENT_OUTPUT = 16 << 20
 MAX_AGENT_STDERR = 16 << 20
+# Characters of a transcript as it is stored (--save-transcripts), after redaction: a Result block is written again
+# compactly and its writing stops once it would pass this, and what would go past it is cut with TRANSCRIPT_CUT.
+MAX_SAVED_TRANSCRIPT = 32 << 20
+TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
+# Writes a redacted Result block as compactly as JSON allows, a piece at a time (iterencode).
+COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
 ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
@@ -832,35 +838,86 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     return value
 
 
-def redact_transcript(text: str, secrets: Sequence[str]) -> str:
+def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_TRANSCRIPT) -> str:
     r"""Redact an agent's output stream, decoding what it wrote as JSON before secrets are looked for in it.
 
     JSON can spell one string in many ways (``\u0026`` for ``&``, ``\/`` for any ``/``, upper- or lower-case hex), so
     no list of spellings covers what a reader gets back by decoding it. Each ``RESULT_BLOCK_RE`` block that is valid
-    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; it and its fence lines are
-    then left as they are, since the text replacement below would also replace a number or the fence's info string that
-    happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the output around
-    those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``).
+    JSON is therefore decoded, redacted (``redact``), and written again compactly (``COMPACT_JSON``); it and its fence
+    lines are then left as they are, since the text replacement below would also replace a number or the fence's info
+    string that happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the
+    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``).
+
+    What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
+    passes ``limit`` characters, so a small deeply nested block never becomes a large string, and the redacted text is
+    cut where it would pass ``limit``, with ``TRANSCRIPT_CUT`` saying so.
+
+    Args:
+        text: The output stream.
+        secrets: The values to redact.
+        limit: The most characters of redacted output that are kept.
 
     Returns:
         The text, with no secret left in it as written or as any JSON string in it decodes.
     """
-    pieces: list[str] = []
+    stored = _CappedText(limit)
     last = 0
     for block in RESULT_BLOCK_RE.finditer(text):
         try:
             value = json.loads(block.group(1))
+            written = capped_json(redact(value, secrets), limit)
         except (ValueError, RecursionError):
             continue  # not JSON: its string literals are redacted one by one with the prose
-        pieces += [
+        if not stored.add(
             _redacted_prose(text[last : block.start()], secrets),
             text[block.start() : block.start(1)],
-            json.dumps(redact(value, secrets), indent=2) + "\n",
+            None if written is None else written + "\n",
             text[block.end(1) : block.end()],
-        ]
+        ):
+            return stored.text()
         last = block.end()
-    pieces.append(_redacted_prose(text[last:], secrets))
+    stored.add(_redacted_prose(text[last:], secrets))
+    return stored.text()
+
+
+def capped_json(value: JsonValue, limit: int) -> str | None:
+    """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters."""
+    pieces: list[str] = []
+    size = 0
+    for piece in COMPACT_JSON.iterencode(value):
+        size += len(piece)
+        if size > limit:
+            return None
+        pieces.append(piece)
     return "".join(pieces)
+
+
+class _CappedText:
+    """Text put together from pieces up to a number of characters, cut with ``TRANSCRIPT_CUT`` where it passes it."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.pieces: list[str] = []
+        self.size = 0
+
+    def add(self, *pieces: str | None) -> bool:
+        """Append pieces in order; ``None`` stands for one that is already known to pass the limit.
+
+        Returns:
+            Whether every piece fits; when one does not, the part of it that fits and the cut note end the text.
+        """
+        for piece in pieces:
+            if piece is None or self.size + len(piece) > self.limit:
+                kept = "" if piece is None else piece[: self.limit - self.size]
+                self.pieces += [kept, TRANSCRIPT_CUT.format(limit=self.limit)]
+                return False
+            self.pieces.append(piece)
+            self.size += len(piece)
+        return True
+
+    def text(self) -> str:
+        """Return the text put together so far."""
+        return "".join(self.pieces)
 
 
 def _redacted_prose(text: str, secrets: Sequence[str]) -> str:

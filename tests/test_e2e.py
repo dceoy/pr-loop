@@ -25,7 +25,7 @@ from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from result import JsonObject
+    from result import JsonObject, JsonValue
     from scenario import FixtureState
 
 pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox", "agent_without_sandbox")
@@ -994,6 +994,46 @@ class TestProxyAndJsonRedaction:
         assert json.loads("{" + after) == {"token": "[REDACTED]", "kept": "b&c"}
         assert spelling not in stored
         assert self.ESCAPED_WORD not in stored
+
+    def test_a_nested_result_is_stored_compactly_no_longer_than_it_was_read(self) -> None:
+        """A deeply nested Result of many short items is written again without indentation, so it does not grow."""
+        value: JsonValue = ["s"] * 2000
+        for _ in range(200):
+            value = [value]
+        block = json.dumps(value, separators=(",", ":"))
+        transcript = f"before\n```json pr-loop-result\n{block}\n```\nafter\n"
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"])
+        assert stored == transcript
+        assert json.loads(stored.split("\n")[2]) == value
+
+    def test_a_result_longer_than_the_limit_when_written_again_is_cut_unwritten(self) -> None:
+        """A block that would pass the limit is given up while it is written, and the cut is said where it happens.
+
+        The block holds a short secret that is redacted into a longer marker, so its stored form is longer than what
+        was read; the prose and fence before it are kept, and nothing of the block or after it is.
+        """
+        secrets = ["abcdefgh"]
+        block = json.dumps([[["abcdefgh"] * 40]] * 3, separators=(",", ":"))
+        transcript = f"before\n```json pr-loop-result\n{block}\n```\nafter abcdefgh\n"
+        limit = len(transcript)
+        stored = e2e.redact_transcript(transcript, secrets, limit=limit)
+        assert stored == "before\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=limit)
+        assert "abcdefgh" not in stored
+
+    def test_writing_a_result_stops_at_the_limit_without_building_the_whole_text(self) -> None:
+        """A value whose compact JSON is gigabytes long is given up after about ``limit`` characters of it."""
+        row: JsonValue = ["s"] * 1000
+        value: JsonValue = [row] * 1_000_000  # about 4 GB as JSON; one row is shared, so the value itself is small
+        assert e2e.capped_json(value, 10_000) is None
+        assert e2e.capped_json(row, 10_000) == json.dumps(row, separators=(",", ":"))
+
+    def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
+        """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""
+        transcript = '```json pr-loop-result\n{"a": 1}\n```\n' + "x" * 100
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=60)
+        kept = '```json pr-loop-result\n{"a":1}\n```\n'
+        assert stored == kept + "x" * (60 - len(kept)) + e2e.TRANSCRIPT_CUT.format(limit=60)
+        assert result_block(stored) == {"a": 1}
 
     def test_a_transcript_without_secrets_in_its_json_is_stored_as_written(self) -> None:
         """Only a JSON string that decodes to a secret is rewritten; other literals and a valid Result keep their text.
