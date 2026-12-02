@@ -725,13 +725,15 @@ def url_credentials(value: str) -> set[str]:
 
     Returns:
         The URL, its user information, and its password, each as written and decoded; empty without user information.
+        The decoded URL is listed whole as well, so it is replaced even where its user information alone is too short
+        to be (``MIN_SECRET_LENGTH``).
     """
     match = URL_USERINFO_RE.match(value)
     if not match or not match.group(1):
         return set()
     userinfo = match.group(1)
     password = userinfo.partition(":")[2]
-    return {value, *(form for part in (userinfo, password) if part for form in (part, unquote(part)))}
+    return {form for part in (value, userinfo, password) if part for form in (part, unquote(part))}
 
 
 def json_forms(value: str) -> set[str]:

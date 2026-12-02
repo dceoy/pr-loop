@@ -688,10 +688,18 @@ class TestProxyAndJsonRedaction:
             ),
             (
                 "user:pa%40ss@proxy:8080",
-                {"user:pa%40ss@proxy:8080", "user:pa%40ss", "user:pa@ss", "pa%40ss", "pa@ss"},
+                {
+                    "user:pa%40ss@proxy:8080",
+                    "user:pa@ss@proxy:8080",
+                    "user:pa%40ss",
+                    "user:pa@ss",
+                    "pa%40ss",
+                    "pa@ss",
+                },
             ),
+            ("http://u:p%2F@proxy", {"http://u:p%2F@proxy", "http://u:p/@proxy", "u:p%2F", "u:p/", "p%2F", "p/"}),
         ],
-        ids=["no-user-info", "empty-user-info", "at-in-path", "user-only", "no-scheme"],
+        ids=["no-user-info", "empty-user-info", "at-in-path", "user-only", "no-scheme", "short-user-info"],
     )
     def test_url_credentials_are_the_url_its_user_information_and_its_password(
         self, value: str, expected: set[str]
@@ -737,6 +745,35 @@ class TestProxyAndJsonRedaction:
         ])
         leaks = (self.URL, f"proxy-user:{encoded}", encoded, self.PROXY_WORD, json.dumps(self.PROXY_WORD)[1:-1])
         assert not [leak for leak in leaks for text in (*stored.values(), json.dumps(report)) if leak in text]
+
+    @pytest.mark.parametrize("save", [False, True], ids=["report-only", "transcripts"])
+    def test_the_decoded_url_of_a_short_user_information_is_redacted_whole(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, save: bool
+    ) -> None:
+        """``u:p%2F`` and ``u:p/`` are too short to replace, but neither the URL nor its decoded spelling survives.
+
+        The agent's Result and its diagnostics both show the percent-decoded URL, which holds the user information.
+        """
+        for name in e2e.PROXY_VARS:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HTTPS_PROXY", "http://u:p%2F@proxy.internal:3128")
+        decoded = "http://u:p/@proxy.internal:3128"
+
+        def leaking(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, outstanding=[f"proxy {decoded} refused"]))
+
+        fake.agent = leaking
+        fake.agent_stderr = f"CONNECT {decoded} failed"
+        report = e2e.run_scenario(load_all(["stale-head"])[0], run_args(tmp_path, save_transcripts=save), TOKENS, "r7")
+        assert report["result"]["outstanding"] == ["proxy [REDACTED] refused"]
+        stored = {path.name: path.read_text(encoding="utf-8") for path in (tmp_path / "stale-head").iterdir()}
+        assert json.loads(stored["report.json"])["result"]["outstanding"] == ["proxy [REDACTED] refused"]
+        if save:
+            assert result_block(stored["agent-output.txt"])["outstanding"] == ["proxy [REDACTED] refused"]
+            assert stored["agent-stderr.txt"] == "CONNECT [REDACTED] failed"
+        assert len(stored) == 2 + 2 * save
+        assert not [text for text in (*stored.values(), json.dumps(report)) if "u:p/@" in text or "u:p%2F@" in text]
 
     def test_a_passed_value_with_a_quote_and_a_backslash_is_redacted_in_the_transcript_and_the_report(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
