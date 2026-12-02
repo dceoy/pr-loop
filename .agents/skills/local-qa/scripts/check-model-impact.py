@@ -125,7 +125,7 @@ BLOCK_ELEMENTS = frozenset(
     )
 )
 P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset(
-    "address article aside center dir fieldset figcaption figure footer form header main menu nav table".split()
+    "address article aside center dir fieldset figcaption figure footer form header hgroup main menu nav table".split()
 )
 # Elements without content (no closing tag), which are never left open.
 VOID_ELEMENTS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
@@ -2237,6 +2237,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'pre closed by the end tag of a removed ancestor, duplicate declaration',
         'Model-Impact: updated -- a ↔ b\n\n<article><pre>example</article>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'pre closed by the end tag of a removed hgroup ancestor, declaration after it',
+        '<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'pre closed by the end tag of a removed hgroup ancestor, duplicate declaration',
+        'Model-Impact: updated -- step \u2194 action\n\n<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n',
         1,
     ),
     (
