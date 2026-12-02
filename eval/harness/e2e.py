@@ -123,15 +123,18 @@ TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit
 # Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
 UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
 # Stands between the fences of a Result block that decodes but whose compact JSON spells a secret across its tokens (or
-# across a fence line), so that no string of it can be redacted on its own.
+# across a fence line), so that no string of it can be redacted on its own, or that holds a number standard JSON cannot
+# write as it decodes (``1e400`` decodes to an infinite float, which would be written as ``Infinity``).
 UNWRITABLE_RESULT = (
-    "[pr-loop-e2e: this Result block is omitted; it cannot be written again without spelling a secret]\n"
+    "[pr-loop-e2e: this Result block is omitted; written again, it would spell a secret or not be standard JSON]\n"
 )
 # What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
 # within one token (``_spelled_across``).
 JSON_STRUCTURE = frozenset('"{}[],:')
 # Writes each scalar and each chunk of a string of a redacted Result block as compactly as JSON allows (capped_json).
-COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
+# A float that is not finite (from a number too large for one, such as ``1e400``) is refused with ValueError, as
+# standard JSON has no spelling for it.
+COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
 # Characters of a rewritten Result block that are joined into one string at a time (``capped_json``), so its many short
 # pieces are not each kept as a string object until the end, on any supported Python.
 JSON_BLOCK = 1 << 12
@@ -897,10 +900,10 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
     ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it). A block that
     decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
-    and one whose rewritten text spells a secret across its tokens or its fence lines (``_spelled_across``) as
-    ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
-    JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
-    JSON.
+    and one whose rewritten text spells a secret across its tokens or its fence lines (``_spelled_across``), or that
+    holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as ``UNWRITABLE_RESULT``,
+    the note with its line end and closing fence whole or not at all, like a body; it is valid JSON, so redacting it as
+    prose would replace a number that equals a secret and leave text that no longer reads as JSON.
 
     Args:
         text: The output stream.
@@ -927,6 +930,8 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
             written = capped_json(redact(value, secrets), room, secrets)
         except RecursionError:
             written, note = None, UNREDACTABLE_RESULT
+        except ValueError:  # a number that standard JSON cannot write as it decodes (``COMPACT_JSON``)
+            written, note = None, UNWRITABLE_RESULT
         else:
             spelled = written is not None and _spelled_across(opening, written, "\n" + closing, secrets)
             note = UNWRITABLE_RESULT if spelled else None
@@ -976,6 +981,9 @@ def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> st
     ``[REDACTED]``: a string that decodes to no secret can still be spelled as one by its escapes (a line feed written
     as ``\n`` spells a secret that holds a backslash and an ``n``) or by its quotes (a secret ``"DemoSet42"``), and
     replacing the secret in the text would leave JSON that no longer decodes.
+
+    A float that is not finite, which standard JSON cannot spell, is refused as ``COMPACT_JSON`` refuses it (with
+    ``ValueError``).
 
     It is otherwise the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
     ``JSON_STRING_CHUNK`` characters at a time and, unless it spells a secret, given up once its escaped text passes

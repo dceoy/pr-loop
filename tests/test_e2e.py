@@ -1124,6 +1124,18 @@ class TestProxyAndJsonRedaction:
         assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
         assert known not in stored
 
+    @pytest.mark.parametrize("body", ['{"extra":1e400}', '{"extra":[-1e400]}', '{"extra":NaN}'])
+    def test_a_result_with_a_number_standard_json_cannot_write_again_is_left_out_with_a_note(self, body: str) -> None:
+        """A number too large for a float decodes to an infinite one; the block is not stored with ``Infinity``.
+
+        ``1e400`` is valid JSON, but a reader decodes it to an infinite float, which no standard JSON spells; written
+        again, it would be ``Infinity``, which a standard JSON reader refuses. The body is stored as the note, as it is
+        for the ``NaN`` that Python's reader also accepts.
+        """
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{body}\n```\n", ["unrelated-secret"])
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        assert "Infinity" not in stored
+
     @pytest.mark.parametrize("where", ["value", "key"])
     def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
         """A string longer than what is left of the limit is not escaped whole before its length is known.
