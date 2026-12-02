@@ -233,6 +233,55 @@ class TestProbe:
         with pytest.raises(ImportError, match="has no file or package directory in the tree"):
             probe.load(str(tree), "e2e_probe_pkg.inner")
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "from . import other\nsys.modules[__name__ + '.inner'] = other\n",
+            (
+                "fake = types.ModuleType(__name__ + '.inner')\n"
+                "where = __path__[0] + '/other.py'\n"
+                "fake.__spec__ = importlib.util.spec_from_file_location(__name__ + '.inner', where)\n"
+                "sys.modules[__name__ + '.inner'] = fake\n"
+            ),
+            (
+                "fake = types.ModuleType(__name__ + '.inner')\n"
+                "where = __path__[0] + '/missing.py'\n"
+                "fake.__spec__ = importlib.util.spec_from_file_location(__name__ + '.inner', where)\n"
+                "sys.modules[__name__ + '.inner'] = fake\n"
+            ),
+            (
+                "inner = importlib.machinery.PathFinder.find_spec(__name__ + '.inner', __path__)\n"
+                "os.remove(inner.origin)\n"
+                "fake = types.ModuleType(__name__ + '.inner')\n"
+                "fake.__spec__ = inner\n"
+                "sys.modules[__name__ + '.inner'] = fake\n"
+            ),
+        ],
+        ids=["another-module-of-the-tree", "the-name-at-another-file", "a-file-that-does-not-exist", "a-removed-file"],
+    )
+    def test_a_submodule_in_sys_modules_must_be_the_one_its_name_finds_in_the_tree(self, tree: Path, body: str) -> None:
+        """A module under the requested name is reused only with that name, at the real file the lookup found."""
+        (tree / "e2e_probe_pkg").mkdir()
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text(
+            f"import importlib.machinery\nimport importlib.util\nimport os\nimport sys\nimport types\n\n{body}",
+            encoding="utf-8",
+        )
+        (tree / "e2e_probe_pkg" / "inner.py").write_text("def answer():\n    return 1\n", encoding="utf-8")
+        (tree / "e2e_probe_pkg" / "other.py").write_text("def answer():\n    return 2\n", encoding="utf-8")
+        with pytest.raises(ImportError, match=r"e2e_probe_pkg\.inner in sys\.modules .* is not the module of the tree"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+
+    def test_a_submodule_the_package_writes_while_it_runs_is_not_in_the_tree(self, tree: Path) -> None:
+        """Only what the lookup found before the package's code ran counts: a module the code adds later does not."""
+        (tree / "e2e_probe_pkg").mkdir()
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text(
+            "import pathlib\n\n(pathlib.Path(__path__[0]) / 'inner.py').write_text('def answer():\\n    return 3\\n')\n"
+            "from . import inner\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ImportError, match="is not the module of the tree"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+
     def test_an_exception_reports_nothing(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
     ) -> None:
