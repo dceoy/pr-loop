@@ -721,6 +721,7 @@ def _validate_head_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
         items = cast("list[object]", cases) if isinstance(cases, list) else []
         valid = (
             REQUIRED_HEAD_CHECK_FIELDS <= set(check) <= HEAD_CHECK_FIELDS
+            and isinstance(check.get("pr"), str)
             and check.get("pr") in scope.aliases
             and isinstance(module, str)
             and _MODULE_RE.fullmatch(module) is not None

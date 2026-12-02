@@ -375,6 +375,8 @@ class TestValidate:
         "check",
         [
             {"pr": "ghost", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": [], "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": {"pr": 1}, "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
             {"pr": "pr", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
             {"pr": "pr", "module": "../calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
             {"pr": "pr", "module": "calc.", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
