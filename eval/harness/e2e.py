@@ -932,11 +932,11 @@ def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> st
     holds a backslash and an ``n``), and replacing the secret in the text would leave JSON that no longer decodes.
 
     It is otherwise the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
-    ``JSON_STRING_CHUNK`` characters at a time and given up once its escaped text passes what is left of ``limit``, so
-    one long string is never escaped whole before its length is known, and the pieces are joined into a string every
-    ``JSON_BLOCK`` characters, so a value of many short items holds about as much memory as its text, not one string
-    object per piece until the end. (An ``io.StringIO`` does not do this on every supported Python: before 3.12, one
-    written only at its end keeps each piece as a string until it holds 100,000 of them.)
+    ``JSON_STRING_CHUNK`` characters at a time and, unless it spells a secret, given up once its escaped text passes
+    what is left of ``limit``, so one long string is never escaped whole into memory, and the pieces are joined into a
+    string every ``JSON_BLOCK`` characters, so a value of many short items holds about as much memory as its text, not
+    one string object per piece until the end. (An ``io.StringIO`` does not do this on every supported Python: before
+    3.12, one written only at its end keeps each piece as a string until it holds 100,000 of them.)
     """
     writer = _CappedJson(limit, secrets)
     try:
@@ -956,6 +956,8 @@ class _CappedJson:
     def __init__(self, limit: int, secrets: Sequence[str]) -> None:
         self.limit = limit
         self.secrets = secrets
+        # The most characters of one escaped chunk that a secret can share with the next: one fewer than the longest.
+        self.overlap = max((len(secret) for secret in secrets), default=1) - 1
         self.size = 0
         self.blocks: list[str] = []
         self.pending: list[str] = []
@@ -983,22 +985,34 @@ class _CappedJson:
             self.write(COMPACT_JSON.encode(value))
 
     def string(self, text: str) -> None:
-        """Write a string literal, escaped a chunk at a time while what is escaped so far fits.
+        """Write a string literal, escaped a chunk at a time and kept only while what is escaped so far fits.
 
         JSON escapes each character on its own, so the chunks escape to the literal of the whole string. A literal that
-        spells a secret is written as the literal of ``REDACTED`` instead.
+        spells a secret is written as the literal of ``REDACTED`` instead, and that is the literal that has to fit: one
+        that would not fit is still escaped to its end, keeping only the last characters of each chunk that a secret
+        spanning two chunks needs (``overlap``), and is given up only when it spells no secret.
+
+        Raises:
+            _JsonTooLongError: When the literal that would be written does not fit.
         """
-        parts: list[str] = []
+        parts: list[str] | None = []
         size = 2  # the quotes
+        tail = ""
         for start in range(0, len(text), JSON_STRING_CHUNK):
             part = COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
+            window = tail + part
+            if any(secret in window for secret in self.secrets):
+                self.write(COMPACT_JSON.encode(REDACTED))
+                return
+            tail = window[max(0, len(window) - self.overlap) :]
             size += len(part)
-            self.fit(size)
-            parts.append(part)
-        literal = "".join(parts)
-        if any(secret in literal for secret in self.secrets):
-            literal = COMPACT_JSON.encode(REDACTED)[1:-1]
-        self.write(f'"{literal}"')
+            if parts is not None and self.size + size > self.limit:
+                parts = None  # too long unless it is redacted: only looked through from here on
+            if parts is not None:
+                parts.append(part)
+        if parts is None:
+            raise _JsonTooLongError
+        self.write('"' + "".join(parts) + '"')
 
     def fit(self, size: int) -> None:
         """Require that ``size`` more characters fit.

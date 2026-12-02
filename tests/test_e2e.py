@@ -1067,6 +1067,25 @@ class TestProxyAndJsonRedaction:
         assert known not in stored
 
     @pytest.mark.parametrize("where", ["value", "key"])
+    @pytest.mark.parametrize("offset", [0, e2e.JSON_STRING_CHUNK - 4], ids=["first-chunk", "across-chunks"])
+    def test_a_long_string_redacted_within_the_limit_is_stored(self, where: str, offset: int) -> None:
+        r"""Whether a string fits is decided by the literal that is written, after redaction.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; the string holds ``Demo``, a line feed, ``Set42``,
+        and 1,000 ``x`` (after ``offset`` of them, which puts the escaped secret across two escaped chunks), so it is
+        written as ``"[REDACTED]"``. With the limit set to exactly what is stored without one, it is stored the same.
+        """
+        known = "Demo\\nSet42"
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {known})
+        text = "x" * offset + "Demo\nSet42" + "x" * 1000
+        block = json.dumps([text] if where == "value" else {text: 1})
+        transcript = f"```json pr-loop-result\n{block}\n```\n"
+        stored = e2e.redact_transcript(transcript, secrets)
+        assert result_block(stored) == (["[REDACTED]"] if where == "value" else {"[REDACTED]": 1})
+        assert e2e.redact_transcript(transcript, secrets, limit=len(stored)) == stored
+        assert known not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
     def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
         """A string longer than what is left of the limit is not escaped whole before its length is known.
 
