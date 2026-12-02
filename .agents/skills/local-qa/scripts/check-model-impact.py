@@ -900,7 +900,7 @@ def paragraph_lines(
         i = resume.resume
         hidden[:i] = b"\1" * i
         if resume.link is not None:
-            openers.append([resume.link, False, True])
+            openers.append([resume.link, False, True, None])
         if resume.code:
             # The text resumes inside a code span, which it still is.
             in_code[i : resume.code[1]] = b"\1" * (resume.code[1] - i)
@@ -916,7 +916,10 @@ def paragraph_lines(
             i += 2
         elif text[i] == "[" or text.startswith("![", i):
             image = text[i] == "!"
-            openers.append([i, image, True])
+            # An image's label is an attribute, so its tags must not change
+            # the raw code state: keep that state to restore it.
+            saved = (raw.stack[:], raw.open_code, code_start, bytes(in_code[i:])) if image else None
+            openers.append([i, image, True, saved])
             i += 2 if image else 1
         elif text[i] == "]":
             # A link's destination, title and reference label are attributes,
@@ -933,8 +936,13 @@ def paragraph_lines(
             if tail is None:
                 i += 1
                 continue
-            start, image, _ = opener
+            start, image, _, saved = opener
             if image:
+                assert saved is not None
+                raw.stack[:] = saved[0]
+                raw.open_code = saved[1]
+                code_start = saved[2]
+                in_code[start:] = saved[3]
                 hidden[start:tail] = b"\1" * (tail - start)
                 breaks.difference_update(range(start, tail))
                 for k in range(start, tail):
@@ -1680,6 +1688,22 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid with an attribute left open at the end", 'Model-Impact: none -- typo\n\n<div title="x\n', 0),
     ("valid after an unquoted tag left open at a block end", "<div title=x\n\nModel-Impact: none -- typo\n", 0),
     ("pre HTML block across a blank line only", "<pre>\n\nModel-Impact: none -- typo\n</pre>\n", 1),
+    ("valid after an image alt with a code tag", "Summary ![a<code>](diagram.png)\nModel-Impact: none -- typo\n", 0),
+    (
+        "duplicate after an image alt with a code tag",
+        "Model-Impact: updated -- step \u2194 action\n\nSummary ![a<code>](diagram.png)\nModel-Impact: none -- typo\n",
+        1,
+    ),
+    (
+        "valid beside an image alt that is a placeholder",
+        "Model-Impact: none -- typo ![<concrete reason the other side is unaffected>](diagram.png)\n",
+        0,
+    ),
+    (
+        "duplicate beside an image alt that is a placeholder",
+        "Model-Impact: updated -- step \u2194 action\n\nModel-Impact: none -- typo ![<concrete reason the other side is unaffected>](diagram.png)\n",
+        1,
+    ),
     ("inline raw code in a paragraph only", "<code>Model-Impact: none -- typo</code>\n", 1),
     ("valid after inline raw code closes", "Summary <code>x\n</code>\nModel-Impact: none -- typo\n", 0),
     # A filtered closing tag is text too, so the declaration after it is not
