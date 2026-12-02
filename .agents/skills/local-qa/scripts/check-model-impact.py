@@ -970,6 +970,7 @@ def paragraph_lines(
     in_code = bytearray(len(text))  # past the opener of a code span or raw code
     breaks: set[int] = set()  # the ends of removed tags that end a line (breaks_line)
     holes: dict[int, str] = {}  # the placeholders removed as tags, by offset
+    subs: dict[int, str] = {}  # the text a character reference in a link label displays
     # The "[" and "![" that may open a link or image, as in CommonMark's
     # delimiter stack: [start, image, active]. Once a link forms, the "["
     # before it are inactive (a link cannot contain a link).
@@ -1038,6 +1039,11 @@ def paragraph_lines(
                     holes.pop(k, None)
             else:
                 hidden[start] = 1
+                skip = bytearray(a | b for a, b in zip(hidden, in_code))
+                label_hide, label_subs = label_display(text, start + 1, i, skip)
+                for k in label_hide:
+                    hidden[k] = 1
+                subs.update(label_subs)
                 hidden[i:tail] = b"\1" * (tail - i)
                 for earlier in openers:
                     if not earlier[1]:
@@ -1112,6 +1118,11 @@ def paragraph_lines(
     for k, char in enumerate(text + "\n"):
         if k in holes:
             chars.append(f"{HOLE_OPEN}{holes[k]}{HOLE_CLOSE}")
+        if k in subs and not hidden[k]:
+            if first is None and not subs[k].isspace():
+                first = k
+            chars.append(subs[k])
+            continue
         if k < len(text) and hidden[k] and k not in breaks:
             continue
         if char != "\n" and k not in breaks:
@@ -1126,6 +1137,51 @@ def paragraph_lines(
             visible.append(("".join(chars), eligible))
         start, chars, first = k + 1, [], None
     return continuation, visible
+
+
+def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set[int], dict[int, str]]:
+    """The markup inside a link label text[start:end] that is not displayed.
+
+    Returns the offsets to hide (the "\\" of an escape, an emphasis mark, the
+    rest of a character reference) and the displayed text of each character
+    reference by its first offset. `skip` marks the offsets (a code span, a
+    tag) that stay as they are."""
+    hide: set[int] = set()
+    subs: dict[int, str] = {}
+    runs: list[tuple[int, str, int]] = []  # emphasis marks: (offset, mark, run length)
+    k = start
+    while k < end:
+        char = text[k]
+        if skip[k]:
+            k += 1
+        elif char == "\\" and k + 1 < end and text[k + 1] in ASCII_PUNCTUATION:
+            hide.add(k)
+            k += 2
+        elif char == "&" and (entity := ENTITY_RE.match(text, k)) and entity.end() <= end:
+            decoded = html.unescape(entity.group())
+            if decoded != entity.group():
+                subs[k] = decoded
+                hide.update(range(k + 1, entity.end()))
+                k = entity.end()
+            else:
+                k += 1
+        elif char in "*_~":
+            width = len(re.compile(re.escape(char) + "+").match(text, k).group())  # type: ignore[union-attr]
+            runs.append((k, char, width))
+            k += width
+        else:
+            k += 1
+    # A mark is emphasis markup when a run of the same mark and length follows
+    # (as in inline_chunks); the others are text.
+    for index, (offset, mark, width) in enumerate(runs):
+        if offset in hide or width > (2 if mark == "~" else 3):
+            continue
+        for later, (other, other_mark, other_width) in enumerate(runs[index + 1 :], index + 1):
+            if other_mark == mark and other_width == width and other not in hide:
+                hide.update(range(offset, offset + width))
+                hide.update(range(other, other + width))
+                break
+    return hide, subs
 
 
 def prose_lines(body: str) -> list[str]:
@@ -1915,6 +1971,32 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     # is text and so is the "(...)" after it. An image's label is its alt
     # attribute, not text.
     ('valid after a link nested in brackets', 'Summary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n', 0),
+    # A link label shows its text without emphasis marks, escapes or
+    # character references: the declaration inside it is displayed.
+    ("declaration in a bold inline link label only", "[**Model-Impact: none -- typo**](doc)\n", 0),
+    (
+        "duplicate of a declaration in a bold inline link label",
+        "Model-Impact: updated -- step ↔ action\n\n[**Model-Impact: none -- typo**](doc)\n",
+        1,
+    ),
+    ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
+    (
+        "duplicate of a declaration in an escaped hyphen in a link label",
+        "Model-Impact: updated -- step ↔ action\n\n[Model\\-Impact: none -- typo](doc)\n",
+        1,
+    ),
+    ("declaration in a character reference in a link label only", "[Model&#45;Impact: none -- typo](doc)\n", 0),
+    (
+        "duplicate of a declaration in a character reference in a link label",
+        "Model-Impact: updated -- step ↔ action\n\n[Model&#45;Impact: none -- typo](doc)\n",
+        1,
+    ),
+    ("declaration in a bold reference link label only", "[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n", 0),
+    (
+        "duplicate of a declaration in a bold reference link label",
+        "Model-Impact: updated -- step ↔ action\n\n[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n",
+        1,
+    ),
     (
         "duplicate after a link nested in brackets",
         'Model-Impact: updated -- step ↔ action\n\nSummary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n',
