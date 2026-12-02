@@ -633,6 +633,17 @@ def normalize_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def reference_link_end(text: str, label_start: int, close: int, labels: frozenset[str] | set[str]) -> int | None:
+    """Return the end of a reference link or image whose label is
+    text[label_start:close] (the "]" at `close`): a full "[label]", collapsed
+    "[]" or shortcut reference to a label defined in the body."""
+    ref = REFERENCE_BRACKET_RE.match(text, close + 1) if text.startswith("[", close + 1) else None
+    name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:close]
+    if normalize_label(name) in labels and (ref or not text.startswith("(", close + 1)):
+        return ref.end() if ref else close + 1
+    return None
+
+
 def inline_chunks(text: str, labels: frozenset[str] | set[str]) -> list[Chunk]:
     """Render a paragraph's inline markdown to the characters and tags of its HTML.
 
@@ -908,11 +919,17 @@ def paragraph_lines(
             openers.append([i, image, True])
             i += 2 if image else 1
         elif text[i] == "]":
-            # An inline link's destination and title are attributes, not
-            # text: neither a tag nor a line in them counts. The label of
-            # an image is its alt attribute, not text, either.
+            # A link's destination, title and reference label are attributes,
+            # not text, and the brackets around its label are markup: only
+            # the label's characters are displayed. The label of an image is
+            # its alt attribute, not text, either. A link is an inline one or
+            # a reference to a label defined in the body.
             opener = openers.pop() if openers else None
-            tail = inline_link_tail_end(text, i + 1) if opener and opener[2] else None
+            tail = None
+            if opener and opener[2]:
+                tail = inline_link_tail_end(text, i + 1)
+                if tail is None:
+                    tail = reference_link_end(text, opener[0] + (2 if opener[1] else 1), i, raw.labels)
             if tail is None:
                 i += 1
                 continue
@@ -920,8 +937,11 @@ def paragraph_lines(
             if image:
                 hidden[start:tail] = b"\1" * (tail - start)
                 breaks.difference_update(range(start, tail))
+                for k in range(start, tail):
+                    holes.pop(k, None)
             else:
-                hidden[i + 1 : tail] = b"\1" * (tail - i - 1)
+                hidden[start] = 1
+                hidden[i:tail] = b"\1" * (tail - i)
                 for earlier in openers:
                     if not earlier[1]:
                         earlier[2] = False
@@ -1838,6 +1858,13 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     ("valid after a reference with a non-ASCII path", "[guide]: docs/日本語　版 \"notes\"\nModel-Impact: none -- typo\n", 0),
     ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
+    ("declaration only in a reference image alt", "[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 1),
+    ("declaration in a reference image alt beside a valid one", "Model-Impact: updated -- step ↔ action\n\n[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 0),
+    ("declaration in a label with a reference link inside", '[guide]: g\n\nSummary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n', 0),
+    ("declaration beside a valid one in a label with a reference link inside", 'Model-Impact: updated -- step ↔ action\n\n[guide]: g\n\nSummary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n', 1),
+    ("declaration as ordinary link text", "[Model-Impact: none -- typo](doc)\n", 0),
+    ("declaration as link text beside a valid one", "Model-Impact: updated -- step ↔ action\n\n[Model-Impact: none -- typo](doc)\n", 1),
+    ("declaration as reference link text", "[guide]: g\n\n[Model-Impact: none -- typo][guide]\n", 0),
     (
         'open double-quoted value not closed by a link example in a code span',
         '<div title="unfinished\n\n`[guide](url)`\nModel-Impact: none -- typo\n',
