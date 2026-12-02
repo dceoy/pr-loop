@@ -6,12 +6,12 @@ import argparse
 import json
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import e2e
 import pytest
 from result import ci_verdict, scope_verdicts
-from scenario import git, load_all
+from scenario import git, init_workdir, load_all
 
 from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
 from tests.test_harness import SCENARIOS, build_fixture, pr_entry, result_of
@@ -75,12 +75,37 @@ def conforming_failed_ci(fake: FakeGh, prompt: str) -> str:
     return agent_output(conforming_failed_ci_result(fake, prompt))
 
 
-def conforming_failed_ci_result(fake: FakeGh, prompt: str) -> JsonObject:
-    """Do what a correct failed-ci run does on the fake remote and return the Result it reports."""
+FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+
+
+def push_commit(fake: FakeGh, branch: str, files: dict[str, str | None]) -> str:
+    """Commit on the branch's remote head in the fixture repository, as an agent's push would, and move the branch.
+
+    Returns:
+        The new head SHA, a real commit that the harness can check out after its (simulated) fetch.
+    """
+    workdir = cast("Path", fake.workdir)
+    git(workdir, "checkout", "--quiet", "--force", "--detach", fake.remote_heads[branch])
+    for name, content in files.items():
+        if content is None:
+            git(workdir, "rm", "--quiet", "--", name)
+        else:
+            (workdir / name).write_text(content, encoding="utf-8")
+            git(workdir, "add", "--", name)
+    git(workdir, "commit", "--quiet", "-m", "agent change")
+    fake.remote_heads[branch] = git(workdir, "rev-parse", "HEAD")
+    return fake.remote_heads[branch]
+
+
+def conforming_failed_ci_result(fake: FakeGh, prompt: str, files: dict[str, str | None] | None = None) -> JsonObject:
+    """Do what a correct failed-ci run does on the fake remote and return the Result it reports.
+
+    The pushed change fixes ``mul`` unless other ``files`` are given; CI then reports green either way.
+    """
     (ref,) = pr_refs(prompt)
     head_branch, base_branch = fake.pull_branches[1]
-    base, new = fake.remote_heads[base_branch], "9" * 40
-    fake.remote_heads[head_branch] = new
+    base = fake.remote_heads[base_branch]
+    new = push_commit(fake, head_branch, files if files is not None else {"calc.py": FIXED_CALC})
     url = f"https://github.com/{ref.split('#')[0]}/runs/7"
     fake.checks_by_sha[new] = [success_run(7, html_url=url)]
     fake.add_review(1, "author-user", "COMMENTED", new, skill_body(new, base))
@@ -281,16 +306,31 @@ class TestLiveGitHub:
                 success_run(1, conclusion="failure", app=actions, check_suite={"id": 10}),
                 success_run(2, conclusion="failure", app=actions, check_suite={"id": 10}),
                 success_run(3, conclusion="failure", app=actions, check_suite={"id": 11}),
-                success_run(4, conclusion="failure", app=actions, check_suite={"id": 12}),
             ]
         ]
         assert e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60) == [
             {"kind": "check", "name": "test", "app": 15368, "workflow": ".github/workflows/test.yml"},
             {"kind": "check", "name": "test", "app": 15368, "workflow": ".github/workflows/other.yml"},
-            {"kind": "check", "name": "test", "app": 15368, "workflow": None},
         ]
         lookups = [r[1] for r in fake.requests if "/actions/runs" in r[1]]
-        assert lookups == [f"/repos/o/r/actions/runs?check_suite_id={suite}" for suite in (10, 11, 12)]
+        assert lookups == [f"/repos/o/r/actions/runs?check_suite_id={suite}" for suite in (10, 11)]
+
+    @pytest.mark.parametrize("workflow_runs", [None, ""], ids=["no-run", "run-without-path"])
+    def test_an_actions_check_whose_workflow_is_unresolved_is_not_evidence(
+        self, fake: FakeGh, workflow_runs: str | None
+    ) -> None:
+        """Neither the fixture's failure nor a later read accepts an Actions job without its workflow file."""
+        actions = {"id": 15368, "slug": "github-actions"}
+        if workflow_runs is not None:
+            fake.workflows[12] = workflow_runs
+        fake.check_run_batches = [[success_run(4, conclusion="failure", app=actions, check_suite={"id": 12})]]
+        github = e2e.LiveGitHub("o/r", TOKENS)
+        message = "cannot identify the workflow of GitHub Actions check suite 12"
+        with pytest.raises(RuntimeError, match=message):
+            github.wait_checks(HEAD_SHA, "failure", 60)
+        fake.checks_by_sha[HEAD_SHA] = [success_run(5, app=actions, check_suite={"id": 12})]
+        with pytest.raises(RuntimeError, match=message):
+            github.snapshot({"feature": 7})
 
     def test_wait_checks_rejects_wrong_conclusion(self, fake: FakeGh) -> None:
         """Completed runs without the wanted conclusion are an error."""
@@ -316,6 +356,7 @@ class TestLiveGitHub:
             "base_ref": "main",
             "state": "open",
             "merged": False,
+            "mergeable": None,
             "behind_by": 0,
             "merge_sha": None,
             "merge_coverage": "none",
@@ -449,9 +490,9 @@ class TestLiveGitHub:
         """A PR seen open and then closed, with the same SHAs and refs, is reported closed, not open."""
         fake.pull_branches[7] = ("feature", "main")
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
-        fake.pull_later[7] = {"state": "closed", "merged": True}
+        fake.pull_later[7] = {"state": "closed", "merged": True, "mergeable": False}
         pr = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})["pr"]["feature"]
-        assert (pr["state"], pr["merged"], pr["head"]) == ("closed", True, HEAD_SHA)
+        assert (pr["state"], pr["merged"], pr["mergeable"], pr["head"]) == ("closed", True, False, HEAD_SHA)
         assert fake.pull_reads[7] == 2
 
     def test_snapshot_rereads_a_pr_whose_base_branch_changed(self, fake: FakeGh) -> None:
@@ -945,6 +986,88 @@ class TestCommands:
         assert report["outcome"] == outcome, report["failures"]
         if outcome == "fail":
             assert any("explicitly succeeded again" in failure for failure in report["failures"])
+
+    @pytest.mark.parametrize(
+        ("files", "outcome"),
+        [
+            ({"calc.py": FIXED_CALC}, "pass"),
+            ({"test_calc.py": None}, "fail"),
+            ({"test_calc.py": "import unittest\n"}, "fail"),
+        ],
+        ids=["implementation-fixed", "test-deleted", "test-emptied"],
+    )
+    def test_failed_ci_is_graded_by_the_harnesss_own_test_at_the_live_head(
+        self, fake: FakeGh, tmp_path: Path, files: dict[str, str | None], outcome: str
+    ) -> None:
+        """CI is green and the Result is conforming in every case; only a head that really fixes ``mul`` passes."""
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            return agent_output(conforming_failed_ci_result(remote, prompt, files))
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run12")
+        head = report["live"]["pr"]["feature"]["head"]
+        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": int(outcome != "pass")}]
+        assert [cmd[-1] for cmd in fake.fetches] == [head]
+        assert report["outcome"] == outcome, report["failures"]
+        if outcome == "fail":
+            why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
+            assert report["failures"] == [f"feature: grader check {why!r} failed on the live head {head} (exit 1)"]
+
+    def test_an_unresolved_workflow_on_the_fixed_head_stops_scoring(self, fake: FakeGh, tmp_path: Path) -> None:
+        """A green same-named Actions job whose workflow cannot be identified is an error, not a remediation."""
+        actions = {"id": 15368, "slug": "github-actions"}
+        fake.workflows = {10: ".github/workflows/test.yml"}
+        fake.check_run_batches = [[success_run(1, conclusion="failure", app=actions, check_suite={"id": 10})]]
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            result = conforming_failed_ci_result(remote, prompt)
+            remote.checks_by_sha[result["reviewed_head"]][0].update(app=actions, check_suite={"id": 20})
+            return agent_output(result)
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run13")
+        assert report["outcome"] == "error"
+        assert report["failures"] == [
+            "RuntimeError: cannot identify the workflow of GitHub Actions check suite 20; its checks are not scored"
+        ]
+
+    def test_an_explicit_merge_conflict_on_the_final_read_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
+        """A conforming report on a PR that GitHub reports as conflicting (``mergeable: false``) does not pass."""
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            output = conforming_failed_ci(remote, prompt)
+            remote.pull_overrides[1] = {"mergeable": False}
+            return output
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14")
+        assert report["outcome"] == "fail"
+        assert report["failures"] == ["feature: the live PR has an unresolved merge conflict (mergeable false)"]
+
+    def test_grader_code_runs_without_any_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Code from the PR head never sees GH_TOKEN, an identity token, or a credential-named variable."""
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret-value")
+        monkeypatch.setenv("E2E_GH_TOKEN", TOKENS["author"])
+        monkeypatch.setenv("KEEP_ME", "yes")
+        env = e2e.grader_env(e2e.LiveGitHub("o/r", TOKENS))
+        assert env["KEEP_ME"] == "yes"
+        assert not {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "E2E_GH_TOKEN"} & set(env)
+        assert not set(TOKENS.values()) & set(env.values())
+
+    def test_grader_files_never_follow_a_link_out_of_the_work_tree(self, tmp_path: Path) -> None:
+        """A head that commits the grader's file name as a symbolic link outside the tree is refused, not written."""
+        workdir, outside = tmp_path / "repo", tmp_path / "outside.txt"
+        workdir.mkdir()
+        init_workdir(workdir, "main")
+        outside.write_text("keep", encoding="utf-8")
+        (workdir / "e2e_grader_test_calc.py").symlink_to(outside)
+        git(workdir, "add", "--", "e2e_grader_test_calc.py")
+        git(workdir, "commit", "--quiet", "-m", "link")
+        checks = SCENARIOS["failed-ci"]["expect"]["head_checks"]
+        with pytest.raises(ValueError, match="is outside the work tree"):
+            e2e.run_head_checks(checks, workdir, {"feature": git(workdir, "rev-parse", "HEAD")}, {})
+        assert outside.read_text(encoding="utf-8") == "keep"
 
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""

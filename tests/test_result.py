@@ -272,6 +272,13 @@ class TestCompare:
             ("succeeded_on_targets", {"head": [GREEN]}, None, False),
             ("succeeded_on_targets", {}, [IDENT], False),
             ("succeeded_on_targets", None, [IDENT], False),
+            ("covers", [{**IDENT, "scope": "head"}], [IDENT], True),
+            ("covers", [{**IDENT, "workflow": ".github/workflows/other.yml"}], [IDENT], False),
+            ("covers", [IDENT], [IDENT, {**IDENT, "name": "lint"}], False),
+            ("covers", [], [IDENT], False),
+            ("covers", [IDENT], [], False),
+            ("covers", None, [IDENT], False),
+            ("covers", [IDENT], None, False),
         ],
     )
     def test_operators(self, op: str, actual: JsonValue, expected: JsonValue, *, outcome: bool) -> None:

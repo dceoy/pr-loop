@@ -45,6 +45,7 @@ from scenario import (
     DryRunGitHub,
     FixtureState,
     apply_fixture,
+    fixture_file,
     git,
     init_workdir,
     load_all,
@@ -251,20 +252,30 @@ class LiveGitHub:
         msg = f"checks on {commit} did not complete within {timeout_seconds}s"
         raise TimeoutError(msg)
 
+    def fetch(self, workdir: Path, shas: list[str]) -> None:
+        """Fetch commits by SHA from the target repository into a local repository."""
+        run_process(
+            ["git", *GIT_CREDENTIALS, "fetch", "--quiet", f"https://github.com/{self.repo}.git", *shas],
+            cwd=workdir,
+            env=self.env(),
+            capture=False,
+        )
+
     # Live state
     def check_runs(self, commit: str) -> list[JsonObject]:
         """Return the identity, status, conclusion, and URLs of every check run on a commit.
 
         The identity of a GitHub Actions job includes the path of its workflow file, looked up from the run's
         check suite, because the check suite ID differs on every SHA and two workflows can have a job of the
-        same name; checks of other apps have no workflow.
+        same name; checks of other apps have no workflow. An Actions job whose workflow cannot be identified
+        stops the read (``_workflow_path`` raises), so it never matches a job of another workflow.
 
         Returns:
             One summary object per run.
         """
         pages = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/check-runs?per_page=100")
         runs = [run for page in pages for run in page.get("check_runs", [])]
-        workflows: dict[object, str | None] = {}
+        workflows: dict[object, str] = {}
         summaries: list[JsonObject] = []
         for r in runs:
             app = cast("JsonObject", r.get("app") or {})
@@ -283,16 +294,26 @@ class LiveGitHub:
             })
         return summaries
 
-    def _workflow_path(self, suite: object, cache: dict[object, str | None]) -> str | None:
-        """Return the workflow file path of the Actions run behind a check suite, or ``None`` when there is none.
+    def _workflow_path(self, suite: object, cache: dict[object, str]) -> str:
+        """Return the workflow file path of the Actions run behind a check suite.
+
+        Without the path an Actions job could not be told apart from a same-named job of another workflow on
+        another SHA, so a check whose workflow cannot be identified is not evidence of anything.
 
         Returns:
             The ``path`` of the workflow run, such as ``.github/workflows/test.yml``.
+
+        Raises:
+            RuntimeError: If no workflow run with a path belongs to the check suite.
         """
         if suite not in cache:
             found = self.api("GET", f"/repos/{self.repo}/actions/runs?check_suite_id={suite}")
             runs = cast("list[JsonObject]", found.get("workflow_runs") or [])
-            cache[suite] = runs[0].get("path") if runs else None
+            path = runs[0].get("path") if runs else None
+            if not isinstance(path, str) or not path:
+                msg = f"cannot identify the workflow of GitHub Actions check suite {suite}; its checks are not scored"
+                raise RuntimeError(msg)
+            cache[suite] = path
         return cache[suite]
 
     def commit_statuses(self, commit: str) -> list[JsonObject]:
@@ -374,6 +395,7 @@ class LiveGitHub:
                 "base_ref": again["base"]["ref"],
                 "state": again["state"],
                 "merged": again.get("merged", False),
+                "mergeable": again.get("mergeable"),
                 "behind_by": compare["behind_by"],
                 "merge_sha": test_merge,
                 "merge_coverage": coverage,
@@ -676,6 +698,46 @@ def run_local_checks(scenario: JsonObject, workdir: Path, state: FixtureState) -
     return failures
 
 
+def grader_env(github: LiveGitHub) -> dict[str, str]:
+    """Return the environment for running code from a PR's head: no GitHub token and no credential-named variable.
+
+    Returns:
+        The agent's environment without ``GH_TOKEN`` or any variable whose name suggests a credential.
+    """
+    return {k: v for k, v in github.env().items() if k != "GH_TOKEN" and not SECRET_NAME_RE.search(k)}
+
+
+def run_head_checks(
+    checks: list[JsonObject], workdir: Path, heads: dict[str, str], env: dict[str, str]
+) -> list[JsonObject]:
+    """Run each grader-owned head check at its PR's live head, with the grader's files overlaid.
+
+    The commit is checked out clean, the check's files are written over whatever the PR contains (so deleting or
+    weakening the PR's own tests changes nothing), and the command runs there.
+
+    Args:
+        checks: The scenario's ``expect.head_checks``.
+        workdir: A repository that has the head commits.
+        heads: The live head SHA of each PR alias.
+        env: The environment of the command.
+
+    Returns:
+        One ``pr``, ``head``, and ``exit`` per check, in order.
+    """
+    results: list[JsonObject] = []
+    for check in checks:
+        head = heads[check["pr"]]
+        git(workdir, "checkout", "--quiet", "--force", "--detach", head)
+        git(workdir, "clean", "--quiet", "-ffdx")
+        for name, content in cast("dict[str, str]", check["files"]).items():
+            target = fixture_file(workdir, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        proc = run_process(check["command"], cwd=workdir, env=env, timeout=LOCAL_CHECK_TIMEOUT_SECONDS, check=False)
+        results.append({"pr": check["pr"], "head": head, "exit": proc.returncode})
+    return results
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     """Statically validate scenarios.
 
@@ -742,6 +804,15 @@ def _make_target(
     )
 
 
+def _grade_heads(scenario: JsonObject, github: LiveGitHub, workdir: Path, live: JsonObject) -> None:
+    """Fetch the live heads that grader checks run on, run them, and record the results as ``live.head_checks``."""
+    head_checks = cast("list[JsonObject]", scenario["expect"].get("head_checks", []))
+    if head_checks:
+        heads = {check["pr"]: live["pr"][check["pr"]]["head"] for check in head_checks}
+        github.fetch(workdir, sorted(set(heads.values())))
+        live["head_checks"] = run_head_checks(head_checks, workdir, heads, grader_env(github))
+
+
 def _execute(
     scenario: JsonObject,
     args: argparse.Namespace,
@@ -804,6 +875,7 @@ def _execute(
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
+    _grade_heads(scenario, target.github, fixture_dir, live)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
     result = parse_result(proc.stdout, targets)
     report["result"] = public_result(result)

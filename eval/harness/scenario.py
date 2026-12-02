@@ -11,7 +11,7 @@ import json
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, cast
 
 from result import OPS, JsonObject, JsonValue, resolve
@@ -39,7 +39,9 @@ REQUIRED_OP_FIELDS = {
     "wait_checks": {"pr", "commit", "conclusion"},
 }
 LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
-DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "targets", "change_requests"})
+DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "targets", "change_requests", "selected_runs"})
+# A grader-owned check run at a PR's live head after the agent finished: files overlaid, then a command.
+HEAD_CHECK_FIELDS = frozenset({"why", "pr", "files", "command"})
 # Op fields that the runtime passes through resolve(); files are resolved per file content.
 RESOLVED_FIELDS = {
     "commit": ("files", "message"),
@@ -75,11 +77,54 @@ def _text_list(value: object) -> bool:
     return bool(items) and all(_text(item) for item in items)
 
 
+def _relative_path(value: object) -> bool:
+    """Whether a file name is a normalized relative path inside a work tree, outside its ``.git`` directory.
+
+    Returns:
+        ``False`` for an absolute path, a ``..`` or ``.git`` component, or a name that is not in normal form.
+    """
+    if not _text(value):
+        return False
+    path = PurePosixPath(cast("str", value))
+    return (
+        bool(path.parts)
+        and not path.is_absolute()
+        and str(path) == value
+        and all(part != ".." and part.lower() != ".git" for part in path.parts)
+    )
+
+
 def _files(value: object) -> bool:
     if not isinstance(value, dict) or not value:
         return False
     files = cast("dict[object, object]", value)
-    return all(_text(name) and (content is None or isinstance(content, str)) for name, content in files.items())
+    return all(
+        _relative_path(name) and (content is None or isinstance(content, str)) for name, content in files.items()
+    )
+
+
+def fixture_file(workdir: Path, name: str) -> Path:
+    """Return where a fixture file is written, refusing any path that leaves the work tree.
+
+    ``validate`` already limits file names to normalized relative paths; this also resolves symbolic links, so a
+    directory link inside the work tree cannot redirect a write outside it or into its ``.git`` directory.
+
+    Args:
+        workdir: The scratch repository.
+        name: The file name from the scenario.
+
+    Returns:
+        The resolved path inside the work tree.
+
+    Raises:
+        ValueError: If the path is not a relative path inside the work tree, outside ``.git``.
+    """
+    root = workdir.resolve()
+    target = (root / name).resolve()
+    if not _relative_path(name) or not target.is_relative_to(root) or target.is_relative_to(root / ".git"):
+        msg = f"fixture file {name!r} is outside the work tree {root}"
+        raise ValueError(msg)
+    return target
 
 
 def _objects(value: object) -> bool:
@@ -254,11 +299,26 @@ class _Scope:
     pushed: set[str] = field(default_factory=set[str])
 
 
+def _define_record(where: str, name: str, scope: _Scope, *kinds: set[str]) -> list[str]:
+    """Define a recorded value once; a second op with the same name would overwrite it at run time.
+
+    The run-time value of a reused name would be that of the later op (an integer review ID, a list of checks)
+    while the scope keeps the earlier type, so every use checked against the earlier type would be wrong.
+
+    Returns:
+        A problem when the name is already recorded; otherwise the name is added to the scope and the given kinds.
+    """
+    if name in scope.records:
+        return [f"{where}: record {name!r} is already defined"]
+    scope.records.add(name)
+    for kind in kinds:
+        kind.add(name)
+    return []
+
+
 def _check_commit(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown branch {op['branch']!r}"] if op["branch"] not in scope.branches else []
-    scope.records.add(op["record"])
-    scope.shas.add(op["record"])
-    return problems
+    return problems + _define_record(where, op["record"], scope, scope.shas)
 
 
 def _check_branch(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
@@ -296,9 +356,7 @@ def _check_review(where: str, op: JsonObject, scope: _Scope, scenario: JsonObjec
     for index, comment in enumerate(cast("list[JsonObject]", op.get("comments", []))):
         problems.extend(_comment_problems(f"{where}: comments[{index}]", comment, scope))
     if "record" in op:
-        scope.records.add(op["record"])
-        scope.non_text.add(op["record"])
-        scope.integers.add(op["record"])
+        problems.extend(_define_record(where, op["record"], scope, scope.non_text, scope.integers))
     return problems
 
 
@@ -340,10 +398,10 @@ def _integer_ref(value: object, scope: _Scope) -> bool:
 
 
 def _check_wait_checks(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
+    problems = _check_pr_alias(where, op, scope)
     if "record" in op:
-        scope.records.add(op["record"])
-        scope.non_text.add(op["record"])
-    return _check_pr_alias(where, op, scope)
+        problems.extend(_define_record(where, op["record"], scope, scope.non_text))
+    return problems
 
 
 _OP_CHECKS: dict[str, Callable[[str, JsonObject, _Scope, JsonObject], list[str]]] = {
@@ -472,6 +530,34 @@ def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
     return problems
 
 
+def _validate_head_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
+    """Check ``expect.head_checks``: each names a created PR, grader files at work-tree paths, and a command.
+
+    Returns:
+        One problem per malformed head check.
+    """
+    checks = scenario["expect"].get("head_checks", [])
+    if not _objects(checks):
+        return ["expect.head_checks must be a list of objects"]
+    problems: list[str] = []
+    for index, check in enumerate(cast("list[JsonObject]", checks)):
+        files = check.get("files")
+        valid = (
+            set(check) <= HEAD_CHECK_FIELDS
+            and check.get("pr") in scope.aliases
+            and _files(files)
+            and all(isinstance(content, str) for content in cast("JsonObject", files).values())
+            and _text_list(check.get("command"))
+            and _string(check.get("why", ""))
+        )
+        if not valid:
+            problems.append(
+                f"expect.head_checks[{index}]: needs pr (a created PR alias), files (relative work-tree path to "
+                "text), a command list, and optionally why"
+            )
+    return problems
+
+
 def _validate_local_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
     checks = scenario.get("dry_run_checks", [])
     if not _objects(checks):
@@ -535,6 +621,7 @@ def validate(scenario: JsonObject) -> list[str]:
         problems.extend(_validate_op(index, op, scope, scenario))
     problems.extend(_validate_input(scenario, scope))
     problems.extend(_validate_expect(scenario, scope))
+    problems.extend(_validate_head_checks(scenario, scope))
     problems.extend(_validate_local_checks(scenario, scope))
     return problems
 
@@ -644,7 +731,7 @@ class _FixtureApplier:
             if content is None:
                 git(self.workdir, "rm", "--quiet", "--", name)
                 continue
-            target = self.workdir / name
+            target = fixture_file(self.workdir, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(resolve(content, ctx), encoding="utf-8")
             git(self.workdir, "add", "--", name)

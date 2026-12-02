@@ -70,6 +70,8 @@ class FakeGh:
         self.agent: Callable[[FakeGh, str], str] | None = None
         self.agent_env: dict[str, str] = {}
         self.pushes: list[list[str]] = []
+        self.fetches: list[list[str]] = []
+        self.workdir: Path | None = None  # the fixture repository the harness pushes from
         self.remote_heads: dict[str, str] = {}
         self.pull_branches: dict[int, tuple[str, str]] = {}
         self.pull_overrides: dict[int, JsonObject] = {}
@@ -108,6 +110,9 @@ class FakeGh:
             self.pushes.append(list(cmd))
             self._remember_push(list(cmd), cwd)
             return completed(cmd)
+        if cmd[0] == "git" and "fetch" in cmd:  # the commits a simulated agent pushes are made in the fixture repo
+            self.fetches.append(list(cmd))
+            return completed(cmd)
         if cmd[0] == "git" and "clone" in cmd:
             return completed(cmd)
         if cmd[0] == "agent-stub":
@@ -119,6 +124,7 @@ class FakeGh:
         )
 
     def _remember_push(self, cmd: list[str], cwd: Path | None) -> None:
+        self.workdir = cwd
         url = next((i for i, part in enumerate(cmd) if part.startswith("https://github.com/")), len(cmd))
         for refspec in cmd[url + 1 :]:
             proc = real_run_process(["git", "rev-parse", refspec], cwd=cwd, check=False)

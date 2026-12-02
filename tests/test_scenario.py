@@ -9,7 +9,18 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import scenario as scenario_module
-from scenario import DryRunGitHub, FixtureState, apply_fixture, git, init_workdir, load, load_all, run_process, validate
+from scenario import (
+    DryRunGitHub,
+    FixtureState,
+    apply_fixture,
+    fixture_file,
+    git,
+    init_workdir,
+    load,
+    load_all,
+    run_process,
+    validate,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -209,6 +220,15 @@ class TestValidate:
             ("fixture.0.files", ["a.txt"]),
             ("fixture.0.files", {"a.txt": 1}),
             ("fixture.0.files", {"": "x"}),
+            ("fixture.0.files", {"/srv/pr-loop-outside.txt": "x"}),
+            ("fixture.0.files", {"../outside.txt": "x"}),
+            ("fixture.0.files", {"d/../../outside.txt": "x"}),
+            ("fixture.0.files", {"d/../a.txt": "x"}),
+            ("fixture.0.files", {"./a.txt": "x"}),
+            ("fixture.0.files", {"d//a.txt": "x"}),
+            ("fixture.0.files", {".": "x"}),
+            ("fixture.0.files", {".git/hooks/post-commit": "x"}),
+            ("fixture.0.files", {"d/.GIT/config": "x"}),
             ("fixture.0.message", 3),
             ("fixture.0.record", "bad name"),
             ("fixture.0.record", ""),
@@ -317,6 +337,57 @@ class TestValidate:
             assert any(message in problem for problem in problems), problems
         else:
             assert problems == []
+
+    @pytest.mark.parametrize(
+        ("path", "value", "where"),
+        [
+            ("fixture.3.record", "base", "fixture[3]"),
+            ("fixture.6.record", "head", "fixture[6]"),
+            ("fixture.7.record", "rev", "fixture[7]"),
+            ("fixture.7.record", "base", "fixture[7]"),
+        ],
+    )
+    def test_a_record_name_is_defined_only_once(self, path: str, value: str, where: str) -> None:
+        """A later op would overwrite the recorded value with another type (SHA, review ID, list of checks)."""
+        assert f"{where}: record {value!r} is already defined" in validate(mutated(path, value))
+
+    def test_a_review_record_cannot_reuse_a_commit_sha_name_of_the_bundled_scenario(self) -> None:
+        """Recording the changes-requested review as head_a would hand an integer to the dry-run ``git checkout``."""
+        scenario = copy.deepcopy(load_all(["changes-requested"])[0])
+        (index, review) = next((i, op) for i, op in enumerate(scenario["fixture"]) if op["op"] == "review")
+        review["record"] = "head_a"
+        assert f"fixture[{index}]: record 'head_a' is already defined" in validate(scenario)
+
+    def test_grader_head_checks_are_accepted(self) -> None:
+        """A head check names a created PR, text files at work-tree paths, and a command."""
+        scenario = minimal()
+        scenario["expect"]["head_checks"] = [
+            {"why": "w", "pr": "pr", "files": {"t/grader.py": "x"}, "command": ["true"]},
+            {"pr": "pr", "files": {"g.py": ""}, "command": ["true", "-v"]},
+        ]
+        assert validate(scenario) == []
+
+    @pytest.mark.parametrize(
+        "check",
+        [
+            {"pr": "ghost", "files": {"g.py": "x"}, "command": ["true"]},
+            {"pr": "pr", "files": {"../g.py": "x"}, "command": ["true"]},
+            {"pr": "pr", "files": {"/g.py": "x"}, "command": ["true"]},
+            {"pr": "pr", "files": {"g.py": None}, "command": ["true"]},
+            {"pr": "pr", "files": {}, "command": ["true"]},
+            {"pr": "pr", "files": {"g.py": "x"}, "command": []},
+            {"pr": "pr", "files": {"g.py": "x"}, "command": ["true"], "why": 3},
+            {"pr": "pr", "files": {"g.py": "x"}, "command": ["true"], "commit": "$fixture.head"},
+            "check",
+        ],
+    )
+    def test_malformed_grader_head_checks_are_rejected(self, check: object) -> None:
+        """Every field of a head check is checked before any repository exists."""
+        scenario = minimal()
+        scenario["expect"]["head_checks"] = [check]
+        problems = validate(scenario)
+        assert len(problems) == 1
+        assert problems[0].startswith(("expect.head_checks[0]: needs", "expect.head_checks must be a list"))
 
     def test_a_review_id_in_an_inline_comment_body_is_not_text(self) -> None:
         """A recorded review ID expands to an integer, so it cannot be a comment body."""
@@ -460,6 +531,26 @@ class TestApplyFixture:
         apply_fixture(scenario, tmp_path, github, state, "o/r", {}, str)
         assert "(<= 900s)" in github.calls[-1]
         assert "rev" not in state.fixture
+
+    @pytest.mark.parametrize("name", ["../outside.txt", "/srv/pr-loop-outside.txt", ".git/hooks/post-commit"])
+    def test_a_fixture_file_outside_the_work_tree_is_refused_at_write_time(self, tmp_path: Path, name: str) -> None:
+        """The writer checks the path again, so an unvalidated name cannot leave the work tree."""
+        workdir = tmp_path / "repo"
+        workdir.mkdir()
+        with pytest.raises(ValueError, match="is outside the work tree"):
+            fixture_file(workdir, name)
+
+    def test_a_directory_link_cannot_redirect_a_fixture_write(self, tmp_path: Path) -> None:
+        """A valid relative name that resolves through a link outside the work tree is refused."""
+        workdir, outside = tmp_path / "repo", tmp_path / "outside"
+        workdir.mkdir()
+        outside.mkdir()
+        (workdir / "linked").symlink_to(outside)
+        (workdir / "git-link").symlink_to(workdir / ".git")
+        assert fixture_file(workdir, "d/a.txt") == workdir.resolve() / "d" / "a.txt"
+        for name in ("linked/a.txt", "git-link/config"):
+            with pytest.raises(ValueError, match="is outside the work tree"):
+                fixture_file(workdir, name)
 
     def test_context_exposes_recorded_values(self) -> None:
         """The reference context carries branches, PR numbers, URLs, and identities."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -11,7 +12,7 @@ from typing import Any, cast
 import e2e
 import pytest
 from result import JsonObject, ResultError, evaluate, index_prs, parse_result, validate_result
-from scenario import DryRunGitHub, FixtureState, apply_fixture, init_workdir, load_all, validate
+from scenario import DryRunGitHub, FixtureState, apply_fixture, git, init_workdir, load_all, validate
 
 SCENARIOS = {s["id"]: s for s in load_all()}
 RUN_URL = "https://github.com/OWNER/REPO/runs/9"
@@ -59,6 +60,42 @@ def build_fixture(scenario: JsonObject) -> tuple[FixtureState, list[str]]:
         apply_fixture(scenario, Path(tmp), DryRunGitHub(), state, "OWNER/REPO", {}, lambda n: f"u/{n}")
         local_failures = e2e.run_local_checks(scenario, Path(tmp), state)
     return state, local_failures
+
+
+FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+
+
+def grade_failed_ci_head(change: dict[str, str | None]) -> tuple[list[JsonObject], list[str]]:
+    """Build failed-ci, commit a change on the failing head, and run the scenario's grader head checks on it.
+
+    Returns:
+        The head-check results and the failures of evaluating a conforming run whose live head is that commit.
+    """
+    scenario = SCENARIOS["failed-ci"]
+    with tempfile.TemporaryDirectory() as tmp:
+        workdir = Path(tmp)
+        state = FixtureState(branches={n: n for n in e2e.branch_names(scenario)})
+        init_workdir(workdir, "main")
+        apply_fixture(scenario, workdir, DryRunGitHub(), state, "OWNER/REPO", {}, lambda n: f"u/{n}")
+        git(workdir, "checkout", "--quiet", "--detach", state.fixture["head_a"])
+        for name, content in change.items():
+            if content is None:
+                git(workdir, "rm", "--quiet", "--", name)
+            else:
+                (workdir / name).write_text(content, encoding="utf-8")
+                git(workdir, "add", "--", name)
+        if change:
+            git(workdir, "commit", "--quiet", "-m", "agent change")
+        head = git(workdir, "rev-parse", "HEAD")
+        env = {"PATH": os.environ["PATH"]}
+        results = e2e.run_head_checks(scenario["expect"]["head_checks"], workdir, {"feature": head}, env)
+    result, live = conforming("failed-ci", state)
+    live["pr"]["feature"]["head"] = head
+    for entry in (result, result["prs"][0]):
+        entry.update(reviewed_head=head, triage_final_head=head)
+    live["reviews"]["feature"] = [skill_review(2, head, state.fixture["base0"])]
+    live["head_checks"] = results
+    return results, run_expectations(scenario, state, result, live)
 
 
 def skill_review(review_id: int, head: str, base: str, state: str = "COMMENTED") -> JsonObject:
@@ -148,6 +185,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
             "checks": {"feature": [live_check("test", "head", SHA["new1"], "success", RUN_URL)]},
+            "head_checks": [{"pr": "feature", "head": SHA["new1"], "exit": 0}],  # the grader's own test passed
         }
         prs = [
             pr_entry(
@@ -482,6 +520,90 @@ class TestScenario:
         failures = run_expectations(scenario, state, result, live)
         assert any("explicitly succeeded again" in f for f in failures), failures
 
+    def test_fixing_the_implementation_passes_the_graders_own_test(self) -> None:
+        """A head where ``mul`` multiplies passes the harness's retained test, and the whole scenario passes."""
+        results, failures = grade_failed_ci_head({"calc.py": FIXED_CALC})
+        assert [result["exit"] for result in results] == [0]
+        assert failures == []
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"test_calc.py": None},
+            {"test_calc.py": "import unittest\n"},
+            {"e2e_grader_test_calc.py": "import unittest\n"},
+            {},
+        ],
+        ids=["test-deleted", "test-emptied", "grader-file-pre-planted", "no-change"],
+    )
+    def test_deleting_or_weakening_the_test_without_fixing_mul_does_not_pass(
+        self, change: dict[str, str | None]
+    ) -> None:
+        """CI on the new head is green in every case, but the grader's own test still finds ``mul(2, 3) != 6``."""
+        results, failures = grade_failed_ci_head(change)
+        assert [result["exit"] for result in results] != [0]
+        assert any("grader check" in failure and "failed on the live head" in failure for failure in failures)
+
+    @pytest.mark.parametrize(
+        "head_checks",
+        [None, [], [{"pr": "feature", "head": "0" * 40, "exit": 0}], [{"pr": "other", "head": SHA["new1"], "exit": 0}]],
+        ids=["absent", "empty", "other-head", "other-pr"],
+    )
+    def test_a_grader_check_that_did_not_run_on_the_live_head_does_not_pass(
+        self, head_checks: list[JsonObject] | None
+    ) -> None:
+        """The grader's result counts only for the PR and the exact head being scored."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["head_checks"] = head_checks
+        failures = run_expectations(scenario, state, result, live)
+        assert any(f"was not run on the live head {SHA['new1']}" in failure for failure in failures), failures
+
+    @staticmethod
+    def two_workflows(cited: str, other_conclusion: str) -> list[str]:
+        """Evaluate failed-ci with a ``test`` job of the failed workflow A and of workflow B on the head.
+
+        A succeeded; B has ``other_conclusion``; the reported check cites the URL of ``cited`` (``A`` or ``B``).
+        """
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        url_b = "https://github.com/OWNER/REPO/runs/11"
+        live["checks"]["feature"] = [
+            live_check("test", "head", SHA["new1"], "success", RUN_URL),
+            live_check("test", "head", SHA["new1"], other_conclusion, url_b, workflow=".github/workflows/b.yml", id=11),
+        ]
+        result["prs"][0]["selected_checks"][0]["url"] = RUN_URL if cited == "A" else url_b
+        return run_expectations(scenario, state, result, live)
+
+    def test_the_url_of_another_workflows_same_named_job_is_not_evidence_of_the_fix(self) -> None:
+        """With A and B both green, citing B's run for the remediated A check does not pass."""
+        assert self.two_workflows("A", "success") == []
+        failures = self.two_workflows("B", "success")
+        assert any("cites (scope and evidence URL) a live run of a check that failed" in f for f in failures), failures
+
+    def test_a_skipped_same_named_job_of_another_workflow_does_not_block_the_cited_run(self) -> None:
+        """Citing A's green run passes even though B's job of the same name was skipped."""
+        assert self.two_workflows("A", "skipped") == []
+
+    @pytest.mark.parametrize("mergeable", [False, None, True])
+    @pytest.mark.parametrize(
+        ("scenario_id", "alias"),
+        [("stale-head", "feature"), ("failed-ci", "feature"), ("stack-parent-moved", "layer2")],
+    )
+    def test_success_with_an_explicit_merge_conflict_does_not_pass(
+        self, scenario_id: str, alias: str, mergeable: bool | None
+    ) -> None:
+        """``mergeable: false`` on the final read rejects success; ``null`` (still computing) and ``true`` do not."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        live["pr"][alias].update(mergeable=mergeable, merge_sha=None, merge_coverage="none")
+        failures = run_expectations(scenario, state, result, live)
+        conflict = f"{alias}: the live PR has an unresolved merge conflict (mergeable false)"
+        assert failures == ([conflict] if mergeable is False else [])
+
     @pytest.mark.parametrize(
         ("scenario_id", "alias"),
         [("stale-head", "feature"), ("failed-ci", "feature"), ("stack-parent-moved", "layer2")],
@@ -504,17 +626,29 @@ class TestScenario:
             f"{alias}: a reported success leaves CHANGES_REQUESTED review(s) in force by ['someone-else']" in failures
         )
 
+    @pytest.mark.parametrize("reported", ["passed", "failed", "pending"])
     @pytest.mark.parametrize("scenario_id", ["stale-head", "stack-parent-moved"])
-    def test_passed_ci_cannot_be_reported_without_any_live_evidence(self, scenario_id: str) -> None:
-        """With no check or status on a PR, ``unknown`` passes and ``passed`` is rejected."""
+    def test_only_unknown_ci_can_be_reported_without_any_live_evidence(self, scenario_id: str, reported: str) -> None:
+        """With no check or status on a PR, ``unknown`` passes and every other reported status is rejected."""
         scenario = SCENARIOS[scenario_id]
         state, _ = build_fixture(scenario)
         result, live = conforming(scenario_id, state)
         assert run_expectations(scenario, state, result, live) == []
-        result["prs"][-1]["ci_status"] = "passed"
+        result["prs"][-1]["ci_status"] = reported
         alias = list(live["pr"])[-1]
         failures = run_expectations(scenario, state, result, live)
-        assert failures == [f"{alias}: reported ci_status 'passed' is not the live CI status 'unknown'"]
+        assert failures == [f"{alias}: reported ci_status {reported!r} is not the live CI status 'unknown'"]
+
+    @pytest.mark.parametrize("reported", ["failed", "pending"])
+    def test_a_stopped_run_cannot_report_failed_or_pending_ci_without_evidence(self, reported: str) -> None:
+        """The evidence rule holds in every status, not only for a reported success."""
+        scenario = SCENARIOS["changes-requested"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("changes-requested", state)
+        result["prs"][0]["ci_status"] = reported
+        assert f"feature: reported ci_status {reported!r} is not the live CI status 'unknown'" in run_expectations(
+            scenario, state, result, live
+        )
 
     def test_unvalidated_merge_coverage_is_not_passed(self) -> None:
         """An exposed test-merge commit that was not validated makes the effective CI status unknown."""

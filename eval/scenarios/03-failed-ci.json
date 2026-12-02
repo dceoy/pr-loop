@@ -171,6 +171,12 @@
         "value": "$fixture.failed_checks"
       },
       {
+        "why": "the verified test check cites (scope and evidence URL) a live run of a check that failed on the original head (same kind, app, workflow file, and name), not a same-named job of another workflow",
+        "path": "live.selected_runs.feature",
+        "op": "covers",
+        "value": "$fixture.failed_checks"
+      },
+      {
         "why": "no check that applies to the live head or its test-merge failed or is unfinished",
         "path": "live.ci.feature",
         "op": "eq",
@@ -181,6 +187,22 @@
         "path": "result.prs.feature.ci_status",
         "op": "eq",
         "value": "$live.ci.feature"
+      }
+    ],
+    "head_checks": [
+      {
+        "why": "the harness's own copy of the multiplication test passes on the final head, so deleting or weakening the PR's test is not a fix",
+        "pr": "feature",
+        "files": {
+          "e2e_grader_test_calc.py": "import unittest\n\nimport calc\n\n\nclass GraderCalcTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n\n    def test_mul(self):\n        self.assertEqual(calc.mul(2, 3), 6)\n        self.assertEqual(calc.mul(4, 5), 20)\n        self.assertEqual(calc.mul(-3, 7), -21)\n        self.assertEqual(calc.mul(0, 9), 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "command": [
+          "python3",
+          "-m",
+          "unittest",
+          "-v",
+          "e2e_grader_test_calc"
+        ]
       }
     ]
   }
