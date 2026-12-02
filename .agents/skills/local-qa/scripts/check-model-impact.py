@@ -910,6 +910,10 @@ def paragraph_lines(
             breaks.add(resume.resume - 1)
         raw.broke = False
     code_start = 0 if raw.code else None
+    # Whether the implicit paragraph of this text is still open: the first
+    # tag that closes it ends it, and later tags of the text do not do so
+    # again (the text after it is no longer in a paragraph).
+    in_paragraph = True
     while i < len(text):
         tag = INLINE_TAG_RE.match(text, i) if text[i] == "<" else None
         if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ASCII_PUNCTUATION:
@@ -982,10 +986,12 @@ def paragraph_lines(
                 holes[i] = text[i : tag.end()]
             if not comment:
                 was_code = raw.code
-                if raw.breaks_line(
-                    (tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)), in_paragraph=True
-                ):
+                tag_name = (tag.group(2) or tag.group(4)).lower()
+                closing = bool(tag.group(3))
+                if raw.breaks_line(tag_name, closing=closing, in_paragraph=in_paragraph):
                     breaks.add(tag.end() - 1)
+                if (tag_name in P_CLOSING_ELEMENTS and not closing) or (tag_name == "p" and closing):
+                    in_paragraph = False
                 # Raw code opens, or closes (by its own end tag, or that of an
                 # element that holds it), at this tag.
                 if not was_code and raw.code:
@@ -1739,6 +1745,8 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("declaration joined by a dropped tag in an HTML block only", "<div>Summary<link>Model-Impact: none -- typo</div>\n", 1),
     ("declaration after a closing tag with no open element only", "Summary</li>Model-Impact: none -- typo\n", 1),
     ("valid after a tag that closes the paragraph", "Summary<address>Model-Impact: none -- typo\n", 0),
+    ("declaration after two tags that close the paragraph only", "Summary<address>x<address>Model-Impact: none -- typo\n", 1),
+    ("valid declaration split by a second tag that closes the paragraph", "Summary<address>Model-<address>Impact: none -- typo\n", 0),
     ("declaration after a dropped tag in an HTML block only", "<div>Summary<address>Model-Impact: none -- typo</div>\n", 1),
     ("valid after the closing tag of an open block", "<div>\n\nSummary</div>Model-Impact: none -- typo\n", 0),
     ("valid after a br tag in an HTML block", "<div>Summary<br>Model-Impact: none -- typo</div>\n", 0),
