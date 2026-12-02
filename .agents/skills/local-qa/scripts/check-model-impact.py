@@ -1362,13 +1362,16 @@ def paragraph_lines(  # ruff: ignore[complex-structure, too-many-branches, too-m
     continuation: str | None = None
     visible: list[tuple[str, bool]] = []
     start, chars, first = 0, [], None
+    # A character reference in a label can decode to a marker character: show
+    # it as a character the text does not contain, as for the input ones.
+    decoded_marks = input_marker_map(text + HOLE_OPEN + HOLE_CLOSE)
     for k, char in enumerate(text + "\n"):
         if k in holes:
             chars.append(f"{HOLE_OPEN}{holes[k]}{HOLE_CLOSE}")
         if k in subs and not hidden[k]:
             if first is None and not subs[k].isspace():
                 first = k
-            chars.append(subs[k])
+            chars.append(subs[k].translate(decoded_marks))
             continue
         if k < len(text) and hidden[k] and k not in breaks:
             continue
@@ -2517,6 +2520,22 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "duplicate of a declaration after a valid angle email in an open attribute",
         ('Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\n<a@b.c>\nModel-Impact: none -- typo\n'),
         1,
+    ),
+    (
+        "no declaration after marker character references in a link label",
+        "[&#xE000;x&#xE001;Model-Impact: none -- typo](doc)\n",
+        1,
+    ),
+    (
+        "declaration beside marker character references in a link label",
+        "Model-Impact: updated -- step ↔ action\n\n[&#xE000;x&#xE001;Model-Impact: none -- typo](doc)\n",
+        0,
+    ),
+    ("declaration after a plain character reference in a link label", "[&#x41;Model-Impact: none -- typo](doc)\n", 1),
+    (
+        "declaration beside a character reference of a letter in a link label",
+        "Model-Impact: updated -- step ↔ action\n\n[&#x41;Model-Impact: none -- typo](doc)\n",
+        0,
     ),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
     (
