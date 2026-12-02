@@ -875,9 +875,11 @@ def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
     """Return the directories that the agent sandbox replaces with an empty, private ``tmpfs``.
 
     They are the system's temporary directory, the scenario's scratch directory (the fixture repository and its
-    ``.git``, which the harness runs git in after the agent), ``--out``, the runner's temporary directory, the
-    directory of each Actions control file, and the per-user runtime directory (session services). Directories that
-    do not exist are left out, and so is ``/``.
+    ``.git``, which the harness runs git in after the agent), ``--out``, the harness checkout (the scenarios with their
+    expectations, and the grader probe), the runner's temporary directory, the directory of each Actions control file,
+    and the per-user runtime directory (session services). The checkout is covered wherever it is, so one placed under
+    a directory that the agent sees (``/opt``, say, or a ``--agent-bind`` directory) is not shown either. Directories
+    that do not exist are left out, and so is ``/``.
 
     Args:
         scratch: The scenario's scratch directory.
@@ -886,7 +888,7 @@ def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
     Returns:
         The real directories, parents before the directories below them.
     """
-    candidates = [Path(tempfile.gettempdir()), scratch, out, SESSION_RUNTIME_DIR]
+    candidates = [Path(tempfile.gettempdir()), scratch, out, HARNESS_ROOT, SESSION_RUNTIME_DIR]
     candidates += [Path(os.environ["RUNNER_TEMP"])] if os.environ.get("RUNNER_TEMP") else []
     candidates += [Path(os.environ[name]).parent for name in ACTIONS_CONTROL_VARS if os.environ.get(name)]
     found = {path.resolve() for path in candidates if path.is_dir()}
@@ -924,12 +926,12 @@ def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
     The agent keeps the network (it talks to GitHub and its model) but sees only what it needs of the host's files: the
     system directories (``AGENT_SYSTEM_DIRS``, with the real file behind each of ``AGENT_LINKED_FILES``) and the
     directories the operator shares (``--agent-bind``), all read-only. The operator's home (with its credentials and
-    configuration), the harness checkout (the probe and the scenarios), ``/run`` and ``/var`` (with the sockets of host
-    services such as Docker and the system bus) are not in its root at all. Its clone, its home, and its temporary
-    directory are the only writable host directories. ``AgentArea.hidden`` (the system's temporary directory, the
-    fixture repository, ``--out``, the runner's temporary directory with the Actions control files, and the session
-    runtime directory) is covered by an empty ``tmpfs`` too, in case one of them lies inside a shared directory. New
-    PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes and their environment (which holds the
+    configuration), ``/run`` and ``/var`` (with the sockets of host services such as Docker and the system bus) are not
+    in its root at all. Its clone, its home, and its temporary directory are the only writable host directories.
+    ``AgentArea.hidden`` (the system's temporary directory, the fixture repository, ``--out``, the harness checkout
+    with the probe and the scenarios, the runner's temporary directory with the Actions control files, and the session
+    runtime directory) is covered by an empty ``tmpfs``, in case one of them lies inside a system or shared directory.
+    New PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes and their environment (which holds the
     reviewer and administration tokens) out of sight, ``no_new_privs`` makes ``sudo`` and other set-user-ID programs
     useless, and every process of the agent ends with the sandbox, so nothing it started keeps running while the
     harness grades the result.

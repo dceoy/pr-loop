@@ -579,7 +579,13 @@ class TestAgentSandbox:
     def test_hidden_directories_are_existing_real_directories_parents_first_never_the_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A control file at ``/`` or a missing runner directory hides nothing; a parent is mounted before its child."""
+        """A control file at ``/`` or a missing runner directory hides nothing; a parent is mounted before its child.
+
+        The harness checkout is always among them, wherever it lies.
+        """
+        checkout = tmp_path / "opt" / "pr-loop"
+        checkout.mkdir(parents=True)
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", checkout)
         monkeypatch.delenv("RUNNER_TEMP", raising=False)
         for name in e2e.ACTIONS_CONTROL_VARS:
             monkeypatch.delenv(name, raising=False)
@@ -590,7 +596,25 @@ class TestAgentSandbox:
         (tmp_path / "scratch").mkdir()
         (tmp_path / "out-link").symlink_to(tmp_path / "scratch")
         hidden = e2e.hidden_paths(tmp_path / "scratch", tmp_path / "out-link")
-        assert hidden == (tmp_path.resolve(), (tmp_path / "scratch").resolve())
+        assert hidden == (tmp_path.resolve(), (tmp_path / "scratch").resolve(), checkout.resolve())
+
+    def test_a_checkout_under_a_system_directory_is_covered_after_that_directory_is_mounted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkout at ``/opt/pr-loop`` would be readable with ``/opt``; an empty mount over it follows ``/opt``."""
+        system, out, scratch = tmp_path / "opt", tmp_path / "out", tmp_path / "scratch"
+        checkout = system / "pr-loop"
+        for directory in (checkout / "eval" / "scenarios", out, scratch / "agent"):
+            directory.mkdir(parents=True)
+        monkeypatch.setattr(e2e, "AGENT_SYSTEM_DIRS", (str(system),))
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", checkout)
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "missing-tmp"))
+        options = e2e.agent_launcher(["agent"], e2e.agent_area(scratch, out, None))
+        system_mount = options.index("--ro-bind-try")
+        cover = options.index(str(checkout.resolve())) - 1
+        assert options[system_mount : system_mount + 3] == ["--ro-bind-try", str(system), str(system)]
+        assert options[cover] == "--tmpfs"
+        assert cover > system_mount
 
     def test_the_agent_gets_its_own_home_and_temporary_directory_and_no_control_file(self, area: e2e.AgentArea) -> None:
         """Only the listed variables and the names given are kept; one that names a hidden directory never is."""
@@ -867,9 +891,9 @@ class TestRealSandbox:
     ) -> None:
         """The agent, run through the real launcher, writes its clone, home, and temporary directory, and nothing else.
 
-        The probe and the harness checkout are read-only; ``--out``, the Actions control files, and the fixture
-        repository the harness runs git in afterwards are hidden behind empty mounts, so the host copies stay as they
-        were; ``sudo`` does not work and the harness's process is not visible.
+        The probe is absent; the harness checkout, ``--out``, the Actions control files, and the fixture repository
+        the harness runs git in afterwards are hidden behind empty mounts, so the host copies stay as they were;
+        ``sudo`` does not work and the harness's process is not visible.
         """
         runner, out, scratch = tmp_path / "runner", tmp_path / "out", tmp_path / "scratch"
         control = runner / "_runner_file_commands" / "set_env"
@@ -896,7 +920,7 @@ class TestRealSandbox:
         assert seen.pop("other_processes") <= 1  # the sandbox's own init; the harness and pytest are not visible
         assert seen == {
             "probe": "blocked",
-            "harness": "blocked",
+            "harness": "written",  # into the empty mount that covers the checkout, never the host's checkout
             "report": "written",  # into the empty mount that covers --out, never the host's report
             "control": "written",  # likewise for the directory of the runner's control files
             "fixture": "blocked",  # the scratch directory is covered, so the fixture repository is not there at all
@@ -969,3 +993,35 @@ class TestRealSandbox:
             "docker": [],
             "harness": False,
         }
+
+    def test_a_checkout_under_a_system_directory_shows_neither_the_scenarios_nor_the_probe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkout placed under a directory the agent sees whole (``/opt``, here a stand-in for it) stays hidden.
+
+        The stand-in is outside the system's temporary directory (moved aside here, as it is hidden anyway), so only the
+        mount over the checkout keeps its expectations and grader from the agent, while the rest of the stand-in stays
+        readable.
+        """
+        system, scratch = tmp_path / "opt", tmp_path / "scratch"
+        checkout = system / "pr-loop"
+        (checkout / "eval" / "scenarios").mkdir(parents=True)
+        (checkout / "eval" / "scenarios" / "stale-head.json").write_text('{"expect": {}}\n', encoding="utf-8")
+        (system / "other-tool").write_text("visible\n", encoding="utf-8")
+        (scratch / "agent").mkdir(parents=True)
+        (tmp_path / "system-tmp").mkdir()
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "system-tmp"))
+        monkeypatch.setattr(e2e, "AGENT_SYSTEM_DIRS", (*e2e.AGENT_SYSTEM_DIRS, str(system)))
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", checkout)
+        area = e2e.agent_area(scratch, tmp_path / "out", None, [str(PYTHON_PREFIX)])
+        script = area.work / "agent_reads.py"
+        script.write_text(
+            "import json, os, sys\n"
+            "system, checkout = sys.argv[1:3]\n"
+            "print(json.dumps({'system': sorted(os.listdir(system)), 'checkout': sorted(os.listdir(checkout))}))\n",
+            encoding="utf-8",
+        )
+        assert e2e.AGENT_LAUNCHER is e2e.agent_launcher
+        proc = e2e.run_agent(shlex.join(map(str, [*PYTHON, script, system, checkout])), "", area, dict(os.environ), 60)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"system": ["other-tool", "pr-loop"], "checkout": []}
