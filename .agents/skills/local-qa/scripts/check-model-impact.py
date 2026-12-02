@@ -698,7 +698,7 @@ def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabe
     "[]" or shortcut reference to a label defined in the body."""
     ref = REFERENCE_BRACKET_RE.match(text, close + 1) if text.startswith("[", close + 1) else None
     name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:close]
-    if normalize_label(name) in labels and (ref or not text.startswith("(", close + 1)):
+    if normalize_label(name) in labels:
         return ref.end() if ref else close + 1
     return None
 
@@ -759,7 +759,7 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
                 else:
                     ref = REFERENCE_BRACKET_RE.match(text, i + 1) if text.startswith("[", i + 1) else None
                     name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:i]
-                    if normalize_label(name) in labels and (ref or not text.startswith("(", i + 1)):
+                    if normalize_label(name) in labels:
                         dest, title = labels[normalize_label(name)]
                         formed = (ref.end() if ref else i + 1, dest, title)
             if formed is None:
@@ -2112,6 +2112,26 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'open double-quoted value closed by a real reference link',
         '[guide]: doc\n\n<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
         0,
+    ),
+    (
+        "unfinished inline link falls back to a shortcut reference declaration",
+        "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo](unfinished",
+        0,
+    ),
+    (
+        "unfinished inline link falls back to a shortcut reference declaration with another declaration",
+        "Model-Impact: updated -- step ↔ action\n\n[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo](unfinished",
+        1,
+    ),
+    (
+        "open double-quoted value closed by a shortcut reference with an unfinished inline link",
+        '[guide]: doc\n\n<div title="unfinished\n\n[guide](x\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        "open double-quoted value closed by a shortcut reference with an unfinished inline link, another declaration",
+        'Model-Impact: updated -- step ↔ action\n\n[guide]: doc\n\n<div title="unfinished\n\n[guide](x\nModel-Impact: none -- typo\n',
+        1,
     ),
     (
         'open double-quoted value not closed by an undefined reference',
