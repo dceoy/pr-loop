@@ -984,7 +984,7 @@ def _execute(
     tmp: Path,
     report: JsonObject,
     secrets: Sequence[str],
-    out_dir: Path,
+    out_dir: int,
 ) -> None:
     """Apply the fixture, run the agent against it, and record every failed expectation in the report.
 
@@ -1052,75 +1052,88 @@ def _execute(
     failures.extend(evaluate(scenario["expect"], context))
 
 
-def _open_output_directory(directory: Path) -> int:
-    """Open an output directory without following a symbolic link at its last component.
-
-    The parent (``--out`` itself, resolved, or the filesystem above it) is the operator's choice and is followed;
-    the last component must be a real directory.
-
-    Returns:
-        A descriptor of the directory.
-    """
-    parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        return os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    finally:
-        os.close(parent)
+SUMMARY = "summary.json"
 
 
-def write_output(directory: Path, name: str, text: str) -> None:
-    """Write one output file without following a symbolic link at the directory or at the file.
+def write_output(directory: int, name: str, text: str) -> None:
+    """Write one output file into a directory held open by descriptor, without following a link at the file.
 
     The text goes to a new file in the directory, which then replaces ``name``: an existing link (symbolic or hard)
-    at ``name`` is replaced as a directory entry, and what it pointed to is neither opened nor truncated. A link at
-    the directory itself is refused (``_open_output_directory``) each time a file is written.
+    at ``name`` is replaced as a directory entry, and what it pointed to is neither opened nor truncated. The
+    directory is the one opened when the run started (``OutputRoot``), wherever its path points by now.
 
     Args:
-        directory: The output directory (``--out``, resolved, or a scenario's directory directly under it).
+        directory: A descriptor of the output directory (``--out`` or a scenario's directory directly under it).
         name: The file name.
         text: The content.
     """
-    fd = _open_output_directory(directory)
     temporary = f".{name}.{secrets.token_hex(8)}.tmp"
-    try:
-        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
-    finally:
-        os.close(fd)
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=directory)
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
 
 
-def report_dir(out: str, scenario_id: str) -> Path:
-    """Create the directory of a scenario's prompt and report directly under ``--out``, refusing anything else.
+class OutputRoot:
+    """The ``--out`` directory, opened once for the whole run.
 
-    ``validate`` already limits IDs to one safe path component; this also refuses an existing ``<out>/<id>`` that
-    is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory, and every
-    later write checks it again (``write_output``).
-
-    Args:
-        out: The ``--out`` directory.
-        scenario_id: The scenario's ``id``.
-
-    Returns:
-        The directory (``--out`` resolved, then the ID).
-
-    Raises:
-        ValueError: If the ID is not a single safe path component or ``<out>/<id>`` is not a real directory.
+    Every scenario directory is created and opened, and every output file (``summary.json`` included) is written,
+    through the descriptor taken here, so a path that is later replaced by a link (at ``--out`` itself or at a
+    scenario's directory) cannot move where the reports go.
     """
-    root = Path(out)
-    msg = f"scenario id {scenario_id!r} does not name a directory directly under {root}"
-    if not SCENARIO_ID_RE.fullmatch(scenario_id):
-        raise ValueError(msg)
-    root.mkdir(parents=True, exist_ok=True)
-    target = root.resolve() / scenario_id
-    with contextlib.suppress(FileExistsError):
-        target.mkdir()
-    try:
-        os.close(_open_output_directory(target))
-    except OSError as exc:
-        raise ValueError(msg) from exc
-    return target
+
+    def __init__(self, out: str) -> None:
+        """Create ``--out`` when needed and open it.
+
+        Args:
+            out: The ``--out`` directory; links in it are followed this once, when the run chooses its root.
+        """
+        root = Path(out)
+        root.mkdir(parents=True, exist_ok=True)
+        self.path = root.resolve()
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def __enter__(self) -> Self:
+        """Return the open root.
+
+        Returns:
+            This root.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the root's descriptor."""
+        os.close(self.fd)
+
+    def scenario(self, scenario_id: str) -> int:
+        """Create and open the directory of a scenario's prompt and report directly under the root.
+
+        ``validate`` already limits IDs to one safe path component; this also refuses an existing ``<out>/<id>`` that
+        is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory.
+
+        Args:
+            scenario_id: The scenario's ``id``.
+
+        Returns:
+            A descriptor of the directory, which the caller closes.
+
+        Raises:
+            ValueError: If the ID is not a single safe path component or ``<out>/<id>`` is not a real directory.
+        """
+        msg = f"scenario id {scenario_id!r} does not name a directory directly under {self.path}"
+        if not SCENARIO_ID_RE.fullmatch(scenario_id):
+            raise ValueError(msg)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(scenario_id, dir_fd=self.fd)
+        try:
+            return os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+        except OSError as exc:
+            raise ValueError(msg) from exc
 
 
 def run_scenario(
@@ -1129,6 +1142,7 @@ def run_scenario(
     tokens: dict[str, str],
     run_id: str,
     withheld: Collection[str] = (),
+    out: OutputRoot | None = None,
 ) -> JsonObject:
     """Run one scenario live and write its report.
 
@@ -1141,13 +1155,29 @@ def run_scenario(
         tokens: GitHub tokens by identity.
         run_id: Unique ID of this run.
         withheld: Credentials of every identity, used or not, that the agent must not receive.
+        out: The run's open ``--out`` (``cmd_run`` opens it once for every scenario); ``args.out`` is opened when
+            it is not given.
 
     Returns:
         The redacted report, also written to ``<out>/<scenario id>/report.json``. A scenario ID that does not name a
-        directory directly under ``--out`` stops the run before anything is written (``report_dir`` raises).
+        directory directly under ``--out`` stops the run before anything is written (``OutputRoot.scenario`` raises).
     """
+    with contextlib.ExitStack() as stack:
+        root = out if out is not None else stack.enter_context(OutputRoot(args.out))
+        directory = root.scenario(scenario["id"])
+        stack.callback(os.close, directory)
+        return _run_scenario(scenario, args, tokens, run_id, withheld, directory)
+
+
+def _run_scenario(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    tokens: dict[str, str],
+    run_id: str,
+    withheld: Collection[str],
+    out_dir: int,
+) -> JsonObject:
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
-    out_dir = report_dir(args.out, scenario["id"])
     secrets = collect_secrets(tokens, withheld)
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
@@ -1301,9 +1331,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             log(problem)
             return 2
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
-    reports = [run_scenario(s, args, tokens, run_id, withheld) for s in scenarios]
-    summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-    write_output(Path(args.out).resolve(), "summary.json", json.dumps(summary, indent=2) + "\n")
+    with OutputRoot(args.out) as out:
+        reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
+        summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
+        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:

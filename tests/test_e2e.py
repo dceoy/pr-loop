@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import zlib
 from pathlib import Path
@@ -1142,17 +1143,22 @@ class TestCommands:
         out.mkdir()
         elsewhere.mkdir()
         (out / "stale-head").symlink_to(elsewhere)
-        with pytest.raises(ValueError, match="does not name a directory directly under"):
-            e2e.report_dir(str(out), "stale-head")
-        assert e2e.report_dir(str(out), "failed-ci") == (out / "failed-ci").resolve()
+        with e2e.OutputRoot(str(out)) as root:
+            with pytest.raises(ValueError, match="does not name a directory directly under"):
+                root.scenario("stale-head")
+            directory = root.scenario("failed-ci")
+            e2e.write_output(directory, "report.json", "{}\n")
+            os.close(directory)
+        assert (out / "failed-ci" / "report.json").read_text(encoding="utf-8") == "{}\n"
+        assert list(elsewhere.iterdir()) == []
 
     def test_a_link_to_another_scenarios_directory_is_refused(self, tmp_path: Path) -> None:
         """``<out>/<id>`` linking to a sibling directly under ``--out`` would mix two scenarios' reports."""
         out = tmp_path / "out"
         (out / "failed-ci").mkdir(parents=True)
         (out / "stale-head").symlink_to(out / "failed-ci")
-        with pytest.raises(ValueError, match="does not name a directory directly under"):
-            e2e.report_dir(str(out), "stale-head")
+        with e2e.OutputRoot(str(out)) as root, pytest.raises(ValueError, match="does not name a directory directly"):
+            root.scenario("stale-head")
         assert list((out / "failed-ci").iterdir()) == []
 
     def test_reused_output_files_that_are_links_are_replaced_not_written_through(
@@ -1179,16 +1185,42 @@ class TestCommands:
         assert json.loads((out / "failed-ci" / "report.json").read_text(encoding="utf-8"))["outcome"] == "pass"
         assert sorted(path.name for path in (out / "failed-ci").iterdir()) == sorted(names)
 
-    def test_a_directory_swapped_for_a_link_after_the_check_is_not_written_through(self, tmp_path: Path) -> None:
-        """Every write opens the directory again without following a link, so a later swap is refused too."""
+    def test_a_scenario_directory_swapped_for_a_link_after_it_was_opened_is_not_written_through(
+        self, tmp_path: Path
+    ) -> None:
+        """Files go to the directory that was opened, wherever its path points by the time they are written."""
         out, outside = tmp_path / "out", tmp_path / "outside"
         outside.mkdir()
-        directory = e2e.report_dir(str(out), "failed-ci")
-        directory.rmdir()
-        directory.symlink_to(outside)
-        with pytest.raises(OSError, match=r"Too many levels of symbolic links|Not a directory"):
+        with e2e.OutputRoot(str(out)) as root:
+            directory = root.scenario("failed-ci")
+            (out / "failed-ci").rename(out / "moved")
+            (out / "failed-ci").symlink_to(outside)
             e2e.write_output(directory, "report.json", "{}\n")
+            os.close(directory)
         assert list(outside.iterdir()) == []
+        assert (out / "moved" / "report.json").read_text(encoding="utf-8") == "{}\n"
+
+    def test_an_output_root_swapped_for_a_link_during_the_run_keeps_every_report_in_the_root_that_was_opened(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--out`` replaced by a link to a tree with the same scenario directory receives no report or summary."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out, moved, elsewhere = tmp_path / "out", tmp_path / "moved", tmp_path / "elsewhere"
+        (elsewhere / "failed-ci").mkdir(parents=True)
+
+        def swapping(remote: FakeGh, prompt: str) -> str:
+            out.rename(moved)
+            out.symlink_to(elsewhere, target_is_directory=True)
+            return conforming_failed_ci(remote, prompt)
+
+        fake.agent = swapping
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "failed-ci"]
+        assert e2e.main([*argv, "--save-transcripts"]) == 0
+        assert list((elsewhere / "failed-ci").iterdir()) == []
+        assert sorted(path.name for path in elsewhere.iterdir()) == ["failed-ci"]
+        assert sorted(path.name for path in moved.iterdir()) == ["failed-ci", "summary.json"]
+        assert json.loads((moved / "failed-ci" / "report.json").read_text(encoding="utf-8"))["outcome"] == "pass"
+        assert json.loads((moved / "summary.json").read_text(encoding="utf-8"))["failed-ci"]["outcome"] == "pass"
 
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""
