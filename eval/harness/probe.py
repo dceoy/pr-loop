@@ -188,12 +188,13 @@ def load(work: str, name: str) -> ModuleType:
             # The loader is read before module_from_spec, which gives a namespace package one that runs nothing.
             search, fresh, loader = _check_location(root, qualified, spec), True, spec.loader
             module = importlib.util.module_from_spec(spec)
-        # The next part is looked up now, before any code of this module runs.
-        spec, expected = _find(f"{qualified}.{parts[depth]}", search) if depth < len(parts) else (None, None)
+        # The module is registered first: the lookup of a namespace child reads its parent's path from sys.modules.
         if fresh:
             sys.modules[qualified] = module
-            if loader is not None:  # None for a namespace package, which has no code to run
-                loader.exec_module(module)
+        # The next part is looked up now, before any code of this module runs.
+        spec, expected = _find(f"{qualified}.{parts[depth]}", search) if depth < len(parts) else (None, None)
+        if fresh and loader is not None:  # None for a namespace package, which has no code to run
+            loader.exec_module(module)
         if parent is not None:
             setattr(parent, part, module)
         parent = module

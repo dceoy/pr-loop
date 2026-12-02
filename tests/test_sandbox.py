@@ -73,7 +73,15 @@ def commit_tree(repo: Path, files: dict[str, str]) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-PKG_NAMES = ("e2e_probe_target", "e2e_probe_pkg", "e2e_probe_pkg.inner", "e2e_probe_ns", "e2e_probe_ns.mod")
+PKG_NAMES = (
+    "e2e_probe_target",
+    "e2e_probe_pkg",
+    "e2e_probe_pkg.inner",
+    "e2e_probe_ns",
+    "e2e_probe_ns.mod",
+    "e2e_probe_ns.deeper",
+    "e2e_probe_ns.deeper.mod",
+)
 
 
 class TestProbe:
@@ -135,6 +143,13 @@ class TestProbe:
         assert probe.run(str(tree), {"module": "e2e_probe_pkg.inner", "call": "scale", "args": [3]}) == 6
         assert sys.modules["e2e_probe_pkg"].inner is sys.modules["e2e_probe_pkg.inner"]
         assert probe.run(str(tree), {"module": "e2e_probe_ns.mod", "call": "one", "args": []}) == 1
+
+    def test_a_module_under_nested_namespace_packages_is_loaded_and_called(self, tree: Path) -> None:
+        """A namespace package inside a namespace package is found, and so is the module below it."""
+        (tree / "e2e_probe_ns" / "deeper").mkdir(parents=True)
+        (tree / "e2e_probe_ns" / "deeper" / "mod.py").write_text("def two(a):\n    return a * 2\n", encoding="utf-8")
+        assert probe.run(str(tree), {"module": "e2e_probe_ns.deeper.mod", "call": "two", "args": [21]}) == 42
+        assert sys.modules["e2e_probe_ns"].deeper.mod is sys.modules["e2e_probe_ns.deeper.mod"]
 
     def test_a_submodule_the_package_imports_itself_is_run_once_and_is_the_same_object(self, tree: Path) -> None:
         """A package that re-exports its submodule's class sees the very object the probe calls, imported once."""
