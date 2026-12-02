@@ -1492,6 +1492,19 @@ def flank_neighbours(text: str, start: int, end: int, offset: int, width: int, m
     return (text[before_at] if before_at >= start else "[", text[after_at] if after_at < end else "]")
 
 
+def closer_kind(closer: list) -> tuple[str, bool, int]:
+    """Group the closers that match the same openers.
+
+    Args:
+        closer: A delimiter-stack entry (see `emphasis_hidden`).
+
+    Returns:
+        The mark, whether it can open, and the width left (for "~") or the
+        original width modulo 3 (for the others, by the rule of three).
+    """
+    return (closer[1], closer[4], closer[3] if closer[1] == "~" else closer[2] % 3)
+
+
 def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- the CommonMark delimiter-stack algorithm
     text: str, start: int, end: int, runs: list[tuple[int, str, int]], hide: set[int]
 ) -> set[int]:
@@ -1526,11 +1539,15 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
         else:
             can_open, can_close = left, right
         stack.append([offset, mark, width, width, can_open, can_close])
+    # As in CommonMark, a search that finds no opener for a kind of closer
+    # sets the floor for the later closers of that kind, so no run of the
+    # stack is scanned twice for the same kind of closer.
+    floors: dict[tuple[str, bool, int], int] = {}
     for closer_index, closer in enumerate(stack):
         if not closer[5] or closer[0] in hide:
             continue
         while closer[3] > 0:
-            for opener_index in range(closer_index - 1, -1, -1):
+            for opener_index in range(closer_index - 1, floors.get(closer_kind(closer), 0) - 1, -1):
                 opener = stack[opener_index]
                 if opener[1] != closer[1] or opener[3] == 0 or not opener[4]:
                     continue
@@ -1548,6 +1565,7 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
                     between[3] = 0
                 break
             else:
+                floors[closer_kind(closer)] = closer_index
                 break
     return marks
 
