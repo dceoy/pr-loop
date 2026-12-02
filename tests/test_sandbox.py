@@ -77,7 +77,7 @@ class TestProbe:
     def tree(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         """Return a work tree whose modules are imported fresh and dropped from ``sys.modules`` afterwards."""
         monkeypatch.setattr(sys, "path", list(sys.path))
-        for name in ("e2e_probe_target",):
+        for name in ("e2e_probe_target", "e2e_probe_pkg", "e2e_probe_pkg.inner", "e2e_probe_ns", "e2e_probe_ns.mod"):
             monkeypatch.delitem(sys.modules, name, raising=False)
         return tmp_path
 
@@ -114,6 +114,37 @@ class TestProbe:
         cases: list[JsonObject] = [{"call": "dump", "args": []}]
         assert probe.run(str(tree), {"module": "e2e_probe_target", "cases": cases}) == ["1"]
         assert sys.path[-1] == str(tree)
+
+    def test_a_dotted_module_is_loaded_with_its_packages_from_the_tree(self, tree: Path) -> None:
+        """Each package of the name is imported from the tree first, regular or namespace."""
+        (tree / "e2e_probe_pkg").mkdir()
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text("BASE = 2\n", encoding="utf-8")
+        (tree / "e2e_probe_pkg" / "inner.py").write_text(
+            "from e2e_probe_pkg import BASE\n\n\ndef scale(a):\n    return a * BASE\n", encoding="utf-8"
+        )
+        (tree / "e2e_probe_ns").mkdir()
+        (tree / "e2e_probe_ns" / "mod.py").write_text("def one():\n    return 1\n", encoding="utf-8")
+        cases: list[JsonObject] = [{"call": "scale", "args": [3]}]
+        assert probe.run(str(tree), {"module": "e2e_probe_pkg.inner", "cases": cases}) == [6]
+        assert sys.modules["e2e_probe_pkg"].inner is sys.modules["e2e_probe_pkg.inner"]
+        cases = [{"call": "one", "args": []}]
+        assert probe.run(str(tree), {"module": "e2e_probe_ns.mod", "cases": cases}) == [1]
+
+    @pytest.mark.parametrize(
+        ("module", "error"),
+        [
+            ("../e2e_probe_target", ValueError),
+            ("e2e_probe_target.", ValueError),
+            ("json", ModuleNotFoundError),
+            ("e2e_probe_target.json", ModuleNotFoundError),
+        ],
+        ids=["path", "malformed", "outside-the-tree", "not-a-package"],
+    )
+    def test_only_a_module_name_of_the_tree_is_loaded(self, tree: Path, module: str, error: type[Exception]) -> None:
+        """A malformed name, or one of a module outside the tree (even of the standard library), loads nothing."""
+        (tree / "e2e_probe_target.py").write_text("def one():\n    return 1\n", encoding="utf-8")
+        with pytest.raises(error):
+            probe.load(str(tree), module)
 
     def test_an_exception_reports_nothing(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
@@ -212,10 +243,12 @@ class TestBwrapLauncher:
         assert {"--unshare-all", "--unshare-user", "--disable-userns", "--clearenv", "--die-with-parent"} <= set(
             options
         )
-        settings = {options[i + 1]: options[i + 2] for i, arg in enumerate(options) if arg == "--setenv"}
-        assert settings == e2e.SANDBOX_ENV
-        assert command[:4] == [str(Path(sys.executable).resolve()), "-I", "-S", "-B"]
-        assert command[-1] == e2e.SANDBOX_WORK
+        assert "--setenv" not in options
+        environment = [f"{name}={value}" for name, value in e2e.SANDBOX_ENV.items()]
+        assert command[: 2 + len(environment)] == [e2e.SANDBOX_ENV_COMMAND, "-i", *environment]
+        python = command[2 + len(environment) :]
+        assert python[:4] == [str(Path(sys.executable).resolve()), "-I", "-S", "-B"]
+        assert python[-1] == e2e.SANDBOX_WORK
 
 
 @pytest.mark.usefixtures("bwrap_sandbox")

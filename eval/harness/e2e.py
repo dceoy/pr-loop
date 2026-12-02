@@ -23,7 +23,6 @@ import re
 import secrets
 import shlex
 import sys
-import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -81,6 +80,7 @@ PROBE = Path(__file__).resolve().parent / "probe.py"
 SANDBOX_WORK, SANDBOX_GRADER, SANDBOX_HOME = "/work", "/grader", "/home/grader"
 SANDBOX_ENV = {"HOME": SANDBOX_HOME, "TMPDIR": SANDBOX_HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+SANDBOX_ENV_COMMAND = "/usr/bin/env"
 MAX_PROBE_OUTPUT = 1 << 16
 
 
@@ -732,10 +732,11 @@ def bwrap_launcher(work: Path) -> list[str]:
 
     The tree is code that the agent wrote, so it runs with nothing of the harness's: new user, PID, network, IPC,
     UTS, and cgroup namespaces (no network but a private loopback, no nested user namespace, no capabilities), an
-    empty environment apart from ``SANDBOX_ENV``, and a root that contains only the read-only system directories,
-    the interpreter's installation, the probe, and the tree (read-only), with a private writable home that is also
-    ``TMPDIR``. The host's home, the runner's temporary and Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``,
-    the step summary), the fixture repository, and the report directory are not in it.
+    empty environment apart from ``SANDBOX_ENV`` (built by ``env -i``, as bwrap adds ``PWD``), and a root that
+    contains only the read-only system directories, the interpreter's installation, the probe, and the tree
+    (read-only), with a private writable home that is also ``TMPDIR``. The host's home, the runner's temporary and
+    Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``, the step summary), the fixture repository, and the
+    report directory are not in it.
 
     Args:
         work: The host directory that holds the PR's tree.
@@ -762,9 +763,10 @@ def bwrap_launcher(work: Path) -> list[str]:
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", SANDBOX_HOME]
     argv += ["--ro-bind", str(PROBE), f"{SANDBOX_GRADER}/probe.py", "--ro-bind", str(work), SANDBOX_WORK]
     argv += ["--chdir", SANDBOX_WORK]
-    for name, value in SANDBOX_ENV.items():
-        argv += ["--setenv", name, value]
-    return [*argv, "--", *probe_command(str(python), SANDBOX_GRADER, SANDBOX_WORK)]
+    # bwrap exports PWD after --clearenv, so the probe starts from an environment that env builds from nothing.
+    environment = [f"{name}={value}" for name, value in SANDBOX_ENV.items()]
+    command = probe_command(str(python), SANDBOX_GRADER, SANDBOX_WORK)
+    return [*argv, "--", SANDBOX_ENV_COMMAND, "-i", *environment, *command]
 
 
 # The launcher of every grader probe; the self-tests replace it where no sandbox can be created.
@@ -810,13 +812,14 @@ def probe_values(stdout: str) -> list[JsonValue] | None:
 def export_tree(repo: Path, commit: str, work: Path) -> None:
     """Write the tree of a commit into an empty directory, without the repository's ``.git``.
 
-    Members that would land outside the directory are refused (``tarfile``'s ``tar`` filter).
+    Git itself checks the files out through a separate index, so the repository's own index and work tree are left
+    alone, and it refuses every path that would land outside the directory (``..``, absolute, or ``.git`` parts).
     """
-    archive = work.with_name(f"{work.name}.tar")
-    git(repo, "archive", "--format=tar", f"--output={archive}", commit)
-    with tarfile.open(archive) as tar:
-        tar.extractall(work, filter="tar")
-    archive.unlink()
+    index = work.with_name(f"{work.name}.index")
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    run_process(["git", "read-tree", commit], cwd=repo, env=env)
+    run_process(["git", "checkout-index", "--all", f"--prefix={work}/"], cwd=repo, env=env)
+    index.unlink()
 
 
 def run_head_checks(checks: list[JsonObject], repo: Path, heads: dict[str, str], scratch: Path) -> list[JsonObject]:

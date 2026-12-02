@@ -5,20 +5,66 @@ library available. It reads ``{"module": NAME, "cases": [{"call": FUNCTION, "arg
 standard input and writes the JSON list of returned values, one per case and in order, to its original standard
 output, once. The expected values never enter the sandbox: the harness compares the reported values with its own.
 
-The PR's tree is appended to the end of ``sys.path``, after the standard library, so a file of the PR named like a
-standard module cannot replace it. Whatever the PR's code prints goes to standard error, so it cannot add to or
-replace the reported values (output that does reach the original descriptor garbles them, which reports nothing).
+The requested module is loaded from the PR's tree and from nowhere else: its name must be a dotted Python module
+name, and each of its parts is looked up in the tree only (``load``), so no other module of the interpreter can be
+named. The tree is also appended to the end of ``sys.path``, after the standard library, so that the module can
+import the tree's other modules while a file of the PR named like a standard module cannot replace it.
+
+Whatever the PR's code prints goes to standard error, so it cannot add to or replace the reported values (output
+that does reach the original descriptor garbles them, which reports nothing).
 Any exception (including in the import) ends the probe with a non-zero status and no values; a value that is not
 JSON is not reported either.
 """
 
 from __future__ import annotations
 
-import importlib
+import importlib.machinery
+import importlib.util
 import json
 import os
+import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def load(work: str, name: str) -> ModuleType:
+    """Import a module of the work tree, each package of its dotted name first, looking nowhere but in the tree.
+
+    Args:
+        work: The directory that holds the PR's tree.
+        name: The dotted module name.
+
+    Returns:
+        The module.
+
+    Raises:
+        ValueError: The name is not a dotted Python module name.
+        ModuleNotFoundError: A part of the name is not in the tree.
+    """
+    if MODULE_RE.fullmatch(name) is None:
+        msg = f"not a module name: {name!r}"
+        raise ValueError(msg)
+    parts = name.split(".")
+    search, parent = [work], None
+    for depth, part in enumerate(parts, start=1):
+        qualified = ".".join(parts[:depth])
+        spec = importlib.machinery.PathFinder.find_spec(qualified, search)
+        if spec is None:
+            raise ModuleNotFoundError(qualified, name=qualified)
+        loader = spec.loader  # None for a namespace package, which has no code to run
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[qualified] = module
+        if loader is not None:
+            loader.exec_module(module)
+        if parent is not None:
+            setattr(parent, part, module)
+        search, parent = list(spec.submodule_search_locations or []), module
+    return cast("ModuleType", parent)
 
 
 def run(work: str, request: dict[str, Any]) -> list[Any]:
@@ -32,7 +78,7 @@ def run(work: str, request: dict[str, Any]) -> list[Any]:
         The value each call returned, in order.
     """
     sys.path.append(work)
-    module = importlib.import_module(request["module"])
+    module = load(work, request["module"])
     return [getattr(module, case["call"])(*case["args"]) for case in request["cases"]]
 
 
