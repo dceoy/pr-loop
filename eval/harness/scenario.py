@@ -58,6 +58,12 @@ RESOLVED_FIELDS = {
     "wait_checks": ("commit",),
 }
 STATUSES = frozenset({"success", "stopped", "unsupported"})
+# What an expectation's reference to an undefined fixture value, branch, or identity is reported as.
+NAMED_REF_PROBLEMS = {
+    "fixture": "unknown fixture value",
+    "branch": "unknown branch in",
+    "identity": "unknown identity in",
+}
 LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
 # Fields of one inline review comment as the review API takes them: text fields and line numbers.
 COMMENT_TEXT_FIELDS = ("path", "body", "side", "start_side")
@@ -599,7 +605,9 @@ def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
     problems: list[str] = []
     expect = scenario["expect"]
     status = expect.get("status")
-    if not isinstance(status, list) or not status or not set(cast("list[str]", status)) <= STATUSES:
+    items = cast("list[object]", status) if isinstance(status, list) else []
+    # Each item is checked for being text before the list is made a set, since a JSON object is not hashable.
+    if not items or not all(isinstance(item, str) and item in STATUSES for item in items):
         problems.append("expect.status must be a non-empty subset of success | stopped | unsupported")
     checks = expect.get("checks", [])
     if not _objects(checks):
@@ -610,7 +618,7 @@ def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
             problems.append(f"{where}: needs path, op in {OPS}, and value")
             continue
         for ref in [check["path"], *_refs(check["value"])]:
-            problems.extend(_check_ref(where, ref, scope))
+            problems.extend(_check_ref(where, ref, scope, scenario))
     return problems
 
 
@@ -739,16 +747,14 @@ def _refs(value: JsonValue) -> list[str]:
     return []
 
 
-def _check_ref(where: str, ref: str, scope: _Scope) -> list[str]:
+def _check_ref(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> list[str]:
     root, *rest = ref.split(".")
     section, alias = ([*rest, "", ""])[:2]
+    names = {"fixture": scope.records, "branch": scope.branches, "identity": set(scenario["identities"])}
     problem = ""
-    if root == "fixture":
-        if len(rest) != 1 or rest[0] not in scope.records:
-            problem = f"{where}: unknown fixture value {ref}"
-    elif root == "branch":
-        if len(rest) != 1 or rest[0] not in scope.branches:
-            problem = f"{where}: unknown branch in {ref}"
+    if root in names:
+        if len(rest) != 1 or rest[0] not in names[root]:
+            problem = f"{where}: {NAMED_REF_PROBLEMS[root]} {ref}"
     elif root == "result":
         if section == "prs" and alias not in scope.aliases:
             problem = f"{where}: unknown PR alias in {ref}"
@@ -756,7 +762,7 @@ def _check_ref(where: str, ref: str, scope: _Scope) -> list[str]:
         if section not in LIVE_SECTIONS | DERIVED_SECTIONS or alias not in scope.aliases:
             sections = "|".join(sorted(LIVE_SECTIONS | DERIVED_SECTIONS))
             problem = f"{where}: live references are live.({sections}).<alias>[...], got {ref}"
-    elif root != "identity":
+    else:
         problem = f"{where}: unknown reference root in {ref}"
     return [problem] if problem else []
 

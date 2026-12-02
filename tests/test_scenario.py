@@ -205,6 +205,9 @@ class TestValidate:
             ),
             ("expect.status", [], "expect.status must be a non-empty subset"),
             ("expect.status", ["success", "weird"], "expect.status must be a non-empty subset"),
+            ("expect.status", [{"status": "success"}], "expect.status must be a non-empty subset"),
+            ("expect.status", [["success"]], "expect.status must be a non-empty subset"),
+            ("expect.status", "success", "expect.status must be a non-empty subset"),
             ("expect.checks.0.op", "approx", "needs path, op in"),
             ("expect.checks.0", {"path": "x", "op": "eq"}, "needs path, op in"),
         ],
@@ -463,6 +466,9 @@ class TestValidate:
             "$live.bogus.pr",
             "$live.pr.ghost",
             "$mystery.value",
+            "$identity.no_such_user",
+            "$identity",
+            "$identity.author.login",
         ],
     )
     def test_bad_references_are_rejected(self, ref: str) -> None:
@@ -478,6 +484,15 @@ class TestValidate:
     def test_good_references_are_accepted(self, ref: str) -> None:
         """Result, live, and identity references that resolve produce no problems."""
         assert validate(mutated("expect.checks.0.value", ref)) == []
+
+    @pytest.mark.parametrize("path", ["identity.no_such_user", "identity.reviewer"])
+    def test_a_check_path_names_a_declared_identity(self, path: str) -> None:
+        """A path into an undeclared identity would only fail after the live run, so validate rejects it up front."""
+        scenario = mutated("expect.checks.0.path", path)
+        scenario["identities"] = ["author"]
+        assert f"expect.checks[0]: unknown identity in {path}" in validate(scenario)
+        scenario["expect"]["checks"][0]["path"] = "identity.author"
+        assert not any("expect.checks[0]: unknown identity" in problem for problem in validate(scenario))
 
 
 class TestLoad:
