@@ -493,6 +493,66 @@ class TestValidate:
         with pytest.raises(KeyError):
             resolve(scenario["input"]["prompt"], state.context("OWNER/REPO", {}))
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "release candidate",
+            "release.v2",
+            "topic/x",
+            "-flag",
+            "/lead",
+            "trail/",
+            "a//b",
+            "a..b",
+            "end.",
+            "x.lock",
+            "dir/.hidden",
+            "dir/x.lock/y",
+            "a@{b",
+            "@",
+            "HEAD",
+            "tab\there",
+            "del\x7f",
+            "a~1",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "café",
+            "a@b",
+            "v1.2.3",
+        ],
+    )
+    def test_a_branch_name_is_accepted_exactly_when_git_accepts_it(self, name: str) -> None:
+        """The static check agrees with ``git check-ref-format --branch``, run here as the reference.
+
+        The name is created right after ``main``'s first commit in ``stale-head`` (the review's reproduction), where
+        nothing else is wrong.
+        """
+        accepted = run_process(["git", "check-ref-format", "--branch", name], check=False)
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        scenario["fixture"].insert(1, {"op": "branch", "name": name, "from": "main"})
+        expected = (
+            [] if accepted.returncode == 0 else [f"fixture[1]: branch {name!r} is not a name Git accepts for a branch"]
+        )
+        assert validate(scenario) == expected
+        assert scenario_module.git_branch_name(name) is (accepted.returncode == 0)
+
+    def test_a_branch_cannot_be_both_a_branch_and_the_directory_of_another(self) -> None:
+        """``feature`` and ``feature/x`` cannot both exist in one repository, in either order of definition."""
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        names = {op["name"] for op in scenario["fixture"] if op["op"] == "branch"}
+        existing = min(names)
+        scenario["fixture"].insert(-1, {"op": "branch", "name": f"{existing}/x", "from": "main"})
+        index = len(scenario["fixture"]) - 2
+        assert validate(scenario) == [
+            f"fixture[{index}]: branch '{existing}/x' cannot exist beside branch '{existing}'"
+        ]
+        scenario["fixture"][index]["name"] = "main/sub"
+        assert validate(scenario) == [f"fixture[{index}]: branch 'main/sub' cannot exist beside branch 'main'"]
+
     def test_a_branch_reference_is_checked_by_the_parts_resolve_splits_it_into(self) -> None:
         """A branch named ``release.v2`` is valid, but ``${branch.release.v2}`` is not found at run time or here."""
         scenario = mutated("fixture.2.name", "release.v2")

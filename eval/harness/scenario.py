@@ -80,6 +80,8 @@ _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 # A scenario ID names the report directory under --out, a disposable repository, and a branch prefix: one path
 # component of lower-case letters, digits, and inner hyphens.
 SCENARIO_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+# What no Git ref name may contain anywhere (git-check-ref-format(1)); git_branch_name checks the rest.
+_BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
 
 def _text(value: object) -> bool:
@@ -500,11 +502,36 @@ def _unborn(where: str, name: str, scope: _Scope) -> list[str]:
     return []
 
 
+def git_branch_name(name: str) -> bool:
+    """Whether Git accepts a name for a new branch (``git check-ref-format --branch``), checked without running Git.
+
+    The name, under ``refs/heads/``, must not hold a control character, a space, ``~``, ``^``, ``:``, ``?``, ``*``,
+    ``[``, a backslash, ``..``, ``@{``, or an empty path component; no component may start with ``.`` or end with
+    ``.lock``; and it must not start with ``-`` or ``/``, end with ``/`` or ``.``, or be ``HEAD``.
+
+    Returns:
+        Whether ``git branch NAME`` can create the branch.
+    """
+    return not (
+        _BRANCH_FORBIDDEN_RE.search(name)
+        or name.startswith(("-", "/"))
+        or name.endswith(("/", "."))
+        or name == "HEAD"
+        or any(part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
+    )
+
+
 def _check_branch(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown source branch {op['from']!r}"] if op["from"] not in scope.branches else []
     problems.extend(_unborn(where, op["from"], scope))
+    if not git_branch_name(op["name"]):
+        problems.append(f"{where}: branch {op['name']!r} is not a name Git accepts for a branch")
     if op["name"] in scope.branches:
         problems.append(f"{where}: branch {op['name']!r} is already defined")
+    elif nested := sorted(
+        other for other in scope.branches if op["name"].startswith(f"{other}/") or other.startswith(f"{op['name']}/")
+    ):
+        problems.append(f"{where}: branch {op['name']!r} cannot exist beside branch {nested[0]!r}")
     scope.branches.add(op["name"])
     scope.born.add(op["name"])
     return problems
