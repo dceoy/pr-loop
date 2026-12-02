@@ -259,7 +259,11 @@ class LiveGitHub:
             check=False,
         )
         if proc.returncode != 0:
-            msg = f"gh api {method} {path} failed: {proc.stderr.strip() or proc.stdout.strip()}"
+            # The diagnostic names the path as written before it was percent-encoded for sending (``ref_path``), in gh's
+            # output too: a secret in an encoded ref is no longer spelled as itself, so redaction would not find it.
+            readable = unquote(path)
+            detail = (proc.stderr.strip() or proc.stdout.strip()).replace(path.lstrip("/"), readable.lstrip("/"))
+            msg = f"gh api {method} {readable} failed: {detail}"
             raise RuntimeError(msg)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
@@ -2143,7 +2147,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.repo:
         problem, args.repo = _resolve_target(args, tokens, withheld)
         if problem:
-            log(problem)
+            # The refusal can name what GitHub returned, such as the default branch, so known values are redacted.
+            log(cast("str", redact(problem, collect_secrets(tokens, withheld, args.agent_env))))
             return 2
     return _run_scenarios(scenarios, args, tokens, withheld)
 
