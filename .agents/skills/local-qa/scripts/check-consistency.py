@@ -91,6 +91,12 @@ CONSTANTS = (
         (PR_LOOP, TRIAGE),
     ),
     Constant(
+        "pr-feedback-triage conflict-resolution attempts per PR",
+        3,
+        rf"\b{NUM}\s+conflict-resolution\s+attempts",
+        (README, PR_LOOP, TRIAGE),
+    ),
+    Constant(
         "selected-CI verification wait in minutes per published fix/head",
         15,
         rf"\b{NUM}\s+minutes\b",
@@ -125,6 +131,7 @@ STATUSES = {
 CI_STATUS = ("passed", "failed", "pending", "unknown")
 CI_REMEDIATION = ("not_needed", "verified_passed", "abandoned", "mixed", "incomplete")
 SELECTED_TARGET_OUTCOMES = ("verified_passed", "abandoned")
+MERGE_CONFLICT = ("none", "resolved", "unresolved", "abandoned")
 EVIDENCE_LEVELS = ("cited", "traced", "executed")
 
 # snake_case terms owned by pr-loop skills, mapped to the document that
@@ -155,6 +162,9 @@ MARKERS = {
     "<!-- pr-review-skill-run: ": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-review-skill-base: ": (POSTING, REVIEW_WORKFLOW),
     "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
+}
+SIGNATURES = {
+    "<sub>Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR),
 }
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
@@ -332,6 +342,7 @@ class Checker:
         self.expect_set(TRIAGE_CI_EVIDENCE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
         self.expect_set(README, r"CI status \(([a-z/]+)\)", CI_STATUS, "CI status", "/")
         self.expect_set(TRIAGE, r"^CI_REMEDIATION: (.+)$", CI_REMEDIATION, "CI_REMEDIATION", "|")
+        self.expect_set(TRIAGE, r"^MERGE_CONFLICT: (.+)$", MERGE_CONFLICT, "MERGE_CONFLICT", "|")
         for path in (TRIAGE_CI_REMEDIATION, PR_LOOP):
             self.expect_set(
                 path,
@@ -391,6 +402,30 @@ class Checker:
                 if marker not in self.text(path):
                     self.fail(path, 0, f"missing review marker {marker!r}")
 
+    def check_signatures(self) -> None:
+        for signature, paths in SIGNATURES.items():
+            canonical: bytes | None = None
+            canonical_path = ""
+            for path in paths:
+                if signature not in self.text(path):
+                    self.fail(path, 0, f"missing signature template {signature!r}")
+                file = self.root / path
+                if not file.is_file():
+                    continue
+                text = file.read_bytes()
+                sections = list(re.finditer(
+                    rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
+                    text, re.M | re.S,
+                ))
+                if len(sections) != 1:
+                    self.fail(path, 0, f"expected exactly one Signature section; found {len(sections)}")
+                    continue
+                section = sections[0].group(0)
+                if canonical is None:
+                    canonical, canonical_path = section, path
+                elif section != canonical:
+                    self.fail(path, 0, f"Signature section differs from {canonical_path}")
+
     def run(self) -> int:
         """Run every check and report the result.
 
@@ -402,6 +437,7 @@ class Checker:
         self.check_enumerations()
         self.check_vocabulary()
         self.check_markers()
+        self.check_signatures()
         for error in self.errors:
             sys.stderr.write(f"consistency: {error}\n")
         if self.errors:
