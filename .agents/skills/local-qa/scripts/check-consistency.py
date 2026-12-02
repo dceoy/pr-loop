@@ -403,6 +403,7 @@ class Checker:
                     self.fail(path, 0, f"missing review marker {marker!r}")
 
     def check_signatures(self) -> None:
+        """Check that signature templates are present and their Signature sections match."""
         for signature, paths in SIGNATURES.items():
             canonical: bytes | None = None
             canonical_path = ""
@@ -413,10 +414,13 @@ class Checker:
                 if not file.is_file():
                     continue
                 text = file.read_bytes()
-                sections = list(re.finditer(
-                    rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
-                    text, re.M | re.S,
-                ))
+                sections = list(
+                    re.finditer(
+                        rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
+                        text,
+                        re.MULTILINE | re.DOTALL,
+                    )
+                )
                 if len(sections) != 1:
                     self.fail(path, 0, f"expected exactly one Signature section; found {len(sections)}")
                     continue
