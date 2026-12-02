@@ -77,10 +77,13 @@ REFERENCE_TITLE_RE = re.compile(r""""(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*
 CODE_ELEMENTS = frozenset(("pre", "code"))
 # The start of a tag as a browser tokenizes raw HTML: "<" or "</" and a
 # letter; the name runs up to whitespace, "/" or ">".
-RAW_TAG_START_RE = re.compile(r"<(/?)([A-Za-z][^\s/>]*)")
-# GFM's tagfilter escapes these tags in raw HTML, so they show as text.
+RAW_TAG_START_RE = re.compile(r"<(/?)([A-Za-z][^ \t\n\f\r/>]*)")
+# GFM's tagfilter escapes these tags in raw HTML, so they show as text. The
+# name must end at a space, tab, line ending, ">" or "/>" (checked against
+# GitHub: not at a form feed, a vertical tab or a Unicode space such as
+# U+3000, which leave a tag that is not escaped).
 TAGFILTER_RE = re.compile(
-    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[\s/>]|$)", re.IGNORECASE
+    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[ \t\n\r>]|/>|$)", re.IGNORECASE
 )
 BACKTICKS_RE = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -1871,6 +1874,46 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'code closed by its own end tag after an ancestor end tag',
         '<div><code>x</div></code>\nModel-Impact: none -- typo\n',
         0,
+    ),
+    (
+        'closing script tag with a Unicode space is not escaped, so the declaration shows',
+        '<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n',
+        0,
+    ),
+    (
+        'closing script tag with a Unicode space, duplicate declaration',
+        'Model-Impact: updated -- a ↔ b\n\n<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n',
+        1,
+    ),
+    (
+        'closing script tag with an ASCII space is escaped, so the declaration is hidden',
+        '<details>\n</script >Model-Impact: none -- typo\n</details>\n',
+        1,
+    ),
+    (
+        'closing script tag with an ASCII space is escaped, a declaration beside it counts once',
+        'Model-Impact: updated -- a ↔ b\n\n<details>\n</script >Model-Impact: none -- typo\n</details>\n',
+        0,
+    ),
+    (
+        'closing script tag with a form feed is not escaped',
+        '<details>\n</script\x0c>Model-Impact: none -- typo\n</details>\n',
+        0,
+    ),
+    (
+        'self-closing script tag is escaped',
+        '<details>\n<script/>Model-Impact: none -- typo\n</details>\n',
+        1,
+    ),
+    (
+        'a tag whose name is followed by a slash and more is not escaped',
+        '<details>\n<textarea/x>Model-Impact: none -- typo\n</details>\n',
+        0,
+    ),
+    (
+        'a tag name runs past a Unicode space, so it does not break the line',
+        '<details>\nIntro <div\u3000x>Model-Impact: none -- typo\n</details>\n',
+        1,
     ),
 )
 WATCHED_PATHS = (
