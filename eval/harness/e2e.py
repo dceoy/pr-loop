@@ -1508,6 +1508,10 @@ class ManifestError(ValueError):
     """An earlier run's ``MANIFEST`` exists but is not what the harness writes, so its outputs cannot be found."""
 
 
+class EarlierOutputError(RuntimeError):
+    """The directory of a scenario that an earlier run wrote exists but cannot be inspected or cleared."""
+
+
 class OutputRoot:
     """The ``--out`` directory, opened once for the whole run.
 
@@ -1550,22 +1554,32 @@ class OutputRoot:
         Only the names the harness writes are removed: ``summary.json`` in the root and ``SCENARIO_OUTPUTS`` in the
         directory of each given scenario ID (every scenario that is defined, not only the selected ones) and of each ID
         that an earlier run recorded (``recorded``; a scenario since renamed or deleted), which is then removed too when
-        nothing else is left in it. A name that is not a real directory (a symbolic link or a file) is neither followed
-        nor touched. The manifest is read before anything is removed, so one that cannot be read stops the run with
-        everything of the earlier run in place.
+        nothing else is left in it. A name that is absent or not a real directory (a symbolic link or a file) is
+        neither followed nor touched. The manifest is read before anything is removed, so one that cannot be read stops
+        the run with everything of the earlier run in place; a directory that exists but cannot be opened or cleared
+        (a permission error, say) stops it too, before the caller records a new manifest, so the next run still knows
+        the IDs whose outputs it has to remove.
 
         Args:
             scenario_ids: The IDs of the defined scenarios.
+
+        Raises:
+            EarlierOutputError: If the directory of one of the IDs exists but cannot be opened or cleared.
         """
         recorded = self.recorded()
         discard_outputs(self.fd, (SUMMARY,))
         for scenario_id in sorted({*scenario_ids, *recorded}):
+            msg = f"cannot clear the outputs of an earlier run in {self.path / scenario_id}"
             try:
                 directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
-            except OSError:
-                continue  # absent, or not a real directory: nothing of the harness's is in it
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # absent, or not a real directory (O_NOFOLLOW): nothing of the harness's is in it
+            except OSError as exc:
+                raise EarlierOutputError(msg) from exc
             try:
                 discard_outputs(directory, SCENARIO_OUTPUTS)
+            except OSError as exc:
+                raise EarlierOutputError(msg) from exc
             finally:
                 os.close(directory)
             with contextlib.suppress(OSError):  # it still holds something the harness did not write
@@ -1610,7 +1624,7 @@ class OutputRoot:
         except (ValueError, RecursionError) as exc:
             raise ManifestError(msg) from exc
         if not isinstance(ids, list):
-            raise ManifestError(msg)
+            raise ManifestError(msg) from ValueError("not a JSON list")
         items = cast("list[object]", ids)
         return [item for item in items if isinstance(item, str) and SCENARIO_ID_RE.fullmatch(item)]
 
@@ -1843,8 +1857,37 @@ def _output_problem(out: str) -> str:
         try:
             root.recorded()
         except ManifestError as exc:
-            return f"{exc} ({exc.__cause__ or 'not a JSON list'}); remove it, or choose another --out, to run"
+            return f"{exc} ({exc.__cause__}); remove it, or choose another --out, to run"
     return ""
+
+
+def _run_scenarios(
+    scenarios: list[JsonObject], args: argparse.Namespace, tokens: dict[str, str], withheld: Collection[str]
+) -> int:
+    """Clear ``--out`` of an earlier run, record the selected scenarios, run them, and print and write the summary.
+
+    Returns:
+        0 when every scenario passed, 1 when any failed, and 2 when the earlier run's outputs cannot be found or
+        cleared (nothing is recorded or run then, and the reason is logged).
+    """
+    run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+    with OutputRoot(args.out) as out:
+        # A run that stops early leaves no summary of an earlier run, and one that selects fewer scenarios than an
+        # earlier run (or follows a renamed scenario) leaves no report or transcript of the scenarios it does not run.
+        try:
+            out.discard_earlier_run(scenario["id"] for scenario in load_all())
+        except (ManifestError, EarlierOutputError) as exc:
+            log(f"{exc} ({exc.__cause__}); nothing was recorded or run")
+            return 2
+        out.record(scenario["id"] for scenario in scenarios)
+        reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
+        summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
+        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
+    for report in reports:
+        emit(f"{report['outcome']:5s} {report['scenario']}")
+        for failure in report["failures"]:
+            emit(f"      {failure}")
+    return 0 if all(r["outcome"] == "pass" for r in reports) else 1
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1878,20 +1921,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if problem:
             log(problem)
             return 2
-    run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
-    with OutputRoot(args.out) as out:
-        # A run that stops early leaves no summary of an earlier run, and one that selects fewer scenarios than an
-        # earlier run (or follows a renamed scenario) leaves no report or transcript of the scenarios it does not run.
-        out.discard_earlier_run(scenario["id"] for scenario in load_all())
-        out.record(scenario["id"] for scenario in scenarios)
-        reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
-        summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
-    for report in reports:
-        emit(f"{report['outcome']:5s} {report['scenario']}")
-        for failure in report["failures"]:
-            emit(f"      {failure}")
-    return 0 if all(r["outcome"] == "pass" for r in reports) else 1
+    return _run_scenarios(scenarios, args, tokens, withheld)
 
 
 def main(argv: list[str] | None = None) -> int:

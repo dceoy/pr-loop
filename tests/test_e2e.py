@@ -1647,6 +1647,54 @@ class TestCommands:
             root.discard_earlier_run(["stale-head"])
         assert sorted(str(path.relative_to(out)) for path in out.rglob("*")) == before
 
+    @pytest.mark.parametrize("failing", ["open", "unlink"])
+    def test_an_earlier_directory_that_cannot_be_cleared_stops_the_run_and_keeps_its_id_recorded(
+        self,
+        fake: FakeGh,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        failing: str,
+    ) -> None:
+        """A recorded scenario directory that cannot be opened, or whose transcript cannot be removed, exits 2.
+
+        The manifest still names the old ID and its transcript is still there, so once the permission is back the next
+        run removes them; nothing is created on GitHub in between.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out = tmp_path / "out"
+        (out / "old-id").mkdir(parents=True)
+        (out / "old-id" / "agent-output.txt").write_text("earlier\n", encoding="utf-8")
+        (out / "scenarios.json").write_text('["old-id"]\n', encoding="utf-8")
+        real_open, real_unlink = os.open, os.unlink
+
+        def denying_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == "old-id" and dir_fd is not None:
+                raise PermissionError(13, "Permission denied", path)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def denying_unlink(path: str, *, dir_fd: int | None = None) -> None:
+            if path == "agent-output.txt" and dir_fd is not None:
+                raise PermissionError(13, "Permission denied", path)
+            real_unlink(path, dir_fd=dir_fd)
+
+        with monkeypatch.context() as denied:
+            if failing == "open":
+                denied.setattr(e2e.os, "open", denying_open)
+            else:
+                denied.setattr(e2e.os, "unlink", denying_unlink)
+            argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "failed-ci"]
+            assert e2e.main(argv) == 2
+        err = capsys.readouterr().err
+        assert f"cannot clear the outputs of an earlier run in {(out / 'old-id').resolve()}" in err
+        assert "Permission denied" in err
+        assert [method for method, *_ in fake.requests if method != "GET"] == []
+        assert json.loads((out / "scenarios.json").read_text(encoding="utf-8")) == ["old-id"]
+        assert (out / "old-id" / "agent-output.txt").read_text(encoding="utf-8") == "earlier\n"
+        fake.agent = conforming_failed_ci
+        assert e2e.main(argv) == 0
+        assert sorted(path.name for path in out.iterdir()) == ["failed-ci", "scenarios.json", "summary.json"]
+
     def test_a_manifest_of_exactly_the_limit_is_read(self, tmp_path: Path) -> None:
         """A list padded with blanks to exactly 1 MiB is a whole manifest; one byte more is not."""
         head = b'["old-id"]'
