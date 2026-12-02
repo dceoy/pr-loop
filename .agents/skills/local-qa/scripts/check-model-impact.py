@@ -1010,7 +1010,7 @@ def paragraph_lines(
             image = text[i] == "!"
             # An image's label is an attribute, so its tags must not change
             # the raw code state: keep that state to restore it.
-            saved = (raw.stack[:], raw.open_code, code_start, bytes(in_code[i:])) if image else None
+            saved = (raw.stack[:], raw.open_code, code_start, bytes(in_code[i:]), in_paragraph) if image else None
             openers.append([i, image, True, saved])
             i += 2 if image else 1
         elif text[i] == "]":
@@ -1035,6 +1035,7 @@ def paragraph_lines(
                 raw.open_code = saved[1]
                 code_start = saved[2]
                 in_code[start:] = saved[3]
+                in_paragraph = saved[4]
                 hidden[start:tail] = b"\1" * (tail - start)
                 breaks.difference_update(range(start, tail))
                 for k in range(start, tail):
@@ -2012,6 +2013,14 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         0,
     ),
     ("valid after an image", "Summary ![a](d.png)<br>Model-Impact: none -- typo\n", 0),
+    # An image's alt text is an attribute: a paragraph-closing tag in it does
+    # not close the implicit paragraph, so the body tag still does.
+    ("declaration after a body tag that follows an image alt tag", "Summary ![x<address>](img)<address>Model-Impact: none -- typo\n", 0),
+    (
+        "duplicate after a body tag that follows an image alt tag",
+        "Model-Impact: updated -- step ↔ action\n\nSummary ![x<address>](img)<address>Model-Impact: none -- typo\n",
+        1,
+    ),
     ("declaration in the title of a link around an image only", 'Summary [![logo](a.png)](https://x.org "t\nModel-Impact: none -- typo\n")\n', 1),
     ("declaration in a processing instruction only", "Summary <?example\nModel-Impact: none -- typo\n?>\n", 1),
     (
