@@ -84,9 +84,10 @@ RAW_TAG_START_RE = re.compile(r"<(/?)([A-Za-z][^ \t\n\f\r/>]*)")
 # GFM's tagfilter escapes these tags in raw HTML, so they show as text. The
 # name must end at a space, tab, line ending, ">" or "/>" (checked against
 # GitHub: not at a form feed, a vertical tab or a Unicode space such as
-# U+3000, which leave a tag that is not escaped).
+# U+3000, which leave a tag that is not escaped). Names match ASCII-only, so
+# U+017F (long s) is not "s" under IGNORECASE.
 TAGFILTER_RE = re.compile(
-    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[ \t\n\r>]|/>|$)", re.IGNORECASE
+    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[ \t\n\r>]|/>|$)", re.IGNORECASE | re.ASCII
 )
 BACKTICKS_RE = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -2107,6 +2108,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'code closed by its own end tag after an ancestor end tag',
         '<div><code>x</div></code>\nModel-Impact: none -- typo\n',
         0,
+    ),
+    (
+        'closing tag name with U+017F is not a filtered tag, so the declaration shows',
+        '<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n',
+        0,
+    ),
+    (
+        'closing tag name with U+017F, duplicate declaration',
+        'Model-Impact: updated -- a ↔ b\n\n<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n',
+        1,
     ),
     (
         'closing script tag with a Unicode space is not escaped, so the declaration shows',
