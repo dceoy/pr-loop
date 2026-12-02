@@ -834,9 +834,10 @@ def redact_transcript(text: str, secrets: Sequence[str]) -> str:
 
     JSON can spell one string in many ways (``\u0026`` for ``&``, ``\/`` for any ``/``, upper- or lower-case hex), so
     no list of spellings covers what a reader gets back by decoding it. Each ``RESULT_BLOCK_RE`` block that is valid
-    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; then every JSON string
-    literal elsewhere (in a block that is not valid JSON, or in other output) whose decoded value holds a secret is
-    replaced by the literal of its redacted value; finally the text as a whole is redacted.
+    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; it and its fence lines are
+    then left as they are, since the text replacement below would also replace a number or the fence's info string that
+    happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the output around
+    those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``).
 
     Returns:
         The text, with no secret left in it as written or as any JSON string in it decodes.
@@ -847,10 +848,27 @@ def redact_transcript(text: str, secrets: Sequence[str]) -> str:
         try:
             value = json.loads(block.group(1))
         except (ValueError, RecursionError):
-            continue  # not JSON: its string literals are redacted one by one below
-        pieces += [text[last : block.start(1)], json.dumps(redact(value, secrets), indent=2) + "\n"]
-        last = block.end(1)
-    text = "".join([*pieces, text[last:]])
+            continue  # not JSON: its string literals are redacted one by one with the prose
+        pieces += [
+            _redacted_prose(text[last : block.start()], secrets),
+            text[block.start() : block.start(1)],
+            json.dumps(redact(value, secrets), indent=2) + "\n",
+            text[block.end(1) : block.end()],
+        ]
+        last = block.end()
+    pieces.append(_redacted_prose(text[last:], secrets))
+    return "".join(pieces)
+
+
+def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
+    """Redact output that is not a decoded Result block: each JSON string literal as it decodes, then the text.
+
+    Every JSON string literal whose decoded value holds a secret is replaced by the literal of its redacted value, so
+    no JSON in it decodes to a secret; then the text as a whole is redacted (``redact``).
+
+    Returns:
+        The redacted text.
+    """
     text = JSON_STRING_RE.sub(lambda literal: _redacted_literal(literal.group(0), secrets), text)
     return cast("str", redact(text, secrets))
 

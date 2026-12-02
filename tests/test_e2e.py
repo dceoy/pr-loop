@@ -994,6 +994,29 @@ class TestProxyAndJsonRedaction:
         assert stored.startswith('note {"a": "b\\u0026c"}\n')
         assert result_block(stored) == {"status": "stopped"}
 
+    @pytest.mark.parametrize("value", ["12345678", "pr-loop-result"], ids=["number", "fence-name"])
+    def test_a_passed_value_equal_to_a_number_or_the_fence_name_leaves_the_stored_result_readable(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        """A decoded Result block and its fences are not passed through the text replacement meant for prose.
+
+        A passed value may equal a number in the Result or the fence's info string; the stored transcript still has
+        the block, a reader still decodes it, and the same value in the prose around it is still replaced.
+        """
+        monkeypatch.setenv("AGENT_SETTING", value)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING",))
+        block = '{"status": "stopped", "review_rounds": 12345678, "outstanding": ["pr-loop-result 12345678"]}'
+        transcript = f"value {value} in prose\n```json pr-loop-result\n{block}\n```\nafter {value}\n"
+        stored = e2e.redact_transcript(transcript, secrets)
+        (found,) = result_module.RESULT_BLOCK_RE.findall(stored)
+        assert json.loads(found) == {
+            "status": "stopped",
+            "review_rounds": 12345678,
+            "outstanding": ["[REDACTED] 12345678" if value == "pr-loop-result" else "pr-loop-result [REDACTED]"],
+        }
+        assert stored.startswith("value [REDACTED] in prose\n```json pr-loop-result\n")
+        assert stored.endswith("\n```\nafter [REDACTED]\n")
+
     def test_a_result_spelled_with_json_escapes_is_redacted_in_the_stored_transcript(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
