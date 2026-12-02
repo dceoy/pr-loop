@@ -616,8 +616,12 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
 ANGLE_AUTOLINK_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
 )
-BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]+")
-BARE_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?:(?:https?|ftp)://|www\.)[^\s<]+", re.IGNORECASE)
+# As in cmark-gfm, the domain runs over letters, digits, "-", "_" and a "." followed by a letter or
+# digit; it needs a "." and must end in a letter ("a@b.c1" is text, "a@b.c1d" a link).
+BARE_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@(?=[A-Za-z0-9_-]|\.[A-Za-z0-9])(?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9]))+"
+)
 
 
 def bare_domain_valid(text: str, start: int, need_period: bool) -> bool:
@@ -653,12 +657,13 @@ def bare_autolink(text: str, i: int) -> int | None:
     otherwise the text stays text (and "https://." renders nothing of a link).
     """
     if found := BARE_EMAIL_RE.match(text, i):
-        return found.end()
+        domain = found.group().rpartition("@")[2]
+        return found.end() if "." in domain and domain[-1].isalpha() else None
     found = BARE_URL_RE.match(text, i)
     if not found:
         return None
     url = found.group()
-    if url.startswith("www."):
+    if url[:4].lower() == "www.":
         ok = bare_domain_valid(text, i, True)
     else:
         start = i + url.index("//") + 2
@@ -2204,6 +2209,56 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'open value not closed by a bare URL whose domain has an underscore',
         '<div title="unfinished\n\nhttps://a_b.c x\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value closed by an uppercase-scheme URL',
+        '<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value closed by an uppercase-scheme URL, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value closed by an ftp URL',
+        '<div title="unfinished\n\nftp://example.com\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value closed by an ftp URL, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\nftp://example.com\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value not closed by an email ending in a digit',
+        '<div title="unfinished\n\na@b.c1\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value not closed by an email ending in a digit, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b.c1\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value closed by an email with a digit inside the last label',
+        '<div title="unfinished\n\na@b.c1d\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value closed by an email with a digit inside the last label, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b.c1d\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value closed by an email with an underscore in the domain',
+        '<div title="unfinished\n\na@b_c.d\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value closed by an email with an underscore in the domain, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b_c.d\nModel-Impact: none -- typo\n',
         1,
     ),
     (
