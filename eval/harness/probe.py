@@ -11,9 +11,10 @@ harness compares the reported values with its own.
 
 The requested module is loaded from the PR's tree and from nowhere else: its name must be a dotted Python module
 name, each of its parts is looked up in the tree only, and every file and package directory found, after resolving
-symbolic links, must lie inside the tree (``load``), so no other module of the interpreter can be named or reached
-through a link. The tree is also appended to the end of ``sys.path``, after the standard library, so that the module
-can import the tree's other modules while a file of the PR named like a standard module cannot replace it.
+symbolic links, must lie inside the tree, and a module with neither is refused (``load``), so no other module of
+the interpreter can be named or reached through a link. The tree is also appended to the end of ``sys.path``, after
+the standard library, so that the module can import the tree's other modules while a file of the PR named like a
+standard module cannot replace it.
 
 Whatever the PR's code prints goes to standard error, so it cannot add to or replace the reported value (output
 that does reach the original descriptor garbles it, which reports nothing).
@@ -61,13 +62,17 @@ def _check_location(root: str, qualified: str, spec: ModuleSpec | None) -> list[
     """Return the search locations of a module found in the tree, refusing any file or directory outside it.
 
     Raises:
-        ImportError: The module's file or one of its package directories resolves outside the tree.
+        ImportError: The module has neither a file nor a package directory (a built-in or frozen module, or a bare
+            spec, planted in ``sys.modules``), or its file or one of its package directories resolves outside the tree.
     """
     if spec is None:
         msg = f"{qualified} has no import spec"
         raise ImportError(msg, name=qualified)
     locations = _locations(spec)
     paths = [*([spec.origin] if spec.has_location and spec.origin else []), *locations]
+    if not paths:
+        msg = f"{qualified} has no file or package directory in the tree"
+        raise ImportError(msg, name=qualified)
     if outside := [path for path in paths if not inside(root, path)]:
         msg = f"{qualified} resolves outside the tree: {outside}"
         raise ImportError(msg, name=qualified)

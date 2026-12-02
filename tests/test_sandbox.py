@@ -212,6 +212,27 @@ class TestProbe:
         with pytest.raises(ImportError, match="has no import spec"):
             probe.load(str(tree), "e2e_probe_pkg.inner")
 
+    @pytest.mark.parametrize(
+        "planted",
+        ["itertools", "importlib.machinery.ModuleSpec(__name__ + '.inner', None)"],
+        ids=["built-in-module", "bare-spec"],
+    )
+    def test_a_submodule_the_package_plants_without_a_location_is_refused(self, tree: Path, planted: str) -> None:
+        """A built-in module, or a module whose spec names no file, planted by the package is not the submodule."""
+        (tree / "e2e_probe_pkg").mkdir()
+        if planted == "itertools":
+            body = "import itertools\nimport sys\n\nsys.modules[__name__ + '.inner'] = itertools\n"
+        else:
+            body = (
+                "import importlib.machinery\nimport sys\nimport types\n\n"
+                "fake = types.ModuleType(__name__ + '.inner')\n"
+                f"fake.__spec__ = {planted}\n"
+                "sys.modules[__name__ + '.inner'] = fake\n"
+            )
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text(body, encoding="utf-8")
+        with pytest.raises(ImportError, match="has no file or package directory in the tree"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+
     def test_an_exception_reports_nothing(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
     ) -> None:
