@@ -62,7 +62,7 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -122,6 +122,14 @@ MAX_SAVED_TRANSCRIPT = 32 << 20
 TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
 # Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
 UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
+# Stands between the fences of a Result block that decodes but whose compact JSON spells a secret across its tokens (or
+# across a fence line), so that no string of it can be redacted on its own.
+UNWRITABLE_RESULT = (
+    "[pr-loop-e2e: this Result block is omitted; it cannot be written again without spelling a secret]\n"
+)
+# What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
+# within one token (``_spelled_across``).
+JSON_STRUCTURE = frozenset('"{}[],:')
 # Writes each scalar and each chunk of a string of a redacted Result block as compactly as JSON allows (capped_json).
 COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 # Characters of a rewritten Result block that are joined into one string at a time (``capped_json``), so its many short
@@ -889,8 +897,10 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
     ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it). A block that
     decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
-    the note with its line end and closing fence whole or not at all, like a body; it is valid JSON, so redacting it as
-    prose would replace a number that equals a secret and leave text that no longer reads as JSON.
+    and one whose rewritten text spells a secret across its tokens or its fence lines (``_spelled_across``) as
+    ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
+    JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
+    JSON.
 
     Args:
         text: The output stream.
@@ -916,7 +926,12 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         try:
             written = capped_json(redact(value, secrets), room, secrets)
         except RecursionError:
-            written = UNREDACTABLE_RESULT[:-1] if len(UNREDACTABLE_RESULT) - 1 <= room else None
+            written, note = None, UNREDACTABLE_RESULT
+        else:
+            spelled = written is not None and _spelled_across(opening, written, "\n" + closing, secrets)
+            note = UNWRITABLE_RESULT if spelled else None
+        if note is not None:
+            written = note[:-1] if len(note) - 1 <= room else None
         if not stored.add(None if written is None else written + "\n", closing):
             return stored.text()
         last = block.end()
@@ -924,12 +939,43 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     return stored.text()
 
 
+def _spelled_across(opening: str, body: str, closing: str, secrets: Sequence[str]) -> bool:
+    """Return whether a rewritten Result body spells a secret other than within one of its tokens or fence lines.
+
+    ``capped_json`` redacts every string literal (quotes included) that spells a secret, so a secret still spelled in
+    the body is either within one scalar (a number equal to a secret, which is kept) or within a ``"[REDACTED]"``
+    literal, and then it holds none of ``JSON_STRUCTURE``, or it spans tokens, as ``alpha":"bravo`` does in
+    ``{"alpha":"bravo"}``. A secret may also start in the opening fence line and end in the body, or start in the body
+    and end in its line end and the closing fence (``closing``).
+
+    Returns:
+        Whether some secret is spelled across tokens or across the edges of the body.
+    """
+    return any(
+        (not JSON_STRUCTURE.isdisjoint(secret) and secret in body)
+        or _straddles(opening, body, secret)
+        or _straddles(body, closing, secret)
+        for secret in secrets
+    )
+
+
+def _straddles(left: str, right: str, secret: str) -> bool:
+    """Return whether ``secret`` is spelled in ``left + right`` starting in ``left`` and ending in ``right``.
+
+    Only the last ``len(secret) - 1`` characters of ``left`` and the first as many of ``right`` are looked at, so the
+    text is not joined; within them every occurrence spans the edge, and the first one starts in ``left`` if any does.
+    """
+    lead = left[max(0, len(left) - len(secret) + 1) :]
+    return -1 < (lead + right[: len(secret) - 1]).find(secret) < len(lead)
+
+
 def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> str | None:
     r"""Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
 
-    A string (value or key) whose literal as written here holds a secret is written as ``[REDACTED]``: a string that
-    decodes to no secret can still be spelled as one by its escapes (a line feed written as ``\n`` spells a secret that
-    holds a backslash and an ``n``), and replacing the secret in the text would leave JSON that no longer decodes.
+    A string (value or key) whose literal as written here, quotes included, holds a secret is written as
+    ``[REDACTED]``: a string that decodes to no secret can still be spelled as one by its escapes (a line feed written
+    as ``\n`` spells a secret that holds a backslash and an ``n``) or by its quotes (a secret ``"DemoSet42"``), and
+    replacing the secret in the text would leave JSON that no longer decodes.
 
     It is otherwise the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
     ``JSON_STRING_CHUNK`` characters at a time and, unless it spells a secret, given up once its escaped text passes
@@ -988,18 +1034,17 @@ class _CappedJson:
         """Write a string literal, escaped a chunk at a time and kept only while what is escaped so far fits.
 
         JSON escapes each character on its own, so the chunks escape to the literal of the whole string. A literal that
-        spells a secret is written as the literal of ``REDACTED`` instead, and that is the literal that has to fit: one
-        that would not fit is still escaped to its end, keeping only the last characters of each chunk that a secret
-        spanning two chunks needs (``overlap``), and is given up only when it spells no secret.
+        spells a secret, quotes included, is written as the literal of ``REDACTED`` instead, and that is the literal
+        that has to fit: one that would not fit is still escaped to its end, keeping only the last characters of each
+        piece that a secret spanning two pieces needs (``overlap``), and is given up only when it spells no secret.
 
         Raises:
             _JsonTooLongError: When the literal that would be written does not fit.
         """
         parts: list[str] | None = []
-        size = 2  # the quotes
+        size = 0
         tail = ""
-        for start in range(0, len(text), JSON_STRING_CHUNK):
-            part = COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
+        for part in _literal_pieces(text):
             window = tail + part
             if any(secret in window for secret in self.secrets):
                 self.write(COMPACT_JSON.encode(REDACTED))
@@ -1012,7 +1057,7 @@ class _CappedJson:
                 parts.append(part)
         if parts is None:
             raise _JsonTooLongError
-        self.write('"' + "".join(parts) + '"')
+        self.write("".join(parts))
 
     def fit(self, size: int) -> None:
         """Require that ``size`` more characters fit.
@@ -1036,6 +1081,18 @@ class _CappedJson:
     def text(self) -> str:
         """Return what has been written."""
         return "".join([*self.blocks, *self.pending])
+
+
+def _literal_pieces(text: str) -> Iterator[str]:
+    """Yield the JSON string literal of ``text`` in pieces: a quote, each ``JSON_STRING_CHUNK`` chunk escaped, a quote.
+
+    Yields:
+        The pieces in order.
+    """
+    yield '"'
+    for start in range(0, len(text), JSON_STRING_CHUNK):
+        yield COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
+    yield '"'
 
 
 class _CappedText:

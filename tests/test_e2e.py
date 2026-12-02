@@ -1086,6 +1086,45 @@ class TestProxyAndJsonRedaction:
         assert known not in stored
 
     @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_string_whose_rewritten_literal_spells_a_secret_with_its_quotes_is_redacted(self, where: str) -> None:
+        r"""A secret that holds the quotes around a string is found in the literal written for it, quotes included.
+
+        ``\u0044emoSet42`` decodes to ``DemoSet42`` with no quote in it; written again, its literal is ``"DemoSet42"``,
+        the secret. That string becomes ``"[REDACTED]"``; the rest of the block is kept.
+        """
+        known = '"DemoSet42"'
+        block = '{"v": "\\u0044emoSet42", "n": 1}' if where == "value" else '{"\\u0044emoSet42": 1, "n": 1}'
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{block}\n```\n", [known])
+        expected = {"v": "[REDACTED]", "n": 1} if where == "value" else {"[REDACTED]": 1, "n": 1}
+        assert result_block(stored) == expected
+        assert known not in stored
+
+    @pytest.mark.parametrize(
+        ("known", "body"),
+        [
+            ('alpha":"bravo', '{"alpha" : "bravo"}'),
+            ('one","two', '["one", "two"]'),
+            ("1,23456,7", "[1, 23456, 7]"),
+            ("result\n[123", "[12345678]"),
+            ("678]\n```", "[12345678]"),
+        ],
+        ids=["key-and-value", "two-items", "numbers", "opening-fence", "closing-fence"],
+    )
+    def test_a_result_whose_rewritten_text_spells_a_secret_across_its_tokens_is_left_out_with_a_note(
+        self, known: str, body: str
+    ) -> None:
+        """A secret spelled across tokens, or across a fence line and the body, cannot be redacted string by string.
+
+        No string of the block spells the secret (a number equal to one is kept, as the fence line is), but its text as
+        written again does, for example once the spaces around ``:`` are dropped. The body is stored as the note.
+        """
+        assert known not in body
+        transcript = f"```json pr-loop-result\n{body}\n```\n"
+        stored = e2e.redact_transcript(transcript, [known])
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        assert known not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
     def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
         """A string longer than what is left of the limit is not escaped whole before its length is known.
 
