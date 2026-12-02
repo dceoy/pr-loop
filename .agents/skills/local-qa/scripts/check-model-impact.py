@@ -122,6 +122,8 @@ P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset(
 )
 # Elements without content (no closing tag), which are never left open.
 VOID_ELEMENTS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+# The elements whose end tag is tracked (RawHtml.stack); <pre> is a block.
+TRACKED_ELEMENTS = BLOCK_ELEMENTS - VOID_ELEMENTS
 # Raw HTML tags, as CommonMark scans them (an attribute value may not hold a
 # line break here, as these are matched within one line).
 TAG_ATTRIBUTE = (
@@ -303,43 +305,43 @@ class RawHtml:
         self.name = ""
         self.closing = False
         self.joined = False
-        # The <pre> and <code> elements open in raw HTML, by name: a closing
-        # tag only closes an element of its own name.
-        self.open_code = dict.fromkeys(CODE_ELEMENTS, 0)
-        # The block elements open in raw HTML or a paragraph, by name.
-        self.open_blocks = dict.fromkeys(BLOCK_ELEMENTS - VOID_ELEMENTS, 0)
+        # The elements open in raw HTML or a paragraph (block elements and
+        # <pre>), outermost first: a closing tag closes the nearest open
+        # element of its name and so every one opened inside it.
+        self.stack: list[str] = []
+        # The <code> elements open. <code> is a formatting element, which the
+        # parser reopens in the text after the end tag of an element that
+        # held it (as in "<p><code>x</p>y"): only "</code>" closes it.
+        self.open_code = 0
         # Whether the tag just closed ends a line (breaks_line).
         self.broke = False
 
     @property
     def code(self) -> int:
-        return sum(self.open_code.values())
+        """How many <pre> and <code> elements are open."""
+        return self.stack.count("pre") + self.open_code
 
     def breaks_line(self, name: str, closing: bool, in_paragraph: bool = False) -> bool:
         """Whether a raw tag ends a line in the rendered HTML (see
-        BLOCK_ELEMENTS), and track the block elements it opens or closes."""
+        BLOCK_ELEMENTS), and track the elements it opens or closes."""
         if name == "br":
             return True
-        if closing:
-            if name == "p":
-                self.open_blocks["p"] = max(0, self.open_blocks["p"] - 1)
-                return True
-            if self.open_blocks.get(name):
-                self.open_blocks[name] -= 1
-                return True
+        if name == "code":
+            self.open_code = max(0, self.open_code - 1) if closing else self.open_code + 1
             return False
-        if name in self.open_blocks:
-            self.open_blocks[name] += 1
-        in_paragraph = in_paragraph or bool(self.open_blocks["p"])
+        if closing:
+            if name in self.stack:
+                # The parser closes the elements opened inside it as well.
+                del self.stack[len(self.stack) - 1 - self.stack[::-1].index(name) :]
+                return name in BLOCK_ELEMENTS
+            return name == "p"
+        in_paragraph = in_paragraph or "p" in self.stack
+        if "p" in self.stack and name in P_CLOSING_ELEMENTS:
+            # The parser closes the <p> (and what is open inside it) first.
+            del self.stack[len(self.stack) - 1 - self.stack[::-1].index("p") :]
+        if name in TRACKED_ELEMENTS:
+            self.stack.append(name)
         return name in BLOCK_ELEMENTS or (in_paragraph and name in P_CLOSING_ELEMENTS)
-
-    def code_tag(self, name: str, closing: bool) -> None:
-        """Open or close a <pre> or <code> element (other names are ignored)."""
-        if name in self.open_code:
-            if not closing:
-                self.open_code[name] += 1
-            elif self.open_code[name]:
-                self.open_code[name] -= 1
 
     def open_tag(self, name: str, closing: bool) -> None:
         self.mode, self.name, self.closing, self.expect_value = "tag", name.lower(), closing, False
@@ -347,7 +349,6 @@ class RawHtml:
     def close_tag(self) -> None:
         self.mode = "data"
         self.broke = self.breaks_line(self.name, self.closing)
-        self.code_tag(self.name, self.closing)
 
     def scan_tag(self, text: str, i: int) -> int:
         """Advance through a tag that is open at text[i]; return where it stops."""
@@ -933,15 +934,17 @@ def paragraph_lines(
         elif tag and not TAGFILTER_RE.match(text, i):
             # A tag inside a comment open from before is part of the comment.
             hidden[i : tag.end()] = b"\1" * (tag.end() - i)
-            if not comment and raw.breaks_line(
-                (tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)), in_paragraph=True
-            ):
-                breaks.add(tag.end() - 1)
-            if not comment and (tag.group(2) or tag.group(4)).lower() in CODE_ELEMENTS:
-                if not raw.code and not tag.group(3):
+            if not comment:
+                was_code = raw.code
+                if raw.breaks_line(
+                    (tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)), in_paragraph=True
+                ):
+                    breaks.add(tag.end() - 1)
+                # Raw code opens, or closes (by its own end tag, or that of an
+                # element that holds it), at this tag.
+                if not was_code and raw.code:
                     code_start = tag.end()
-                raw.code_tag((tag.group(2) or tag.group(4)).lower(), closing=bool(tag.group(3)))
-                if not raw.code and code_start is not None:
+                elif was_code and not raw.code and code_start is not None:
                     in_code[code_start:i] = b"\1" * (i - code_start)
                     code_start = None
             i = tag.end()
@@ -1832,6 +1835,41 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'open single-quoted value closed by an apostrophe in a code span',
         "<div title='unfinished\n\n`it's`\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        'pre closed by the end tag of its ancestor, declaration after it',
+        '<div><pre>example</div>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'pre closed by the end tag of its ancestor, duplicate declaration',
+        'Model-Impact: updated -- a ↔ b\n\n<div><pre>example</div>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'pre closed by its own end tag, declaration after it',
+        '<div><pre>example</pre></div>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'declaration inside a pre that an ancestor end tag does not close',
+        '<div><pre>\nModel-Impact: none -- typo\n</div>\n\nModel-Impact: updated -- a ↔ b\n',
+        0,
+    ),
+    (
+        'pre closed by the end tag of the p that its start tag closed',
+        '<div><p><pre>x</p>\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'code reopened after the end tag of its ancestor stays code',
+        '<p><code>x</p>\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'code closed by its own end tag after an ancestor end tag',
+        '<div><code>x</div></code>\nModel-Impact: none -- typo\n',
         0,
     ),
 )
