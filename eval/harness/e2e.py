@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -553,6 +553,18 @@ class LiveGitHub:
         return live
 
 
+def ref_path(ref: str) -> str:
+    """Return a Git ref name as it is written in a REST path: each ``/``-separated component percent-encoded.
+
+    A branch name may hold characters that a URL treats specially (``release#2`` is a valid branch, but ``#`` starts a
+    fragment that never reaches GitHub, which would then act on ``release``), so the path names exactly this ref.
+
+    Returns:
+        The ref with every character other than letters, digits, ``_.-~``, and ``/`` percent-encoded.
+    """
+    return quote(ref, safe="/")
+
+
 def _evidence_binding(pr: JsonObject) -> tuple[object, ...]:
     """Return what ties a PR's evidence to the PR: head, base, and test-merge SHAs and the head and base refs.
 
@@ -712,9 +724,9 @@ class OperatorRepo:
             return
         for number in self.prs.values():
             self.github.api("PATCH", f"/repos/{self.repo}/pulls/{number}", {"state": "closed"})
-        refs = self.github.api_pages("GET", f"/repos/{self.repo}/git/matching-refs/heads/{self.prefix}/")
+        refs = self.github.api_pages("GET", f"/repos/{self.repo}/git/matching-refs/{ref_path(f'heads/{self.prefix}/')}")
         for ref in refs:
-            self.github.api("DELETE", f"/repos/{self.repo}/git/{ref['ref']}")
+            self.github.api("DELETE", f"/repos/{self.repo}/git/{ref_path(ref['ref'])}")
         log(f"closed {len(self.prs)} PR(s) and deleted {len(refs)} branch(es) under {self.prefix}/ in {self.repo}")
 
 
@@ -1909,7 +1921,7 @@ def _uninitialized(github: LiveGitHub, target: JsonObject) -> str:
     if not default_branch:
         return f"{target['full_name']} has no default branch; use an initialized repository"
     try:
-        github.api("GET", f"/repos/{target['full_name']}/git/ref/heads/{default_branch}")
+        github.api("GET", f"/repos/{target['full_name']}/git/ref/{ref_path(f'heads/{default_branch}')}")
     except RuntimeError as exc:
         return f"{target['full_name']} has no {default_branch} branch; use an initialized repository ({exc})"
     return ""

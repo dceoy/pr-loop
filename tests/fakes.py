@@ -8,6 +8,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import e2e
 from scenario import run_bounded as real_run_bounded
@@ -37,6 +38,11 @@ def completed(
 ) -> subprocess.CompletedProcess[str]:
     """Build a finished process result."""
     return subprocess.CompletedProcess(list(cmd), returncode, stdout, stderr)
+
+
+def served_path(path: str) -> str:
+    """Return a request path as GitHub resolves it: without a ``#`` fragment, then percent-decoded."""
+    return unquote(urlsplit(path).path)
 
 
 def pr_refs(prompt: str) -> list[str]:
@@ -178,6 +184,8 @@ class FakeGh:
             return completed(cmd, 1, "", "HTTP 409 Git Repository is empty\n")
         if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
             return completed(cmd, 1, "", "boom\n")
+        if method == "DELETE" and "/git/refs/" in path:
+            return self._delete_ref(cmd, path)
         body = self._route(method, path, token)
         if "--paginate" in cmd:
             body = [] if self.empty_pages else [body]
@@ -276,7 +284,15 @@ class FakeGh:
         return repository
 
     def _branch_ref(self, path: str, _token: str) -> JsonValue:
-        return {"ref": path.split("/git/ref/", 1)[1]}
+        return {"ref": served_path(path).split("/git/ref/", 1)[1]}
+
+    def _delete_ref(self, cmd: list[str], path: str) -> subprocess.CompletedProcess[str]:
+        """Delete the one ref that GitHub resolves the path to; a ref that does not exist is an error, as on GitHub."""
+        ref = served_path(path).split("/git/", 1)[1]
+        if not any(entry["ref"] == ref for entry in self.refs):
+            return completed(cmd, 1, "", "HTTP 422 Reference does not exist\n")
+        self.refs = [entry for entry in self.refs if entry["ref"] != ref]
+        return completed(cmd)
 
     def set_merge(self, number: int, merge: str, parents: list[str], *, ref: bool = True) -> None:
         """Expose a test-merge commit on a PR with the given ordered parents and, optionally, its merge ref."""

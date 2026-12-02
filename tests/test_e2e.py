@@ -19,7 +19,7 @@ import result as result_module
 from result import ci_verdict, scope_verdicts
 from scenario import git, load_all, validate
 
-from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
+from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs, served_path
 from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
 
 if TYPE_CHECKING:
@@ -607,6 +607,27 @@ class TestTargets:
         with e2e.OperatorRepo("o/r", "e2e/run/s", TOKENS, keep=True) as repo:
             repo.prs["feature"] = 9
         assert fake.requests == []
+
+    def test_cleanup_of_a_branch_with_a_hash_deletes_that_branch_and_not_its_prefix(self, fake: FakeGh) -> None:
+        """``release#2`` is a valid branch; its DELETE must name it, not ``release`` (``#`` would start a fragment).
+
+        ``release#2`` is listed first, so a cleanup that resolved it to ``release`` would delete ``release`` and then
+        fail on the second DELETE, leaving ``release#2`` behind.
+        """
+        fake.refs = [{"ref": "refs/heads/e2e/run/release#2"}, {"ref": "refs/heads/e2e/run/release"}]
+        with e2e.OperatorRepo("o/r", "e2e/run", TOKENS, keep=False):
+            pass
+        deleted = [served_path(path) for method, path, _, _ in fake.requests if method == "DELETE"]
+        assert deleted == ["/repos/o/r/git/refs/heads/e2e/run/release#2", "/repos/o/r/git/refs/heads/e2e/run/release"]
+        assert fake.refs == []
+
+    @pytest.mark.parametrize("branch", ["release#2", "main?x=1", "trunk%41"])
+    def test_the_default_branch_check_reads_exactly_that_branch(self, fake: FakeGh, branch: str) -> None:
+        """The check of the default branch names it whole, so ``release#2`` is not checked as ``release``."""
+        github = e2e.LiveGitHub("o/r", TOKENS)
+        assert not e2e._uninitialized(github, {"full_name": "o/r", "default_branch": branch})
+        ((_, path, _, _),) = fake.requests
+        assert served_path(path) == f"/repos/o/r/git/ref/heads/{branch}"
 
 
 class TestSecrets:
