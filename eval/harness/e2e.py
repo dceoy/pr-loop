@@ -78,8 +78,11 @@ REPO_RE = re.compile(
 SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGNORECASE)
 SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
 MIN_SECRET_LENGTH = 8
-# One JSON string literal: no raw quote, backslash, or control character, and only the escapes that JSON defines.
-JSON_STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
+# What decides where a JSON string literal may start and end: an escape that JSON defines (``\"`` among them, a quote
+# that starts a literal but cannot end one), a quote, or what no literal can hold (a backslash that starts no valid
+# escape, a control character). Backslashes pair up from the start of their run whichever quote a literal starts at, so
+# whether a quote is escaped does not depend on where a reader starts decoding.
+JSON_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\\x00-\x1f]')
 REDACTED = "[REDACTED]"
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -863,14 +866,35 @@ def redact_transcript(text: str, secrets: Sequence[str]) -> str:
 def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
     """Redact output that is not a decoded Result block: each JSON string literal as it decodes, then the text.
 
-    Every JSON string literal whose decoded value holds a secret is replaced by the literal of its redacted value, so
-    no JSON in it decodes to a secret; then the text as a whole is redacted (``redact``).
+    A reader may start decoding at any quote, and prose can hold a quote that closes nothing (``note "oops`` before a
+    JSON object), so literals are not paired from the left: every quote that is not inside an escape ends the literal
+    that started at the earliest quote since the previous such quote (or since the last character no literal can hold),
+    and starts the next one. A literal that starts later and ends at the same quote decodes to a suffix of that one, so
+    it holds a secret only when that one does. Each literal whose decoded value holds a secret is replaced by the
+    literal of its redacted value, keeping the quote it ends at for the literal that starts there; then the text as a
+    whole is redacted (``redact``).
 
     Returns:
-        The redacted text.
+        The redacted text, in which no JSON string literal decodes to a value that holds a secret.
     """
-    text = JSON_STRING_RE.sub(lambda literal: _redacted_literal(literal.group(0), secrets), text)
-    return cast("str", redact(text, secrets))
+    pieces: list[str] = []
+    last = 0
+    start: int | None = None  # where the earliest literal that is still open starts
+    for token in JSON_TOKEN_RE.finditer(text):
+        if token.group() == '"':
+            if start is not None:
+                literal = text[start : token.end()]
+                redacted = _redacted_literal(literal, secrets)
+                if redacted != literal:
+                    pieces += [text[last:start], redacted[:-1]]
+                    last = token.start()  # the closing quote stays, as the opening quote of the next literal
+            start = token.start()
+        elif token.group() == '\\"':
+            start = token.start() + 1 if start is None else start
+        elif len(token.group()) == 1:
+            start = None  # a stray backslash or a control character: no literal spans it
+    pieces.append(text[last:])
+    return cast("str", redact("".join(pieces), secrets))
 
 
 def _redacted_literal(literal: str, secrets: Sequence[str]) -> str:

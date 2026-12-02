@@ -984,6 +984,25 @@ class TestProxyAndJsonRedaction:
         assert spelling not in stored
         assert self.ESCAPED_WORD not in stored
 
+    @pytest.mark.parametrize("prose", ['note "oops ', 'quoting \\" then '], ids=["unclosed-quote", "escaped-quote"])
+    @pytest.mark.parametrize("spelling", SPELLINGS)
+    def test_json_after_a_quote_that_closes_nothing_in_prose_is_redacted_as_it_decodes(
+        self, spelling: str, prose: str
+    ) -> None:
+        """A quote in free text before a JSON object does not pair with the object's quotes and hide its literals.
+
+        The stored transcript is cut where the object starts, and the object decodes with the secret redacted and the
+        other literal as it was written.
+        """
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {self.ESCAPED_WORD})
+        transcript = f'{prose}{{"token": "{spelling}", "kept": "b\\u0026c"}}\n'
+        stored = e2e.redact_transcript(transcript, secrets)
+        before, after = stored.split("{", 1)
+        assert before == prose
+        assert json.loads("{" + after) == {"token": "[REDACTED]", "kept": "b&c"}
+        assert spelling not in stored
+        assert self.ESCAPED_WORD not in stored
+
     def test_a_transcript_without_secrets_in_its_json_is_stored_as_written(self) -> None:
         """Only a JSON string that decodes to a secret is rewritten; other literals and a valid Result keep their text.
 
