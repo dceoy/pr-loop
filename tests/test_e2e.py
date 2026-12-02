@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import e2e
 import pytest
+import result as result_module
 from result import ci_verdict, scope_verdicts
 from scenario import git, load_all, validate
 
@@ -802,6 +803,89 @@ class TestProxyAndJsonRedaction:
         for text in (transcript, report):
             assert credential not in text
             assert json.dumps(credential)[1:-1] not in text
+
+    # A pseudo credential whose repr spelling ('model"auth\\9f8e7d6c', backslash doubled) is neither its raw nor its
+    # JSON spelling (model\"auth\\9f8e7d6c).
+    QUOTED = 'model"auth\\9f8e7d6c'
+
+    def run_reporting(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        scenario_id: str,
+    ) -> tuple[dict[str, str], str]:
+        """Run one scenario through ``main`` with ``QUOTED`` passed to the agent, and no transcripts saved.
+
+        Returns:
+            The text of ``report.json`` and ``summary.json``, and what the run printed.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author", E2E_REVIEWER_TOKEN="reviewer")
+        monkeypatch.setenv("MODEL_AUTH", self.QUOTED)
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path)]
+        argv += ["--scenario", scenario_id]
+        assert e2e.main([*argv, "--agent-env", "MODEL_AUTH"]) == 1
+        stored = {
+            "report.json": (tmp_path / scenario_id / "report.json").read_text(encoding="utf-8"),
+            "summary.json": (tmp_path / "summary.json").read_text(encoding="utf-8"),
+        }
+        return stored, capsys.readouterr().out
+
+    def assert_no_spelling_of_quoted(self, texts: Sequence[str]) -> None:
+        """No text holds the credential as written, as JSON writes it, or as ``repr`` writes it."""
+        spellings = (self.QUOTED, 'model\\"auth\\\\9f8e7d6c', 'model"auth\\\\9f8e7d6c', "9f8e7d6c")
+        assert not [spelling for spelling in spellings for text in texts if spelling in text]
+
+    def test_a_result_that_fails_validation_shows_the_offending_value_redacted(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A status that is the passed credential fails validation; its diagnostic shows it redacted before ``repr``.
+
+        Both JSON files and the printed failure hold ``'[REDACTED]'`` where the status is quoted.
+        """
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, status=self.QUOTED))
+
+        fake.agent = agent
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "stale-head")
+        failure = "ResultError: status '[REDACTED]' not in ('success', 'stopped', 'unsupported')"
+        assert json.loads(stored["report.json"])["failures"] == [failure]
+        assert json.loads(stored["summary.json"]) == {"stale-head": {"outcome": "error", "failures": [failure]}}
+        assert printed == f"error stale-head\n      {failure}\n"
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
+    def test_an_expectation_that_does_not_hold_shows_the_actual_value_redacted(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A feedback blocker that holds the credential fails an expectation; the actual value is shown redacted."""
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            blockers = [f"waiting for {self.QUOTED}"]
+            entries = [
+                pr_entry(i, pr=ref, entry_phase="triage", feedback_blockers=blockers)
+                for i, ref in enumerate(pr_refs(prompt), start=1)
+            ]
+            return agent_output(result_of(entries, status="stopped"))
+
+        fake.agent = agent
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "changes-requested")
+        mismatch = (
+            "the approval blocker is reported: result.prs.feature.feedback_blockers contains 'awaiting_re_review' "
+            "failed (actual ['waiting for [REDACTED]'])"
+        )
+        assert mismatch in json.loads(stored["report.json"])["failures"]
+        assert mismatch in json.loads(stored["summary.json"])["changes-requested"]["failures"]
+        assert f"      {mismatch}\n" in printed
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
+    def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
+        """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
+        with result_module.diagnostics_redacted(lambda _value: "[REDACTED]"):
+            assert result_module.shown("x") == "[REDACTED]"
+        with pytest.raises(result_module.ResultError, match=r"status 'odd' not in"):
+            result_module.validate_result(result_of([pr_entry(1)], status="odd"))
 
     @pytest.mark.parametrize("value", ['say "hi"/bye\\now', "café/☃-value"], ids=["escapes", "non-ascii"])
     def test_every_json_spelling_of_a_secret_is_redacted(self, value: str) -> None:

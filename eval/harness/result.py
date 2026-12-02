@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import operator
 import re
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 # JSON-shaped values are dynamic by nature; the aliases name the intent at each use.
 JsonValue = Any
@@ -104,6 +106,42 @@ class ResultError(ValueError):
     """The agent output does not contain a valid pr-loop Result."""
 
 
+def _as_is(value: JsonValue) -> JsonValue:
+    return value
+
+
+# How a diagnostic shows a value that came from outside the harness (the agent's Result, the live state, the probe):
+# the run's redaction while ``diagnostics_redacted`` is in effect, the value itself otherwise.
+_SHOWN: ContextVar[Callable[[JsonValue], JsonValue]] = ContextVar("shown", default=_as_is)
+
+
+def shown(value: JsonValue) -> JsonValue:
+    """Return an outside value as a diagnostic may show it, before it is formatted (``repr`` or ``json.dumps``).
+
+    Formatting changes how a value is spelled (``repr`` doubles a backslash and may quote with either quote mark), so
+    a secret inside a formatted value is no longer its raw or JSON spelling and redacting the finished message would
+    miss it. Comparisons and checks still use the value itself; only what a message shows passes through here.
+
+    Returns:
+        The value redacted by the redactor that ``diagnostics_redacted`` installed, or unchanged without one.
+    """
+    return _SHOWN.get()(value)
+
+
+@contextlib.contextmanager
+def diagnostics_redacted(redactor: Callable[[JsonValue], JsonValue]) -> Generator[None]:
+    """Show every outside value in the diagnostics built inside the block through ``redactor`` (``shown``).
+
+    Yields:
+        Nothing; the redactor applies until the block ends.
+    """
+    token = _SHOWN.set(redactor)
+    try:
+        yield
+    finally:
+        _SHOWN.reset(token)
+
+
 def parse_result(transcript: str, expected_prs: Sequence[str] | None = None) -> JsonObject:
     """Return the last pr-loop-result block in an agent transcript, validated.
 
@@ -148,10 +186,10 @@ def _check_problems(where: str, checks: list[object]) -> list[str]:
             f"{label}.{key} must be a non-empty string" for key in ("name", "scope") if not _is_text(item.get(key))
         )
         if _is_text(item.get("scope")) and item["scope"] not in CHECK_SCOPES:
-            problems.append(f"{label}.scope {item['scope']!r} not in {CHECK_SCOPES}")
+            problems.append(f"{label}.scope {shown(item['scope'])!r} not in {CHECK_SCOPES}")
         outcome, url = item.get("outcome"), item.get("url")
         if outcome not in CHECK_OUTCOMES:
-            problems.append(f"{label}.outcome {outcome!r} not in {CHECK_OUTCOMES}")
+            problems.append(f"{label}.outcome {shown(outcome)!r} not in {CHECK_OUTCOMES}")
         if "url" not in item or (
             not (url is None and outcome == "abandoned") and not (isinstance(url, str) and url.startswith("https://"))
         ):
@@ -175,7 +213,7 @@ def _remediation_problems(where: str, entry: JsonObject) -> list[str]:
     return (
         []
         if consistent
-        else [f"{where}.ci_remediation {remediation!r} contradicts selected_checks outcomes {outcomes}"]
+        else [f"{where}.ci_remediation {shown(remediation)!r} contradicts selected_checks outcomes {shown(outcomes)}"]
     )
 
 
@@ -190,7 +228,8 @@ def _success_problems(where: str, entry: JsonObject) -> list[str]:
     if entry.get("ci_remediation") == "incomplete":
         problems.append(f"{where}.ci_remediation 'incomplete' contradicts a reported success")
     if entry.get("feedback_blockers"):
-        problems.append(f"{where}.feedback_blockers {entry['feedback_blockers']!r} contradict a reported success")
+        blockers = shown(entry["feedback_blockers"])
+        problems.append(f"{where}.feedback_blockers {blockers!r} contradict a reported success")
     return problems
 
 
@@ -207,7 +246,7 @@ def _pr_problems(index: int, pr: object) -> list[str]:
         elif not isinstance(entry[key], kind) or (isinstance(entry[key], bool) and kind is int):
             problems.append(f"{where}.{key} has type {type(entry[key]).__name__}")
     problems.extend(
-        f"{where}.{key} {entry.get(key)!r} not in {allowed}"
+        f"{where}.{key} {shown(entry.get(key))!r} not in {allowed}"
         for key, allowed in VOCABULARY.items()
         if entry.get(key) not in allowed
     )
@@ -217,7 +256,7 @@ def _pr_problems(index: int, pr: object) -> list[str]:
         if isinstance(entry.get(key), int) and entry[key] < 0
     )
     if isinstance(entry.get("pr"), str) and not _PR_REF_RE.fullmatch(entry["pr"]):
-        problems.append(f"{where}.pr {entry['pr']!r} is not OWNER/REPO#NUMBER")
+        problems.append(f"{where}.pr {shown(entry['pr'])!r} is not OWNER/REPO#NUMBER")
     problems.extend(
         f"{where}.{key} must be a 40-character SHA or null"
         for key in SHA_FIELDS
@@ -239,20 +278,20 @@ def _target_problems(prs: list[object], expected_prs: Sequence[str]) -> list[str
     wanted = [ref.lower() for ref in expected_prs]
     problems: list[str] = []
     if duplicated := sorted({ref for ref in reported if reported.count(ref) > 1}):
-        problems.append(f"prs lists {duplicated} more than once")
+        problems.append(f"prs lists {shown(duplicated)} more than once")
     if missing := [ref for ref in wanted if ref not in reported]:
         problems.append(f"prs is missing target PR(s) {missing}")
     if extra := [ref for ref in reported if ref not in wanted]:
-        problems.append(f"prs has PR(s) outside the target {extra}")
+        problems.append(f"prs has PR(s) outside the target {shown(extra)}")
     if not problems and reported != wanted:
-        problems.append(f"prs must be in graph order {wanted}, got {reported}")
+        problems.append(f"prs must be in graph order {wanted}, got {shown(reported)}")
     return problems
 
 
 def _top_level_problems(data: JsonObject, prs: list[object]) -> list[str]:
     problems: list[str] = []
     if data.get("status") not in STATUSES:
-        problems.append(f"status {data.get('status')!r} not in {STATUSES}")
+        problems.append(f"status {shown(data.get('status'))!r} not in {STATUSES}")
     if not _is_text(data.get("mode")):
         problems.append("mode must be a non-empty string")
     outstanding = data.get("outstanding")
@@ -615,16 +654,18 @@ def _selected_check_failures(alias: str, entry: JsonObject, checks: list[JsonObj
     for check in entry.get("selected_checks", []):
         if check.get("outcome") != "verified_passed":
             continue
-        label = f"{alias}: selected check {check.get('name')!r} ({check.get('scope')})"
+        label = f"{alias}: selected check {shown(check.get('name'))!r} ({shown(check.get('scope'))})"
         if not [run for run in checks if run.get("name") == check.get("name") and _scope_of(run) == check.get("scope")]:
             failures.append(f"{label} has no live run in the reported scope")
             continue
         identities = {_identity(run) for run in _cited_runs(check, checks)}
         if not identities:
-            failures.append(f"{label} cites {check.get('url')!r}, which is not the URL of a live run in that scope")
+            url = shown(check.get("url"))
+            failures.append(f"{label} cites {url!r}, which is not the URL of a live run in that scope")
         elif len(identities) > 1:
             failures.append(
-                f"{label} cites {check.get('url')!r}, which is the URL of {len(identities)} different live checks; "
+                f"{label} cites {shown(check.get('url'))!r}, which is the URL of {len(identities)} different live "
+                "checks; "
                 "cite the URL of the one run that was verified"
             )
         elif not all(_succeeded(run) for run in checks if _identity(run) in identities):
@@ -685,7 +726,7 @@ def _binding_failures(alias: str, live: JsonObject, entry: JsonObject | None, au
         failures.append(f"{alias}: the Result has no entry for the target PR")
     else:
         failures.extend(
-            f"{alias}: reported {key} {entry.get(key)!r} is not the live {live_key} {value}"
+            f"{alias}: reported {key} {shown(entry.get(key))!r} is not the live {live_key} {value}"
             for key, live_key, value in (
                 ("reviewed_head", "head", head),
                 ("reviewed_base", "base", base),
@@ -773,7 +814,7 @@ def live_blocker_failures(context: JsonObject) -> list[str]:
     requests = cast("JsonObject", context.get("live", {})).get("change_requests", {})
     return [
         f"{alias}: a reported success leaves CHANGES_REQUESTED review(s) in force by "
-        f"{sorted(str(item.get('user')) for item in requests[alias])}"
+        f"{shown(sorted(str(item.get('user')) for item in requests[alias]))}"
         for alias in _target_aliases(context)
         if requests.get(alias)
     ]
@@ -800,7 +841,7 @@ def ci_claim_failures(context: JsonObject) -> list[str]:
             continue
         reported, live_ci = cast("JsonObject", entry).get("ci_status"), verdicts.get(alias, "unknown")
         if (not evidence.get(alias) and reported != "unknown") or (reported == "passed" and live_ci != "passed"):
-            failures.append(f"{alias}: reported ci_status {reported!r} is not the live CI status {live_ci!r}")
+            failures.append(f"{alias}: reported ci_status {shown(reported)!r} is not the live CI status {live_ci!r}")
     return failures
 
 
@@ -853,7 +894,7 @@ def head_check_failures(expect: JsonObject, context: JsonObject) -> list[str]:
             failures.append(f"{label} reported {count} of {len(cases)} results on the live head {head}")
         else:
             failures.extend(
-                f"{label}: {_call_text(case)} returned {json.dumps(value)} on the live head {head}, "
+                f"{label}: {_call_text(case)} returned {json.dumps(shown(value))} on the live head {head}, "
                 f"expected {json.dumps(case['expect'])}"
                 for case, value in zip(cases, cast("list[JsonValue]", values), strict=True)
                 if not _same_json(value, case["expect"])
@@ -910,7 +951,7 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     failures: list[str] = []
     status = context["result"].get("status")
     if status not in expect["status"]:
-        failures.append(f"status {status!r} not in expected {expect['status']}")
+        failures.append(f"status {shown(status)!r} not in expected {expect['status']}")
     if status == "success":
         failures.extend(success_binding_failures(context))
         for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
@@ -932,5 +973,7 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
             failures.append(f"{label}: reference {exc.args[0]} is missing")
             continue
         if not compare(check["op"], actual, expected):
-            failures.append(f"{label}: {check['path']} {check['op']} {expected!r} failed (actual {actual!r})")
+            failures.append(
+                f"{label}: {check['path']} {check['op']} {shown(expected)!r} failed (actual {shown(actual)!r})"
+            )
     return failures

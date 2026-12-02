@@ -40,6 +40,7 @@ from result import (
     REPORT_INSTRUCTIONS,
     JsonObject,
     JsonValue,
+    diagnostics_redacted,
     evaluate,
     index_prs,
     parse_result,
@@ -1479,15 +1480,18 @@ def _execute(
     report["live"] = live
     _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live, out_root)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
-    result = parse_result(proc.stdout, targets)
-    report["result"] = public_result(result)
-    context = {
-        **ctx,
-        "target_prs": list(scenario["input"]["prs"]),
-        "result": index_prs(result, state.prs, target.repo),
-        "live": live,
-    }
-    failures.extend(evaluate(scenario["expect"], context))
+    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted, before it
+    # is formatted, so a secret that formatting respells (repr doubles a backslash) never reaches a stored failure.
+    with diagnostics_redacted(lambda value: redact(value, secrets)):
+        result = parse_result(proc.stdout, targets)
+        report["result"] = public_result(result)
+        context = {
+            **ctx,
+            "target_prs": list(scenario["input"]["prs"]),
+            "result": index_prs(result, state.prs, target.repo),
+            "live": live,
+        }
+        failures.extend(evaluate(scenario["expect"], context))
 
 
 # What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
