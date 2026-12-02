@@ -459,6 +459,55 @@ class TestValidate:
         assert any("input.prompt" in p for p in validate(promptless))
 
     @pytest.mark.parametrize(
+        "op",
+        [{"op": "push", "branches": ["main"]}, {"op": "branch", "name": "early", "from": "main"}],
+        ids=["push", "branch-from"],
+    )
+    def test_main_cannot_be_pushed_or_branched_from_before_its_first_commit(self, op: JsonObject) -> None:
+        """``git init`` creates no ``refs/heads/main``, so a push of it or a branch from it fails until it has a commit.
+
+        The same op after the first commit to ``main`` is valid, as in every bundled scenario.
+        """
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        early = copy.deepcopy(scenario)
+        early["fixture"].insert(0, op)
+        assert validate(early) == ["fixture[0]: branch 'main' has no commit yet"]
+        later = copy.deepcopy(scenario)
+        later["fixture"].insert(1, op)
+        assert validate(later) == []
+
+    def test_a_pr_alias_with_a_dot_is_rejected_where_it_is_defined_as_resolve_cannot_look_it_up(self) -> None:
+        """``resolve()`` splits a reference at each dot, so ``${pr_url.feature.v2}`` never finds alias ``feature.v2``.
+
+        Validation follows the same rule: the alias is refused at its definition and the reference is unknown, so the
+        definition fails before any fixture is created instead of in the prompt after it.
+        """
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        scenario["fixture"][5]["alias"] = "feature.v2"
+        scenario["input"]["prompt"] = "Run pr-loop on ${pr_url.feature.v2}."
+        problems = validate(scenario)
+        assert "fixture[5]: alias has an invalid value" in problems
+        assert "input: unknown PR alias in ${pr_url.feature.v2}" in problems
+        state = FixtureState(branches={"main": "main"}, prs={"feature.v2": 7})
+        state.pr_url["feature.v2"] = "https://github.com/OWNER/REPO/pull/7"
+        with pytest.raises(KeyError):
+            resolve(scenario["input"]["prompt"], state.context("OWNER/REPO", {}))
+
+    def test_a_branch_reference_is_checked_by_the_parts_resolve_splits_it_into(self) -> None:
+        """A branch named ``release.v2`` is valid, but ``${branch.release.v2}`` is not found at run time or here."""
+        scenario = mutated("fixture.2.name", "release.v2")
+        scenario["fixture"][3]["branch"] = "release.v2"
+        scenario["fixture"][4]["branches"] = ["release.v2"]
+        scenario["fixture"][5]["head"] = "release.v2"
+        assert validate(scenario) == []
+        scenario["input"]["prompt"] = "Look at ${branch.release.v2}."
+        assert validate(scenario) == ["input: unknown branch in branch.release.v2"]
+        state = FixtureState(branches={"main": "main", "release.v2": "release.v2"}, prs={"pr": 7})
+        state.pr_url["pr"] = "https://github.com/OWNER/REPO/pull/7"
+        with pytest.raises(KeyError):
+            resolve(scenario["input"]["prompt"], state.context("OWNER/REPO", {}))
+
+    @pytest.mark.parametrize(
         "ref",
         [
             "$fixture.unknown",

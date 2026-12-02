@@ -72,6 +72,9 @@ COMMENT_INT_FIELDS = ("line", "start_line")
 REQUIRED_COMMENT_FIELDS = ("path", "body")
 _INTERPOLATION_RE = re.compile(r"\$\{([^}]+)\}")
 _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
+# A PR alias is the one path component after the root of every reference to it (``${pr_url.ALIAS}``,
+# ``$pr_number.ALIAS``, ``live.pr.ALIAS``, ``result.prs.ALIAS``), which resolve() splits at each dot.
+_ALIAS_RE = re.compile(r"[A-Za-z0-9_-]+")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 # A scenario ID names the report directory under --out, a disposable repository, and a branch prefix: one path
@@ -89,6 +92,10 @@ def _string(value: object) -> bool:
 
 def _record_name(value: object) -> bool:
     return isinstance(value, str) and _RECORD_RE.fullmatch(value) is not None
+
+
+def _alias_name(value: object) -> bool:
+    return isinstance(value, str) and _ALIAS_RE.fullmatch(value) is not None
 
 
 def _text_list(value: object) -> bool:
@@ -163,7 +170,7 @@ FIELD_TYPES: dict[str, Callable[[object], bool]] = {
     "message": _string,
     "record": _record_name,
     "branches": _text_list,
-    "alias": _text,
+    "alias": _alias_name,
     "head": _text,
     "base": _text,
     "title": _string,
@@ -452,6 +459,9 @@ class _Scope:
     """Names defined so far while walking a fixture."""
 
     branches: set[str] = field(default_factory=lambda: {"main"})
+    # Branches that point at a commit: ``main`` is unborn (``git init`` creates no ref) until its first commit, and
+    # only a branch with a commit can be pushed or branched from.
+    born: set[str] = field(default_factory=set[str])
     records: set[str] = field(default_factory=set[str])
     shas: set[str] = field(default_factory=set[str])  # records of commit ops, whose value is a commit SHA
     non_text: set[str] = field(default_factory=set[str])  # records whose value is not a string (review IDs, lists)
@@ -479,19 +489,30 @@ def _define_record(where: str, name: str, scope: _Scope, *kinds: set[str]) -> li
 
 def _check_commit(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown branch {op['branch']!r}"] if op["branch"] not in scope.branches else []
+    scope.born.add(op["branch"])
     return problems + _define_record(where, op["record"], scope, scope.shas)
+
+
+def _unborn(where: str, name: str, scope: _Scope) -> list[str]:
+    """Return a problem when a defined branch has no commit yet (the initial ``main`` before its first commit)."""
+    if name in scope.branches and name not in scope.born:
+        return [f"{where}: branch {name!r} has no commit yet"]
+    return []
 
 
 def _check_branch(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown source branch {op['from']!r}"] if op["from"] not in scope.branches else []
+    problems.extend(_unborn(where, op["from"], scope))
     if op["name"] in scope.branches:
         problems.append(f"{where}: branch {op['name']!r} is already defined")
     scope.branches.add(op["name"])
+    scope.born.add(op["name"])
     return problems
 
 
 def _check_push(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown branch {name!r} in push" for name in op["branches"] if name not in scope.branches]
+    problems.extend(problem for name in op["branches"] for problem in _unborn(where, name, scope))
     scope.pushed.update(op["branches"])
     return problems
 
@@ -641,8 +662,13 @@ def _runtime_refs(value: JsonValue) -> list[str]:
 
 
 def _ref_problem(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> str:
-    """Return why a fixture/input reference would not resolve with the names defined so far, or an empty string."""
-    root, _, name = ref.partition(".")
+    """Return why a fixture/input reference would not resolve with the names defined so far, or an empty string.
+
+    The reference is split at each dot, as ``resolve()`` looks it up, so a named value is ``ROOT.NAME`` exactly: a
+    name with a dot in it (a branch ``release.v2``, say) is not found at run time and is not accepted here either.
+    """
+    root, *rest = ref.split(".")
+    name = rest[0] if len(rest) == 1 else None
     problem = ""
     if root in {"pr_url", "pr_number"}:
         problem = "" if name in scope.aliases else f"{where}: unknown PR alias in ${{{ref}}}"
