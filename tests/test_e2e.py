@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import sys
+import tracemalloc
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
@@ -1028,6 +1029,23 @@ class TestProxyAndJsonRedaction:
         value: JsonValue = [row] * 1_000_000  # about 4 GB as JSON; one row is shared, so the value itself is small
         assert e2e.capped_json(value, 10_000) is None
         assert e2e.capped_json(row, 10_000) == json.dumps(row, separators=(",", ":"))
+
+    def test_writing_a_result_of_many_short_items_holds_about_the_memory_of_its_text(self) -> None:
+        """Each item of a long array is its own piece; the pieces are not each kept as a string until the end.
+
+        The compact JSON of 100,000 zeros is 200,001 characters; keeping every piece until a final join peaked at about
+        26 bytes per character of it.
+        """
+        value: JsonValue = [0] * 100_000
+        tracemalloc.start()
+        try:
+            written = e2e.capped_json(value, e2e.MAX_SAVED_TRANSCRIPT)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        expected = json.dumps(value, separators=(",", ":"))
+        assert written == expected
+        assert peak < 4 * len(expected)
 
     def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
         """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""

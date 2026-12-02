@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import re
@@ -899,15 +900,19 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
 
 
 def capped_json(value: JsonValue, limit: int) -> str | None:
-    """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters."""
-    pieces: list[str] = []
+    """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
+
+    Each piece is copied into one buffer as it comes, so a value of many short items (each its own piece) holds about
+    as much memory as its text, not one string object per piece until the end.
+    """
+    buffer = io.StringIO()
     size = 0
     for piece in COMPACT_JSON.iterencode(value):
         size += len(piece)
         if size > limit:
             return None
-        pieces.append(piece)
-    return "".join(pieces)
+        buffer.write(piece)
+    return buffer.getvalue()
 
 
 class _CappedText:
