@@ -14,7 +14,7 @@ For multi-PR plans, read and follow [references/multi-pr.md](references/multi-pr
 End each published top-level body (review body, triage reply, or PR description) with exactly one signature line, before any hidden markers:
 
 ```text
-<sub>Posted by <agent> · <model> · <skill></sub>
+<sub>👾 Posted by <agent> · <model> · <skill></sub>
 ```
 
 - `<agent>` is the coding-agent product executing the skill (Claude Code, Codex, or pi), taken only from runtime-provided identity.
