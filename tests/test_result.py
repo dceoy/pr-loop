@@ -233,6 +233,27 @@ class TestTargetPrs:
         assert expected in str(raised.value)
         assert "DemoSetting42" not in str(raised.value)
 
+    @pytest.mark.parametrize(
+        ("refs", "targets", "expected"),
+        [
+            (["owner/repo#1"], ["owner/DemoSetting42#1"], "prs is missing target PR(s) ['owner/[REDACTED]#1']"),
+            (
+                ["owner/demosetting42#2", "owner/demosetting42#1"],
+                ["owner/DemoSetting42#1", "owner/DemoSetting42#2"],
+                "prs must be in graph order ['owner/[REDACTED]#1', 'owner/[REDACTED]#2'], got",
+            ),
+        ],
+        ids=["missing", "order"],
+    )
+    def test_a_target_pr_is_shown_redacted(self, refs: list[str], targets: list[str], expected: str) -> None:
+        """A target PR that a diagnostic lists (missing, or in the expected order) is redacted like a reported one."""
+        entries = [pr_entry(i, pr=ref) for i, ref in enumerate(refs, start=1)]
+        redactor = diagnostics_redacted(lambda value: e2e.redact(value, ["DemoSetting42"]))
+        with redactor, pytest.raises(ResultError) as raised:
+            validate_result(result_of(entries), targets)
+        assert expected in str(raised.value)
+        assert "DemoSetting42" not in str(raised.value)
+
     def test_parse_result_applies_the_targets(self) -> None:
         """The targets reach validation through parse_result."""
         text = f"{FENCE}\n{json.dumps(result_of([pr_entry(1)]))}\n```\n"

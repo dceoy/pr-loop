@@ -279,6 +279,7 @@ def _target_problems(prs: list[object], expected_prs: Sequence[str]) -> list[str
     (``_pr_problems``), and turning it into text here would spell its content (``str`` of a list is its ``repr``)
     before a diagnostic could show it redacted. The comparison ignores case, but a diagnostic shows each reported ``pr``
     as it was written: lower-casing it first would change the spelling of a secret in it, so redaction would miss it.
+    The target PRs that a diagnostic lists (missing, or in the expected order) pass through ``shown`` as well.
     """
     refs = [cast("JsonObject", pr).get("pr") for pr in prs if isinstance(pr, dict)]
     written = [ref for ref in refs if isinstance(ref, str)]
@@ -288,11 +289,11 @@ def _target_problems(prs: list[object], expected_prs: Sequence[str]) -> list[str
     if duplicated := sorted({ref for ref in written if reported.count(ref.lower()) > 1}):
         problems.append(f"prs lists {shown(duplicated)} more than once")
     if missing := [ref for ref in expected_prs if ref.lower() not in reported]:
-        problems.append(f"prs is missing target PR(s) {missing}")
+        problems.append(f"prs is missing target PR(s) {shown(missing)}")
     if extra := [ref for ref in written if ref.lower() not in wanted]:
         problems.append(f"prs has PR(s) outside the target {shown(extra)}")
     if not problems and reported != wanted:
-        problems.append(f"prs must be in graph order {list(expected_prs)}, got {shown(written)}")
+        problems.append(f"prs must be in graph order {shown(list(expected_prs))}, got {shown(written)}")
     return problems
 
 
