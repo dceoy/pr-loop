@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import scenario as scenario_module
+from result import resolve
 from scenario import (
     DryRunGitHub,
     FixtureState,
@@ -486,6 +487,28 @@ class TestValidate:
     def test_good_references_are_accepted(self, ref: str) -> None:
         """Result, live, and identity references that resolve produce no problems."""
         assert validate(mutated("expect.checks.0.value", ref)) == []
+
+    @pytest.mark.parametrize(
+        ("value", "problem"),
+        [
+            ("${identity.author-typo}", "expect.checks[0]: unknown identity in identity.author-typo"),
+            ("by ${identity.author-typo}", "expect.checks[0]: unknown identity in identity.author-typo"),
+            ("$identity.author-typo", "expect.checks[0]: unknown identity in identity.author-typo"),
+            (["$fixture.head", "${fixture.missing}"], "expect.checks[0]: unknown fixture value fixture.missing"),
+        ],
+    )
+    def test_a_value_reference_is_checked_by_the_name_the_run_looks_up(self, value: object, problem: str) -> None:
+        """The whole name that resolve() would look up is checked, not just a leading part of it that exists."""
+        scenario = mutated("expect.checks.0.value", value)
+        assert validate(scenario) == [problem]
+        with pytest.raises(KeyError):
+            resolve(value, {"identity": {"author": "a"}, "fixture": {"head": "h"}})
+
+    @pytest.mark.parametrize("value", ["cost $foo", "costs $5", "a $ sign", "${identity.author} paid $foo"])
+    def test_a_value_text_that_the_run_does_not_resolve_is_accepted(self, value: str) -> None:
+        """Text with a ``$`` that is neither a whole-string reference nor ``${...}`` stays literal at run time."""
+        assert validate(mutated("expect.checks.0.value", value)) == []
+        assert resolve(value, {"identity": {"author": "a"}}) == value.replace("${identity.author}", "a")
 
     @pytest.mark.parametrize("path", ["identity.no_such_user", "identity.reviewer"])
     def test_a_check_path_names_a_declared_identity(self, path: str) -> None:

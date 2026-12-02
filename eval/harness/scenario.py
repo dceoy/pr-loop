@@ -68,7 +68,6 @@ LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
 COMMENT_TEXT_FIELDS = ("path", "body", "side", "start_side")
 COMMENT_INT_FIELDS = ("line", "start_line")
 REQUIRED_COMMENT_FIELDS = ("path", "body")
-_REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
 _INTERPOLATION_RE = re.compile(r"\$\{([^}]+)\}")
 _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -684,7 +683,8 @@ def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
         if check.get("op") not in OPS or not _text(check.get("path")) or "value" not in check:
             problems.append(f"{where}: needs path, op in {OPS}, and value")
             continue
-        for ref in [check["path"], *_refs(check["value"])]:
+        # The value is read with the rule resolve() applies at run time (a whole-string $path or each ${path}).
+        for ref in [check["path"], *_runtime_refs(check["value"])]:
             problems.extend(_check_ref(where, ref, scope, scenario))
     return problems
 
@@ -803,16 +803,6 @@ def validate(scenario: JsonObject) -> list[str]:
     problems.extend(_validate_head_checks(scenario, scope))
     problems.extend(_validate_local_checks(scenario, scope))
     return problems
-
-
-def _refs(value: JsonValue) -> list[str]:
-    if isinstance(value, str):
-        return _REF_NAME_RE.findall(value)
-    if isinstance(value, list):
-        return [ref for item in cast("list[JsonValue]", value) for ref in _refs(item)]
-    if isinstance(value, dict):
-        return [ref for item in cast("JsonObject", value).values() for ref in _refs(item)]
-    return []
 
 
 def _check_ref(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> list[str]:
