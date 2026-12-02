@@ -1287,8 +1287,7 @@ def paragraph_lines(  # ruff: ignore[complex-structure, too-many-branches, too-m
                     holes.pop(k, None)
             else:
                 hidden[start] = 1
-                skip = bytearray(a | b for a, b in zip(hidden, in_code, strict=False))
-                label_hide, label_subs = label_display(text, start + 1, i, skip)
+                label_hide, label_subs = label_display(text, start + 1, i, hidden, in_code)
                 for k in label_hide:
                     hidden[k] = 1
                 subs.update(label_subs)
@@ -1462,14 +1461,17 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
     return marks
 
 
-def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set[int], dict[int, str]]:
+def label_display(
+    text: str, start: int, end: int, hidden: bytearray, in_code: bytearray
+) -> tuple[set[int], dict[int, str]]:
     r"""Find the markup inside a link label text[start:end] that is not displayed.
 
     Args:
         text: The paragraph text.
         start: The offset where the label starts.
         end: The offset where the label ends.
-        skip: The offsets (a code span, a tag) that stay as they are.
+        hidden: The offsets of the paragraph that are not displayed (a tag).
+        in_code: The offsets of the paragraph that are in a code span.
 
     Returns:
         The offsets to hide (the "\" of an escape, an emphasis mark, the
@@ -1482,7 +1484,7 @@ def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set
     k = start
     while k < end:
         char = text[k]
-        if skip[k]:
+        if hidden[k] or in_code[k]:
             k += 1
         elif char == "\\" and k + 1 < end and text[k + 1] in ASCII_PUNCTUATION:
             hide.add(k)
@@ -2537,6 +2539,7 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "Model-Impact: updated -- step ↔ action\n\n[&#x41;Model-Impact: none -- typo](doc)\n",
         0,
     ),
+    ("valid after many short links in one paragraph", "[x](doc) " * 200 + "\nModel-Impact: none -- typo\n", 0),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
     (
         "duplicate of a declaration in an escaped hyphen in a link label",
