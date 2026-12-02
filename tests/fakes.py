@@ -99,6 +99,7 @@ class FakeGh:
         self.missing_repos: set[str] = set()
         self.empty_repos: set[str] = set()
         self.headless_repos: set[str] = set()
+        self.default_branch = "main"  # of every repository that is not headless
         self.moving_pulls: set[int] = set()
         self.workflows: dict[int, str] = {}  # workflow file path of the Actions run behind each check suite ID
 
@@ -284,7 +285,7 @@ class FakeGh:
         full_name = self.repo_names.get(path.removeprefix("/repos/").lower(), path.removeprefix("/repos/"))
         repository: JsonObject = {"id": zlib.crc32(full_name.lower().encode()), "full_name": full_name}
         if full_name.lower() not in self.headless_repos:
-            repository["default_branch"] = "main"
+            repository["default_branch"] = self.default_branch
         return repository
 
     def _branch_ref(self, path: str, _token: str) -> JsonValue:

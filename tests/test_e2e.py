@@ -621,14 +621,6 @@ class TestTargets:
         assert deleted == ["/repos/o/r/git/refs/heads/e2e/run/release#2", "/repos/o/r/git/refs/heads/e2e/run/release"]
         assert fake.refs == []
 
-    @pytest.mark.parametrize("branch", ["release#2", "main?x=1", "trunk%41"])
-    def test_the_default_branch_check_reads_exactly_that_branch(self, fake: FakeGh, branch: str) -> None:
-        """The check of the default branch names it whole, so ``release#2`` is not checked as ``release``."""
-        github = e2e.LiveGitHub("o/r", TOKENS)
-        assert not e2e._uninitialized(github, {"full_name": "o/r", "default_branch": branch})
-        ((_, path, _, _),) = fake.requests
-        assert served_path(path) == f"/repos/o/r/git/ref/heads/{branch}"
-
 
 class TestSecrets:
     """Known secret values never reach the stored artifacts."""
@@ -1285,6 +1277,25 @@ class TestHostGuard:
         assert self.run_against("o/r", tmp_path) == 2
         assert message in capsys.readouterr().err
         assert {method for method, *_ in fake.requests} == {"GET"}
+        assert fake.pushes == []
+
+    @pytest.mark.parametrize("branch", ["release#2", "main?x=1", "trunk%41"])
+    def test_the_default_branch_check_reads_exactly_that_branch(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        branch: str,
+    ) -> None:
+        """The check of the default branch names it whole, so ``release#2`` is not checked as ``release``."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.default_branch = branch
+        fake.empty_repos.add("o/r")
+        assert self.run_against("o/r", tmp_path) == 2
+        assert f"has no {branch} branch; use an initialized repository" in capsys.readouterr().err
+        reads = [served_path(path) for method, path, _, _ in fake.requests if method == "GET" and "/git/ref/" in path]
+        assert reads == [f"/repos/o/r/git/ref/heads/{branch}"]
         assert fake.pushes == []
 
     def test_an_unresolvable_target_is_refused(
