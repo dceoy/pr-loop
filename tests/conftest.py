@@ -72,3 +72,17 @@ def bwrap_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
         if os.environ.get(REQUIRE_SANDBOX):
             pytest.fail(f"{REQUIRE_SANDBOX} is set but {problem}")
         pytest.skip(problem)
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:  # TEMPORARY CI DIAGNOSTIC, to be reverted
+    """Emit a GitHub annotation for each failure."""
+    if report.failed and os.environ.get("GITHUB_ACTIONS"):
+        text = report.longreprtext[-3000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        sys.stdout.write(f"\n::error title={report.nodeid}::{text}\n")
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, exitstatus: int) -> None:  # TEMPORARY
+    """Emit a GitHub annotation with the session's outcome counts."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        counts = {key: len(value) for key, value in terminalreporter.stats.items() if key}
+        sys.stdout.write(f"\n::error title=session::exit {exitstatus} {counts}\n")
