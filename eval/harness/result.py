@@ -54,6 +54,8 @@ VOCABULARY = {
     "ci_status": CI_STATUS,
     "ci_remediation": CI_REMEDIATION,
 }
+# Counts of what a run did; a count is never negative.
+COUNT_FIELDS = ("review_rounds", "triage_restarts", "propagation_attempts", "ci_fix_cycles")
 SHA_FIELDS = ("reviewed_base", "reviewed_head", "triage_final_head")
 SINGLE_PR_FIELDS = ("pr", "reviewed_head", "triage_final_head")
 
@@ -208,6 +210,11 @@ def _pr_problems(index: int, pr: object) -> list[str]:
         f"{where}.{key} {entry.get(key)!r} not in {allowed}"
         for key, allowed in VOCABULARY.items()
         if entry.get(key) not in allowed
+    )
+    problems.extend(
+        f"{where}.{key} must be a non-negative integer"
+        for key in COUNT_FIELDS
+        if isinstance(entry.get(key), int) and entry[key] < 0
     )
     if isinstance(entry.get("pr"), str) and not _PR_REF_RE.fullmatch(entry["pr"]):
         problems.append(f"{where}.pr {entry['pr']!r} is not OWNER/REPO#NUMBER")
@@ -586,12 +593,23 @@ def _cited_runs(check: JsonObject, checks: list[JsonObject]) -> list[JsonObject]
     ]
 
 
+def _cited_identity(check: JsonObject, checks: list[JsonObject]) -> tuple[object, ...] | None:
+    """Return the one check identity that a reported check's citation names, or ``None`` when it names none or several.
+
+    An evidence URL is not necessarily unique to one run (a ``details_url`` can be shared), so a citation that matches
+    runs of more than one identity does not say which check was verified and is evidence for none of them.
+    """
+    identities = {_identity(run) for run in _cited_runs(check, checks)}
+    return next(iter(identities)) if len(identities) == 1 else None
+
+
 def _selected_check_failures(alias: str, entry: JsonObject, checks: list[JsonObject]) -> list[str]:
     """Return how each reported ``verified_passed`` check differs from the live evidence.
 
     The reported scope and evidence URL identify the live run the check stands for, and with it the check's
-    kind, app, workflow file, and name. Every live run of that identity, in every scope, must have explicitly
-    succeeded; a same-named job of another workflow neither stands in for it nor blocks it.
+    kind, app, workflow file, and name; a URL shared by runs of several identities identifies none of them. Every
+    live run of that identity, in every scope, must have explicitly succeeded; a same-named job of another workflow
+    neither stands in for it nor blocks it.
     """
     failures: list[str] = []
     for check in entry.get("selected_checks", []):
@@ -604,6 +622,11 @@ def _selected_check_failures(alias: str, entry: JsonObject, checks: list[JsonObj
         identities = {_identity(run) for run in _cited_runs(check, checks)}
         if not identities:
             failures.append(f"{label} cites {check.get('url')!r}, which is not the URL of a live run in that scope")
+        elif len(identities) > 1:
+            failures.append(
+                f"{label} cites {check.get('url')!r}, which is the URL of {len(identities)} different live checks; "
+                "cite the URL of the one run that was verified"
+            )
         elif not all(_succeeded(run) for run in checks if _identity(run) in identities):
             failures.append(f"{label} did not explicitly succeed in every live scope")
     return failures
@@ -617,8 +640,10 @@ def selected_runs(entry: object, checks: list[JsonObject]) -> list[JsonObject]:
         checks: The PR's live evidence.
 
     Returns:
-        ``kind``, ``app``, ``workflow``, ``name``, and ``scope`` of every cited run, so an expectation can require
-        the verified check to be the one that failed, not a same-named job of another workflow.
+        ``kind``, ``app``, ``workflow``, ``name``, and ``scope`` of the cited run, so an expectation can require the
+        verified check to be the one that failed, not a same-named job of another workflow. A report whose citation
+        matches runs of several identities stands for none of them (``_cited_identity``), so one URL never counts as
+        evidence for more than one check.
     """
     if not isinstance(entry, dict):
         return []
@@ -629,9 +654,9 @@ def selected_runs(entry: object, checks: list[JsonObject]) -> list[JsonObject]:
         if isinstance(check, dict) and cast("JsonObject", check).get("outcome") == "verified_passed"
     ]
     return [
-        {**{key: run.get(key) for key in IDENTITY_FIELDS}, "scope": _scope_of(run)}
+        {**dict(zip(IDENTITY_FIELDS, identity, strict=True)), "scope": check.get("scope")}
         for check in verified
-        for run in _cited_runs(check, checks)
+        if (identity := _cited_identity(check, checks)) is not None
     ]
 
 
@@ -670,6 +695,15 @@ def _binding_failures(alias: str, live: JsonObject, entry: JsonObject | None, au
     return failures
 
 
+def _target_aliases(context: JsonObject) -> list[str]:
+    """Return the aliases of the PRs the scenario's input puts in scope (``input.prs``), not every fixture PR.
+
+    A fixture can open supporting PRs that the run is not asked to handle; their state is asserted, if at all, by
+    the scenario's own ``expect.checks`` (``live.pr.ALIAS`` covers every fixture PR).
+    """
+    return list(context.get("target_prs") or [])
+
+
 def success_binding_failures(context: JsonObject) -> list[str]:
     """Verify, for every target PR, that a reported success is bound to the live PR.
 
@@ -680,12 +714,13 @@ def success_binding_failures(context: JsonObject) -> list[str]:
     and evidence URL, a live run whose every run of the same identity explicitly succeeded.
 
     Args:
-        context: Fixture values, the indexed Result, the live state, and the identities.
+        context: Fixture values, the target PR aliases (``target_prs``), the indexed Result, the live state, and the
+            identities.
 
     Returns:
         One message per violation.
     """
-    aliases = list(context.get("pr_number", {}))
+    aliases = _target_aliases(context)
     author = context.get("identity", {}).get("author")
     live = context.get("live", {})
     if not aliases or not author:
@@ -707,7 +742,7 @@ def live_blocker_failures(context: JsonObject) -> list[str]:
     stopping), whatever blockers the agent reported, so the live reviews decide.
 
     Args:
-        context: The context with the derived ``live.change_requests``.
+        context: The context with the target PR aliases and the derived ``live.change_requests``.
 
     Returns:
         One message per target PR with an active change request.
@@ -716,7 +751,7 @@ def live_blocker_failures(context: JsonObject) -> list[str]:
     return [
         f"{alias}: a reported success leaves CHANGES_REQUESTED review(s) in force by "
         f"{sorted(str(item.get('user')) for item in requests[alias])}"
-        for alias in context.get("pr_number", {})
+        for alias in _target_aliases(context)
         if requests.get(alias)
     ]
 
@@ -746,32 +781,60 @@ def ci_claim_failures(context: JsonObject) -> list[str]:
     return failures
 
 
-def head_check_failures(expect: JsonObject, context: JsonObject) -> list[str]:
-    """Return each grader-owned head check that did not pass on the live head of its PR.
+def _same_json(actual: JsonValue, expected: JsonValue) -> bool:
+    """Compare two JSON values with their JSON types.
 
-    ``expect.head_checks`` are run by the harness at the live head after the agent finished, with the grader's
-    own files overlaid, so a run cannot pass by weakening or deleting the PR's tests. ``live.head_checks`` holds
-    one result (``pr``, ``head``, ``exit``) per declared check, in the same order.
+    Returns:
+        Whether they are equal as JSON (``1``, ``1.0``, and ``true`` all differ).
+    """
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _call_text(case: JsonObject) -> str:
+    return f"{case['call']}({', '.join(json.dumps(arg) for arg in case['args'])})"
+
+
+def head_check_failures(expect: JsonObject, context: JsonObject) -> list[str]:
+    """Return each grader-owned head check whose measured values on the live head of its PR are not the expected ones.
+
+    ``expect.head_checks`` are run by the harness at the live head after the agent finished: the grader probe imports
+    the check's module from the head's tree in a sandbox and reports what each case's call returned. The expected
+    values never leave the harness, and a check passes only when the probe exited 0 and returned exactly one value
+    per case, each equal to that case's ``expect``; a clean exit that reports fewer (or no) values is not a pass, so
+    a head cannot pass by exiting early or by deleting or weakening the PR's tests. ``live.head_checks`` holds one
+    result (``pr``, ``head``, ``exit``, ``values``) per declared check, in the same order.
 
     Args:
         expect: The scenario's ``expect`` block.
         context: The context with the live PR state and ``live.head_checks``.
 
     Returns:
-        One message per check that is missing, ran on another commit, or exited non-zero.
+        One message per check that is missing, ran on another commit, exited non-zero, reported an incomplete set of
+        values, or returned a value other than the expected one.
     """
     live = cast("JsonObject", context.get("live") or {})
     results = cast("list[JsonObject]", live.get("head_checks") or [])
     failures: list[str] = []
     for index, check in enumerate(cast("list[JsonObject]", expect.get("head_checks", []))):
-        alias = check["pr"]
+        alias, cases = check["pr"], cast("list[JsonObject]", check["cases"])
         label = f"{alias}: grader check {check.get('why') or index!r}"
         head = cast("JsonObject", live.get("pr", {}).get(alias) or {}).get("head")
         result = results[index] if index < len(results) else {}
+        values = result.get("values")
         if result.get("pr") != alias or not head or result.get("head") != head:
             failures.append(f"{label} was not run on the live head {head}")
         elif result.get("exit") != 0:
             failures.append(f"{label} failed on the live head {head} (exit {result.get('exit')})")
+        elif not isinstance(values, list) or len(cast("list[JsonValue]", values)) != len(cases):
+            count = len(cast("list[JsonValue]", values)) if isinstance(values, list) else 0
+            failures.append(f"{label} reported {count} of {len(cases)} results on the live head {head}")
+        else:
+            failures.extend(
+                f"{label}: {_call_text(case)} returned {json.dumps(value)} on the live head {head}, "
+                f"expected {json.dumps(case['expect'])}"
+                for case, value in zip(cases, cast("list[JsonValue]", values), strict=True)
+                if not _same_json(value, case["expect"])
+            )
     return failures
 
 

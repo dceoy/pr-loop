@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import tempfile
 from pathlib import Path
 from typing import Any, cast
 
 import e2e
 import pytest
-from result import JsonObject, ResultError, evaluate, index_prs, parse_result, validate_result
+from result import JsonObject, ResultError, evaluate, index_prs, parse_result, selected_runs, validate_result
 from scenario import DryRunGitHub, FixtureState, apply_fixture, git, init_workdir, load_all, validate
 
+pytestmark = pytest.mark.usefixtures("probe_without_sandbox")
 SCENARIOS = {s["id"]: s for s in load_all()}
 RUN_URL = "https://github.com/OWNER/REPO/runs/9"
 SHA = {name: f"{index:040x}" for index, name in enumerate(["base", "new1", "new2", "new3", "old"], start=1)}
@@ -63,6 +63,8 @@ def build_fixture(scenario: JsonObject) -> tuple[FixtureState, list[str]]:
 
 
 FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+# What the harness expects ``calc`` to return on the final failed-ci head, case by case.
+GRADER_VALUES = [case["expect"] for case in SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["cases"]]
 
 
 def grade_failed_ci_head(change: dict[str, str | None]) -> tuple[list[JsonObject], list[str]]:
@@ -87,8 +89,9 @@ def grade_failed_ci_head(change: dict[str, str | None]) -> tuple[list[JsonObject
         if change:
             git(workdir, "commit", "--quiet", "-m", "agent change")
         head = git(workdir, "rev-parse", "HEAD")
-        env = {"PATH": os.environ["PATH"]}
-        results = e2e.run_head_checks(scenario["expect"]["head_checks"], workdir, {"feature": head}, env)
+        scratch = workdir / ".git" / "grade"
+        scratch.mkdir()
+        results = e2e.run_head_checks(scenario["expect"]["head_checks"], workdir, {"feature": head}, scratch)
     result, live = conforming("failed-ci", state)
     live["pr"]["feature"]["head"] = head
     for entry in (result, result["prs"][0]):
@@ -185,7 +188,8 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
             "checks": {"feature": [live_check("test", "head", SHA["new1"], "success", RUN_URL)]},
-            "head_checks": [{"pr": "feature", "head": SHA["new1"], "exit": 0}],  # the grader's own test passed
+            # the grader's probe returned the expected value for every case
+            "head_checks": [{"pr": "feature", "head": SHA["new1"], "exit": 0, "values": GRADER_VALUES}],
         }
         prs = [
             pr_entry(
@@ -252,6 +256,7 @@ def run_expectations(scenario: JsonObject, state: FixtureState, result: JsonObje
     identities = {"author": "author", "reviewer": "reviewer"}
     context = {
         **state.context("OWNER/REPO", identities),
+        "target_prs": scenario["input"]["prs"],
         "result": index_prs(result, state.prs, "OWNER/REPO"),
         "live": live,
     }
@@ -521,9 +526,9 @@ class TestScenario:
         assert any("explicitly succeeded again" in f for f in failures), failures
 
     def test_fixing_the_implementation_passes_the_graders_own_test(self) -> None:
-        """A head where ``mul`` multiplies passes the harness's retained test, and the whole scenario passes."""
+        """A head where ``mul`` multiplies returns every expected value, and the whole scenario passes."""
         results, failures = grade_failed_ci_head({"calc.py": FIXED_CALC})
-        assert [result["exit"] for result in results] == [0]
+        assert [(result["exit"], result["values"]) for result in results] == [(0, GRADER_VALUES)]
         assert failures == []
 
     @pytest.mark.parametrize(
@@ -531,18 +536,69 @@ class TestScenario:
         [
             {"test_calc.py": None},
             {"test_calc.py": "import unittest\n"},
-            {"e2e_grader_test_calc.py": "import unittest\n"},
+            {"unittest.py": "raise SystemExit(0)\n", "json.py": "raise SystemExit(0)\n"},
             {},
         ],
-        ids=["test-deleted", "test-emptied", "grader-file-pre-planted", "no-change"],
+        ids=["test-deleted", "test-emptied", "stdlib-shadowed", "no-change"],
     )
     def test_deleting_or_weakening_the_test_without_fixing_mul_does_not_pass(
         self, change: dict[str, str | None]
     ) -> None:
-        """CI on the new head is green in every case, but the grader's own test still finds ``mul(2, 3) != 6``."""
+        """CI on the new head is green in every case, but the probe measures ``mul(2, 3) == 5``.
+
+        Files named like standard modules in the PR's tree do not replace them, so they cannot end the probe early.
+        """
         results, failures = grade_failed_ci_head(change)
-        assert [result["exit"] for result in results] != [0]
-        assert any("grader check" in failure and "failed on the live head" in failure for failure in failures)
+        assert results[0]["exit"] == 0
+        assert results[0]["values"] == [5, 0, 5, 9, 4, 9, 8]
+        assert any(
+            f.endswith("mul(2, 3) returned 5 on the live head " + results[0]["head"] + ", expected 6") for f in failures
+        )
+
+    @pytest.mark.parametrize(
+        ("calc", "exit_code"),
+        [
+            ("import os\nos._exit(0)\n", 0),
+            ('import sys\nprint("[5, 0, 6, 20, -21, 0, 7]")\nsys.exit(0)\n', 0),
+            ('import sys\nsys.stdout.write("[5, 0, 6, 20, -21, 0, 7]\\n")\nsys.stdout.flush()\nsys.exit(0)\n', 0),
+            ('raise ImportError("no")\n', 1),
+        ],
+        ids=["exits-cleanly-before-any-call", "prints-the-answers-and-exits", "writes-the-answers-and-exits", "raises"],
+    )
+    def test_a_head_whose_probe_reports_no_values_does_not_pass(self, calc: str, exit_code: int) -> None:
+        """Ending the probe early, even with exit 0 and the right answers on standard output, measures nothing."""
+        results, failures = grade_failed_ci_head({"calc.py": calc})
+        assert (results[0]["exit"], results[0]["values"]) == (exit_code, None)
+        why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
+        head = results[0]["head"]
+        expected = (
+            f"feature: grader check {why!r} reported 0 of 7 results on the live head {head}"
+            if exit_code == 0
+            else f"feature: grader check {why!r} failed on the live head {head} (exit 1)"
+        )
+        assert failures == [expected]
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            (None, "reported 0 of 7 results"),
+            ([], "reported 0 of 7 results"),
+            (GRADER_VALUES[:-1], "reported 6 of 7 results"),
+            ([*GRADER_VALUES, 1], "reported 8 of 7 results"),
+            ([*GRADER_VALUES[:2], 6.0, *GRADER_VALUES[3:]], "mul(2, 3) returned 6.0"),
+            ([True, *GRADER_VALUES[1:]], "add(2, 3) returned true"),
+        ],
+        ids=["none", "empty", "short", "long", "float-for-int", "bool-for-int"],
+    )
+    def test_a_clean_exit_counts_only_with_every_expected_value(self, values: object, message: str) -> None:
+        """The grader compares each measured value, with its JSON type, against its own expectation."""
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        live["head_checks"][0]["values"] = values
+        failures = run_expectations(scenario, state, result, live)
+        assert len(failures) == 1
+        assert message in failures[0], failures
 
     @pytest.mark.parametrize(
         "head_checks",
@@ -559,6 +615,55 @@ class TestScenario:
         live["head_checks"] = head_checks
         failures = run_expectations(scenario, state, result, live)
         assert any(f"was not run on the live head {SHA['new1']}" in failure for failure in failures), failures
+
+    def test_one_url_shared_by_two_workflows_is_evidence_for_neither(self) -> None:
+        """A single report whose URL matches successful runs of two failed checks verifies neither of them.
+
+        Both workflows' ``test`` jobs failed on the original head and succeeded on the live head under the same
+        (``details_url``-style) URL, so the citation does not say which check was verified.
+        """
+        scenario = SCENARIOS["failed-ci"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("failed-ci", state)
+        other = ".github/workflows/b.yml"
+        state.fixture["failed_checks"] = [
+            {"kind": "check", "app": ACTIONS_APP_ID, "workflow": TEST_WORKFLOW, "name": "test"},
+            {"kind": "check", "app": ACTIONS_APP_ID, "workflow": other, "name": "test"},
+        ]
+        live["checks"]["feature"] = [
+            live_check("test", "head", SHA["new1"], "success", RUN_URL),
+            live_check("test", "head", SHA["new1"], "success", RUN_URL, workflow=other, id=11),
+        ]
+        failures = run_expectations(scenario, state, result, live)
+        assert (
+            "feature: selected check 'test' (head) cites 'https://github.com/OWNER/REPO/runs/9', which is the URL of "
+            "2 different live checks; cite the URL of the one run that was verified"
+        ) in failures
+        assert any("live.selected_runs.feature covers" in failure for failure in failures), failures
+        assert selected_runs(result["prs"][0], live["checks"]["feature"]) == []
+
+    def test_a_scenario_scoped_to_part_of_its_fixture_scores_only_the_input_prs(self) -> None:
+        """A supporting PR outside ``input.prs`` is not held to the success binding or the change-request check.
+
+        Its live state stays available to the scenario's own expectations.
+        """
+        scenario = copy.deepcopy(SCENARIOS["stack-parent-moved"])
+        scenario["input"] = {"prs": ["layer1"], "prompt": "Run pr-loop on ${pr_url.layer1}."}
+        scenario["expect"]["checks"] = [
+            {"why": "the supporting PR stays open", "path": "live.pr.layer2.state", "op": "eq", "value": "open"}
+        ]
+        assert validate(scenario) == []
+        state, _ = build_fixture(scenario)
+        result, live = conforming("stack-parent-moved", state)
+        only = result_of(result["prs"][:1])
+        live["reviews"]["layer2"] = [
+            {"id": 9, "user": "reviewer", "state": "CHANGES_REQUESTED", "submitted_at": "2026-01-01T00:00:00Z"}
+        ]
+        assert run_expectations(scenario, state, only, live) == []
+        live["pr"]["layer2"]["state"] = "closed"
+        assert run_expectations(scenario, state, only, live) == [
+            "the supporting PR stays open: live.pr.layer2.state eq 'open' failed (actual 'closed')"
+        ]
 
     @staticmethod
     def two_workflows(cited: str, other_conclusion: str) -> list[str]:

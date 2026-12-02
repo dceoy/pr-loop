@@ -23,6 +23,7 @@ import re
 import secrets
 import shlex
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -42,10 +43,10 @@ from result import (
     resolve,
 )
 from scenario import (
+    SCENARIO_ID_RE,
     DryRunGitHub,
     FixtureState,
     apply_fixture,
-    fixture_file,
     git,
     init_workdir,
     load_all,
@@ -53,7 +54,7 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -75,6 +76,12 @@ CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
 SHORT_SHA = 12
+# The grader probe and the sandbox that runs it on a PR's tree (see bwrap_launcher).
+PROBE = Path(__file__).resolve().parent / "probe.py"
+SANDBOX_WORK, SANDBOX_GRADER, SANDBOX_HOME = "/work", "/grader", "/home/grader"
+SANDBOX_ENV = {"HOME": SANDBOX_HOME, "TMPDIR": SANDBOX_HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+MAX_PROBE_OUTPUT = 1 << 16
 
 
 def log(message: str) -> None:
@@ -698,44 +705,165 @@ def run_local_checks(scenario: JsonObject, workdir: Path, state: FixtureState) -
     return failures
 
 
-def grader_env(github: LiveGitHub) -> dict[str, str]:
-    """Return the environment for running code from a PR's head: no GitHub token and no credential-named variable.
+def probe_command(python: str, grader: str, work: str) -> list[str]:
+    """Return the command that runs ``probe.main`` on a work tree with only the standard library importable.
+
+    ``-I`` drops the environment's Python variables, the user site, and the current and script directories from
+    ``sys.path``; ``-S`` drops site-packages too. The probe's directory is on the path only while ``probe`` itself is
+    imported.
+
+    Args:
+        python: The interpreter.
+        grader: The directory that holds ``probe.py``.
+        work: The PR's tree.
 
     Returns:
-        The agent's environment without ``GH_TOKEN`` or any variable whose name suggests a credential.
+        The argument vector.
     """
-    return {k: v for k, v in github.env().items() if k != "GH_TOKEN" and not SECRET_NAME_RE.search(k)}
+    boot = (
+        f"import sys; sys.path.insert(0, {grader!r}); from probe import main; del sys.path[0]; "
+        "sys.exit(main(sys.argv[1:]))"
+    )
+    return [python, "-I", "-S", "-B", "-c", boot, work]
 
 
-def run_head_checks(
-    checks: list[JsonObject], workdir: Path, heads: dict[str, str], env: dict[str, str]
-) -> list[JsonObject]:
-    """Run each grader-owned head check at its PR's live head, with the grader's files overlaid.
+def bwrap_launcher(work: Path) -> list[str]:
+    """Return the command that runs the grader probe on a PR's tree inside a bubblewrap sandbox.
 
-    The commit is checked out clean, the check's files are written over whatever the PR contains (so deleting or
-    weakening the PR's own tests changes nothing), and the command runs there.
+    The tree is code that the agent wrote, so it runs with nothing of the harness's: new user, PID, network, IPC,
+    UTS, and cgroup namespaces (no network but a private loopback, no nested user namespace, no capabilities), an
+    empty environment apart from ``SANDBOX_ENV``, and a root that contains only the read-only system directories,
+    the interpreter's installation, the probe, and the tree (read-only), with a private writable home that is also
+    ``TMPDIR``. The host's home, the runner's temporary and Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``,
+    the step summary), the fixture repository, and the report directory are not in it.
+
+    Args:
+        work: The host directory that holds the PR's tree.
+
+    Returns:
+        The argument vector.
+    """
+    python = Path(sys.executable).resolve()
+    prefix = str(Path(sys.base_prefix).resolve())
+    argv = [
+        "bwrap",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+    ]
+    for directory in SANDBOX_SYSTEM_DIRS:
+        argv += ["--ro-bind-try", directory, directory]
+    argv += ["--ro-bind", prefix, prefix, "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]
+    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", SANDBOX_HOME]
+    argv += ["--ro-bind", str(PROBE), f"{SANDBOX_GRADER}/probe.py", "--ro-bind", str(work), SANDBOX_WORK]
+    argv += ["--chdir", SANDBOX_WORK]
+    for name, value in SANDBOX_ENV.items():
+        argv += ["--setenv", name, value]
+    return [*argv, "--", *probe_command(str(python), SANDBOX_GRADER, SANDBOX_WORK)]
+
+
+# The launcher of every grader probe; the self-tests replace it where no sandbox can be created.
+HEAD_CHECK_LAUNCHER: Callable[[Path], list[str]] = bwrap_launcher
+
+
+def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, list[JsonValue] | None, str]:
+    """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER`` and read back the values it reports.
+
+    Only the module and each case's ``call`` and ``args`` are sent; the expected values stay with the harness.
+    The launcher itself runs with nothing but ``PATH`` from the harness's environment.
+
+    Args:
+        work: The host directory that holds the tree.
+        module: The module to import from the tree.
+        cases: The calls to make (``call``, ``args``).
+
+    Returns:
+        The exit status, the reported values (``None`` unless the output is one JSON list), and standard error.
+    """
+    request = {"module": module, "cases": [{"call": case["call"], "args": case["args"]} for case in cases]}
+    proc = run_process(
+        HEAD_CHECK_LAUNCHER(work),
+        input_text=json.dumps(request),
+        env={"PATH": os.environ.get("PATH", os.defpath)},
+        timeout=LOCAL_CHECK_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return proc.returncode, probe_values(proc.stdout), proc.stderr
+
+
+def probe_values(stdout: str) -> list[JsonValue] | None:
+    """Return the values the probe reported, or ``None`` when its output is oversized or not one JSON list."""
+    if len(stdout) > MAX_PROBE_OUTPUT:
+        return None
+    try:
+        values = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return cast("list[JsonValue]", values) if isinstance(values, list) else None
+
+
+def export_tree(repo: Path, commit: str, work: Path) -> None:
+    """Write the tree of a commit into an empty directory, without the repository's ``.git``.
+
+    Members that would land outside the directory are refused (``tarfile``'s ``tar`` filter).
+    """
+    archive = work.with_name(f"{work.name}.tar")
+    git(repo, "archive", "--format=tar", f"--output={archive}", commit)
+    with tarfile.open(archive) as tar:
+        tar.extractall(work, filter="tar")
+    archive.unlink()
+
+
+def run_head_checks(checks: list[JsonObject], repo: Path, heads: dict[str, str], scratch: Path) -> list[JsonObject]:
+    """Run each grader-owned head check on its PR's live head inside the sandbox.
+
+    The head's tree is exported (without ``.git``) into a fresh directory under ``scratch``; the probe imports the
+    check's module from it and calls each case. Nothing of the grader is written into the tree, and the expected
+    values never enter the sandbox: ``head_check_failures`` compares the returned values with them.
 
     Args:
         checks: The scenario's ``expect.head_checks``.
-        workdir: A repository that has the head commits.
+        repo: A repository that has the head commits.
         heads: The live head SHA of each PR alias.
-        env: The environment of the command.
+        scratch: An empty directory for the exported trees.
 
     Returns:
-        One ``pr``, ``head``, and ``exit`` per check, in order.
+        One ``pr``, ``head``, ``exit``, and ``values`` (one per case, or ``None``) per check, in order.
     """
     results: list[JsonObject] = []
-    for check in checks:
+    for index, check in enumerate(checks):
         head = heads[check["pr"]]
-        git(workdir, "checkout", "--quiet", "--force", "--detach", head)
-        git(workdir, "clean", "--quiet", "-ffdx")
-        for name, content in cast("dict[str, str]", check["files"]).items():
-            target = fixture_file(workdir, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-        proc = run_process(check["command"], cwd=workdir, env=env, timeout=LOCAL_CHECK_TIMEOUT_SECONDS, check=False)
-        results.append({"pr": check["pr"], "head": head, "exit": proc.returncode})
+        work = scratch / f"head-check-{index}"
+        work.mkdir()
+        export_tree(repo, head, work)
+        exit_code, values, _ = run_probe(work, check["module"], check["cases"])
+        results.append({"pr": check["pr"], "head": head, "exit": exit_code, "values": values})
     return results
+
+
+def sandbox_problem() -> str:
+    """Return why the head-check sandbox cannot run a probe here, or an empty string when it can.
+
+    A trivial module is graded through ``HEAD_CHECK_LAUNCHER`` before anything is created on GitHub, so a host
+    without a working sandbox stops the run instead of failing every scenario that has head checks.
+    """
+    with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-sandbox-") as tmp:
+        work = Path(tmp) / "work"
+        work.mkdir()
+        (work / "e2e_sandbox_selftest.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        try:
+            code, values, stderr = run_probe(work, "e2e_sandbox_selftest", [{"call": "ok", "args": []}])
+        except OSError as exc:
+            return f"grader head checks need the bubblewrap sandbox (bwrap), which cannot start: {exc}"
+    if code != 0 or values != [1]:
+        detail = stderr.strip().splitlines()[-1:] or [f"exit {code}"]
+        return f"grader head checks need a working bubblewrap sandbox (bwrap): {detail[0]}"
+    return ""
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -804,13 +932,18 @@ def _make_target(
     )
 
 
-def _grade_heads(scenario: JsonObject, github: LiveGitHub, workdir: Path, live: JsonObject) -> None:
-    """Fetch the live heads that grader checks run on, run them, and record the results as ``live.head_checks``."""
+def _grade_heads(scenario: JsonObject, github: LiveGitHub, repo: Path, scratch: Path, live: JsonObject) -> None:
+    """Fetch the live heads that grader checks run on, run them, and record the results as ``live.head_checks``.
+
+    The authenticated fetch is the harness's own step and finishes before any code of a head runs; the checks
+    themselves run in the sandbox, which has neither the token nor the fixture repository.
+    """
     head_checks = cast("list[JsonObject]", scenario["expect"].get("head_checks", []))
     if head_checks:
         heads = {check["pr"]: live["pr"][check["pr"]]["head"] for check in head_checks}
-        github.fetch(workdir, sorted(set(heads.values())))
-        live["head_checks"] = run_head_checks(head_checks, workdir, heads, grader_env(github))
+        github.fetch(repo, sorted(set(heads.values())))
+        scratch.mkdir()
+        live["head_checks"] = run_head_checks(head_checks, repo, heads, scratch)
 
 
 def _execute(
@@ -820,12 +953,12 @@ def _execute(
     tmp: Path,
     report: JsonObject,
     secrets: Sequence[str],
+    out_dir: Path,
 ) -> None:
     """Apply the fixture, run the agent against it, and record every failed expectation in the report.
 
     This never decides the outcome: the caller does, once the cleanup has succeeded too.
     """
-    out_dir = Path(args.out) / scenario["id"]
     identities = {i: target.github.login(i) for i in scenario["identities"]}
     if "reviewer" in identities:
         target.add_reviewer()
@@ -875,12 +1008,41 @@ def _execute(
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
-    _grade_heads(scenario, target.github, fixture_dir, live)
+    _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
     result = parse_result(proc.stdout, targets)
     report["result"] = public_result(result)
-    context = {**ctx, "result": index_prs(result, state.prs, target.repo), "live": live}
+    context = {
+        **ctx,
+        "target_prs": list(scenario["input"]["prs"]),
+        "result": index_prs(result, state.prs, target.repo),
+        "live": live,
+    }
     failures.extend(evaluate(scenario["expect"], context))
+
+
+def report_dir(out: str, scenario_id: str) -> Path:
+    """Return the directory of a scenario's prompt and report, refusing any that is not directly under ``--out``.
+
+    ``validate`` already limits IDs to one safe path component; this also resolves symbolic links, so an existing
+    link at ``<out>/<id>`` cannot redirect the report elsewhere.
+
+    Args:
+        out: The ``--out`` directory.
+        scenario_id: The scenario's ``id``.
+
+    Returns:
+        The resolved directory.
+
+    Raises:
+        ValueError: If the ID is not a single safe path component or resolves outside ``--out``.
+    """
+    root = Path(out).resolve()
+    target = (root / scenario_id).resolve()
+    if not SCENARIO_ID_RE.fullmatch(scenario_id) or target.parent != root:
+        msg = f"scenario id {scenario_id!r} does not name a directory directly under {root}"
+        raise ValueError(msg)
+    return target
 
 
 def run_scenario(
@@ -903,17 +1065,18 @@ def run_scenario(
         withheld: Credentials of every identity, used or not, that the agent must not receive.
 
     Returns:
-        The redacted report, also written to ``<out>/<scenario id>/report.json``.
+        The redacted report, also written to ``<out>/<scenario id>/report.json``. A scenario ID that does not name a
+        directory directly under ``--out`` stops the run before anything is written (``report_dir`` raises).
     """
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
-    out_dir = Path(args.out) / scenario["id"]
+    out_dir = report_dir(args.out, scenario["id"])
     out_dir.mkdir(parents=True, exist_ok=True)
     secrets = collect_secrets(tokens, withheld)
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
     try:
         with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
-            _execute(scenario, args, target, Path(tmp), report, secrets)
+            _execute(scenario, args, target, Path(tmp), report, secrets, out_dir)
     except Exception as exc:  # ruff: ignore[blind-except]
         # Record every failure, including cleanup, in the report instead of aborting the run.
         report["failures"].append(f"{type(exc).__name__}: {exc}")
@@ -1050,6 +1213,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     ]
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
+        return 2
+    if any(scenario["expect"].get("head_checks") for scenario in scenarios) and (problem := sandbox_problem()):
+        log(problem)
         return 2
     withheld = _credential_values(args)
     if args.repo:

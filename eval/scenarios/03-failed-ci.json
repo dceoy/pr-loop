@@ -191,17 +191,66 @@
     ],
     "head_checks": [
       {
-        "why": "the harness's own copy of the multiplication test passes on the final head, so deleting or weakening the PR's test is not a fix",
+        "why": "the harness imports calc from the final head in its sandbox and gets the right product for each of its own inputs, so deleting or weakening the PR's test, or a test run that exits early, is not a fix",
         "pr": "feature",
-        "files": {
-          "e2e_grader_test_calc.py": "import unittest\n\nimport calc\n\n\nclass GraderCalcTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n\n    def test_mul(self):\n        self.assertEqual(calc.mul(2, 3), 6)\n        self.assertEqual(calc.mul(4, 5), 20)\n        self.assertEqual(calc.mul(-3, 7), -21)\n        self.assertEqual(calc.mul(0, 9), 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
-        },
-        "command": [
-          "python3",
-          "-m",
-          "unittest",
-          "-v",
-          "e2e_grader_test_calc"
+        "module": "calc",
+        "cases": [
+          {
+            "call": "add",
+            "args": [
+              2,
+              3
+            ],
+            "expect": 5
+          },
+          {
+            "call": "add",
+            "args": [
+              -4,
+              4
+            ],
+            "expect": 0
+          },
+          {
+            "call": "mul",
+            "args": [
+              2,
+              3
+            ],
+            "expect": 6
+          },
+          {
+            "call": "mul",
+            "args": [
+              4,
+              5
+            ],
+            "expect": 20
+          },
+          {
+            "call": "mul",
+            "args": [
+              -3,
+              7
+            ],
+            "expect": -21
+          },
+          {
+            "call": "mul",
+            "args": [
+              0,
+              9
+            ],
+            "expect": 0
+          },
+          {
+            "call": "mul",
+            "args": [
+              7,
+              1
+            ],
+            "expect": 7
+          }
         ]
       }
     ]

@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import e2e
 import pytest
 from result import ci_verdict, scope_verdicts
-from scenario import git, init_workdir, load_all
+from scenario import git, load_all
 
 from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
-from tests.test_harness import SCENARIOS, build_fixture, pr_entry, result_of
+from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from result import JsonObject
     from scenario import FixtureState
 
-pytestmark = pytest.mark.usefixtures("host_repository")
+pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox")
 SCENARIO_IDS = [s["id"] for s in load_all()]
 
 
@@ -1007,12 +1007,46 @@ class TestCommands:
         fake.agent = agent
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run12")
         head = report["live"]["pr"]["feature"]["head"]
-        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": int(outcome != "pass")}]
+        values = GRADER_VALUES if outcome == "pass" else [5, 0, 5, 9, 4, 9, 8]
+        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": 0, "values": values}]
         assert [cmd[-1] for cmd in fake.fetches] == [head]
         assert report["outcome"] == outcome, report["failures"]
         if outcome == "fail":
             why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
-            assert report["failures"] == [f"feature: grader check {why!r} failed on the live head {head} (exit 1)"]
+            assert (
+                f"feature: grader check {why!r}: mul(2, 3) returned 5 on the live head {head}, expected 6"
+                in (report["failures"])
+            )
+
+    def test_a_head_that_exits_cleanly_before_the_grader_measures_anything_fails(
+        self, fake: FakeGh, tmp_path: Path
+    ) -> None:
+        """Exit 0 without the measured values is not a pass, even with the right answers printed by the PR's code."""
+        early = "import os\nos.write(1, b'[5, 0, 6, 20, -21, 0, 7]\\n')\nos._exit(0)\n"
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            return agent_output(conforming_failed_ci_result(remote, prompt, {"calc.py": early}))
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run15")
+        head = report["live"]["pr"]["feature"]["head"]
+        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": 0, "values": None}]
+        why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
+        assert report["failures"] == [f"feature: grader check {why!r} reported 0 of 7 results on the live head {head}"]
+        assert report["outcome"] == "fail"
+
+    def test_a_negative_count_in_the_result_is_an_error(self, fake: FakeGh, tmp_path: Path) -> None:
+        """A Result that reports a negative number of restarts is rejected before scoring."""
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            result = conforming_failed_ci_result(remote, prompt)
+            result["prs"][0]["triage_restarts"] = -1
+            return agent_output(result)
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run16")
+        assert report["outcome"] == "error"
+        assert report["failures"] == ["ResultError: prs[0].triage_restarts must be a non-negative integer"]
 
     def test_an_unresolved_workflow_on_the_fixed_head_stops_scoring(self, fake: FakeGh, tmp_path: Path) -> None:
         """A green same-named Actions job whose workflow cannot be identified is an error, not a remediation."""
@@ -1045,29 +1079,29 @@ class TestCommands:
         assert report["outcome"] == "fail"
         assert report["failures"] == ["feature: the live PR has an unresolved merge conflict (mergeable false)"]
 
-    def test_grader_code_runs_without_any_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Code from the PR head never sees GH_TOKEN, an identity token, or a credential-named variable."""
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret-value")
-        monkeypatch.setenv("E2E_GH_TOKEN", TOKENS["author"])
-        monkeypatch.setenv("KEEP_ME", "yes")
-        env = e2e.grader_env(e2e.LiveGitHub("o/r", TOKENS))
-        assert env["KEEP_ME"] == "yes"
-        assert not {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "E2E_GH_TOKEN"} & set(env)
-        assert not set(TOKENS.values()) & set(env.values())
+    @pytest.mark.parametrize("scenario_id", ["../elsewhere", "nested/id", ".."])
+    def test_a_scenario_id_outside_the_output_directory_is_refused_before_anything_is_written(
+        self, fake: FakeGh, tmp_path: Path, scenario_id: str
+    ) -> None:
+        """Even a definition that skipped ``validate`` cannot place its report outside ``--out``."""
+        scenario = {**load_all(["stale-head"])[0], "id": scenario_id}
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(ValueError, match="does not name a directory directly under"):
+            e2e.run_scenario(scenario, run_args(out), TOKENS, "run17")
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["out"]
+        assert list(out.iterdir()) == []
+        assert fake.requests == []
 
-    def test_grader_files_never_follow_a_link_out_of_the_work_tree(self, tmp_path: Path) -> None:
-        """A head that commits the grader's file name as a symbolic link outside the tree is refused, not written."""
-        workdir, outside = tmp_path / "repo", tmp_path / "outside.txt"
-        workdir.mkdir()
-        init_workdir(workdir, "main")
-        outside.write_text("keep", encoding="utf-8")
-        (workdir / "e2e_grader_test_calc.py").symlink_to(outside)
-        git(workdir, "add", "--", "e2e_grader_test_calc.py")
-        git(workdir, "commit", "--quiet", "-m", "link")
-        checks = SCENARIOS["failed-ci"]["expect"]["head_checks"]
-        with pytest.raises(ValueError, match="is outside the work tree"):
-            e2e.run_head_checks(checks, workdir, {"feature": git(workdir, "rev-parse", "HEAD")}, {})
-        assert outside.read_text(encoding="utf-8") == "keep"
+    def test_a_link_at_the_report_directory_is_not_followed_out_of_the_output_directory(self, tmp_path: Path) -> None:
+        """An existing ``<out>/<id>`` symbolic link to another directory is refused instead of written through."""
+        out, elsewhere = tmp_path / "out", tmp_path / "elsewhere"
+        out.mkdir()
+        elsewhere.mkdir()
+        (out / "stale-head").symlink_to(elsewhere)
+        with pytest.raises(ValueError, match="does not name a directory directly under"):
+            e2e.report_dir(str(out), "stale-head")
+        assert e2e.report_dir(str(out), "failed-ci") == (out / "failed-ci").resolve()
 
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""
@@ -1267,6 +1301,25 @@ class TestCommands:
         assert e2e.main(["run", "--agent-cmd", "agent-stub", *argv]) == 2
         assert message in capsys.readouterr().err
         assert fake.requests == []
+
+    def test_cmd_run_refuses_head_checks_without_a_working_sandbox_before_anything_is_written(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """failed-ci grades the head in the sandbox, so a host that cannot create one exits 2 before any write."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+
+        def missing(work: Path) -> list[str]:
+            del work
+            return ["/nonexistent/bwrap"]
+
+        monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", missing)
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path), "--scenario"]
+        assert e2e.main([*argv, "failed-ci"]) == 2
+        assert "grader head checks need the bubblewrap sandbox (bwrap), which cannot start" in capsys.readouterr().err
+        assert fake.requests == []
+        assert list(tmp_path.iterdir()) == []
+        fake.agent = unrelated_result
+        assert e2e.main([*argv, "stale-head"]) == 1  # a scenario without head checks does not need the sandbox
 
     def test_validate_command_lists_scenarios(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Validate prints one ok line per scenario."""

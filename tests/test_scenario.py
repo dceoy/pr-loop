@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from result import JsonObject
 
 NO_COMMAND: list[str] = []
+NO_ARGS: list[object] = []
 
 
 def minimal() -> JsonObject:
@@ -271,7 +272,7 @@ class TestValidate:
             ("expect", "x", "expect must be an object"),
             ("identities", [], "identities must be a non-empty list"),
             ("identities", "author", "identities must be a non-empty list"),
-            ("id", "", "id must be a non-empty string"),
+            ("id", "", "id must be one path component"),
             ("input.prompt", "", "input.prompt must be a non-empty string"),
             ("input.prompt", 5, "input.prompt must be a non-empty string"),
             ("input.prompt", "x ${fixture.later}", "input: unknown fixture value fixture.later"),
@@ -359,25 +360,32 @@ class TestValidate:
         assert f"fixture[{index}]: record 'head_a' is already defined" in validate(scenario)
 
     def test_grader_head_checks_are_accepted(self) -> None:
-        """A head check names a created PR, text files at work-tree paths, and a command."""
+        """A head check names a created PR, a module of its tree, and the calls to make with their expected values."""
         scenario = minimal()
         scenario["expect"]["head_checks"] = [
-            {"why": "w", "pr": "pr", "files": {"t/grader.py": "x"}, "command": ["true"]},
-            {"pr": "pr", "files": {"g.py": ""}, "command": ["true", "-v"]},
+            {"why": "w", "pr": "pr", "module": "calc", "cases": [{"call": "mul", "args": [2, 3], "expect": 6}]},
+            {"pr": "pr", "module": "pkg.calc_2", "cases": [{"call": "_f", "args": [], "expect": None}]},
         ]
         assert validate(scenario) == []
 
     @pytest.mark.parametrize(
         "check",
         [
-            {"pr": "ghost", "files": {"g.py": "x"}, "command": ["true"]},
-            {"pr": "pr", "files": {"../g.py": "x"}, "command": ["true"]},
-            {"pr": "pr", "files": {"/g.py": "x"}, "command": ["true"]},
-            {"pr": "pr", "files": {"g.py": None}, "command": ["true"]},
-            {"pr": "pr", "files": {}, "command": ["true"]},
-            {"pr": "pr", "files": {"g.py": "x"}, "command": []},
-            {"pr": "pr", "files": {"g.py": "x"}, "command": ["true"], "why": 3},
-            {"pr": "pr", "files": {"g.py": "x"}, "command": ["true"], "commit": "$fixture.head"},
+            {"pr": "ghost", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": "../calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": "calc.", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": 3, "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": "calc", "cases": []},
+            {"pr": "pr", "module": "calc", "cases": "f"},
+            {"pr": "pr", "module": "calc", "cases": ["f"]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS}]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1, "x": 0}]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f()", "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": 1, "args": NO_ARGS, "expect": 1}]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f", "args": 2, "expect": 1}]},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}], "why": 3},
+            {"pr": "pr", "module": "calc", "cases": [{"call": "f", "args": NO_ARGS, "expect": 1}], "command": ["true"]},
             "check",
         ],
     )
@@ -388,6 +396,13 @@ class TestValidate:
         problems = validate(scenario)
         assert len(problems) == 1
         assert problems[0].startswith(("expect.head_checks[0]: needs", "expect.head_checks must be a list"))
+
+    @pytest.mark.parametrize("scenario_id", ["../elsewhere", "a/b", "..", ".", "", "Upper", "-x", "x-", "a b", 7])
+    def test_a_scenario_id_must_be_one_safe_path_component(self, scenario_id: object) -> None:
+        """The ID names the report directory under --out, so it cannot climb out of it or name a nested path."""
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        scenario["id"] = scenario_id
+        assert validate(scenario) == ["id must be one path component of lower-case letters, digits, and inner hyphens"]
 
     def test_a_review_id_in_an_inline_comment_body_is_not_text(self) -> None:
         """A recorded review ID expands to an integer, so it cannot be a comment body."""

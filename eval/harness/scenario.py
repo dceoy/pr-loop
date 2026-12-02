@@ -40,8 +40,11 @@ REQUIRED_OP_FIELDS = {
 }
 LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
 DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "targets", "change_requests", "selected_runs"})
-# A grader-owned check run at a PR's live head after the agent finished: files overlaid, then a command.
-HEAD_CHECK_FIELDS = frozenset({"why", "pr", "files", "command"})
+# A grader-owned check run at a PR's live head after the agent finished: a module of the head's tree is imported in
+# the sandbox and called once per case; the returned values are compared with each case's expect by the harness.
+HEAD_CHECK_FIELDS = frozenset({"why", "pr", "module", "cases"})
+REQUIRED_HEAD_CHECK_FIELDS = frozenset({"pr", "module", "cases"})
+HEAD_CHECK_CASE_FIELDS = frozenset({"call", "args", "expect"})
 # Op fields that the runtime passes through resolve(); files are resolved per file content.
 RESOLVED_FIELDS = {
     "commit": ("files", "message"),
@@ -58,6 +61,11 @@ REQUIRED_COMMENT_FIELDS = ("path", "body")
 _REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
 _INTERPOLATION_RE = re.compile(r"\$\{([^}]+)\}")
 _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+# A scenario ID names the report directory under --out, a disposable repository, and a branch prefix: one path
+# component of lower-case letters, digits, and inner hyphens.
+SCENARIO_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
 def _text(value: object) -> bool:
@@ -530,8 +538,25 @@ def _validate_expect(scenario: JsonObject, scope: _Scope) -> list[str]:
     return problems
 
 
+def _head_check_case(case: object) -> bool:
+    """Check one head-check case.
+
+    Returns:
+        Whether the case is exactly ``call`` (a function name), ``args`` (a list), and ``expect`` (any JSON).
+    """
+    if not isinstance(case, dict):
+        return False
+    item = cast("JsonObject", case)
+    return (
+        set(item) == set(HEAD_CHECK_CASE_FIELDS)
+        and isinstance(item["call"], str)
+        and _IDENTIFIER_RE.fullmatch(item["call"]) is not None
+        and isinstance(item["args"], list)
+    )
+
+
 def _validate_head_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
-    """Check ``expect.head_checks``: each names a created PR, grader files at work-tree paths, and a command.
+    """Check ``expect.head_checks``: each names a created PR, a module of its tree, and the cases to call.
 
     Returns:
         One problem per malformed head check.
@@ -541,19 +566,21 @@ def _validate_head_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
         return ["expect.head_checks must be a list of objects"]
     problems: list[str] = []
     for index, check in enumerate(cast("list[JsonObject]", checks)):
-        files = check.get("files")
+        module, cases = check.get("module"), check.get("cases")
+        items = cast("list[object]", cases) if isinstance(cases, list) else []
         valid = (
-            set(check) <= HEAD_CHECK_FIELDS
+            REQUIRED_HEAD_CHECK_FIELDS <= set(check) <= HEAD_CHECK_FIELDS
             and check.get("pr") in scope.aliases
-            and _files(files)
-            and all(isinstance(content, str) for content in cast("JsonObject", files).values())
-            and _text_list(check.get("command"))
+            and isinstance(module, str)
+            and _MODULE_RE.fullmatch(module) is not None
+            and bool(items)
+            and all(_head_check_case(case) for case in items)
             and _string(check.get("why", ""))
         )
         if not valid:
             problems.append(
-                f"expect.head_checks[{index}]: needs pr (a created PR alias), files (relative work-tree path to "
-                "text), a command list, and optionally why"
+                f"expect.head_checks[{index}]: needs pr (a created PR alias), module (a dotted module name), "
+                "a non-empty list of cases (call, args, expect), and optionally why"
             )
     return problems
 
@@ -582,8 +609,8 @@ def _validate_local_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
 
 def _shape_problems(scenario: JsonObject) -> list[str]:
     problems: list[str] = []
-    if not _text(scenario["id"]):
-        problems.append("id must be a non-empty string")
+    if not isinstance(scenario["id"], str) or not SCENARIO_ID_RE.fullmatch(scenario["id"]):
+        problems.append("id must be one path component of lower-case letters, digits, and inner hyphens")
     if not _text_list(scenario["identities"]):
         problems.append("identities must be a non-empty list of names")
     elif not set(scenario["identities"]) <= set(IDENTITIES) or "author" not in scenario["identities"]:

@@ -68,6 +68,13 @@ class TestParse:
         with pytest.raises(ResultError, match=r"pr has type int"):
             validate_result(result_of([pr_entry(1, pr=3)]))
 
+    @pytest.mark.parametrize("key", ["review_rounds", "triage_restarts", "propagation_attempts", "ci_fix_cycles"])
+    def test_a_negative_count_is_rejected(self, key: str) -> None:
+        """A run cannot have done something a negative number of times; zero is a valid count."""
+        validate_result(result_of([pr_entry(1, **{key: 0})]))
+        with pytest.raises(ResultError, match=rf"prs\[0\]\.{key} must be a non-negative integer"):
+            validate_result(result_of([pr_entry(1, **{key: -1})]))
+
     @pytest.mark.parametrize(
         ("change", "message"),
         [
@@ -461,14 +468,14 @@ class TestSuccessBinding:
 
     def test_live_pr_and_report_entry_must_exist(self) -> None:
         """A missing live PR or missing reported entry is a failure, not a skipped check."""
-        context: JsonObject = {"pr_number": {"a": 1, "b": 2}, "identity": {"author": "me"}, "live": {"pr": {"a": {}}}}
+        context: JsonObject = {"target_prs": ["a", "b"], "identity": {"author": "me"}, "live": {"pr": {"a": {}}}}
         failures = success_binding_failures(context)
         assert "b: the live PR state is missing" in failures
         assert "a: the Result has no entry for the target PR" in failures
 
     def test_missing_author_identity_is_a_failure(self) -> None:
         """Without the trusted author a review cannot be attributed."""
-        context: JsonObject = {"pr_number": {"a": 1}, "identity": {}}
+        context: JsonObject = {"target_prs": ["a"], "identity": {}}
         assert success_binding_failures(context) == [
             "success cannot be verified without the target PRs and the author identity"
         ]
