@@ -944,6 +944,49 @@ class TestCommands:
         )
         assert not any(token in json.dumps(report) for token in TOKENS.values())
 
+    @pytest.mark.parametrize("save", [False, True], ids=["report-only", "transcripts"])
+    def test_a_credential_passed_with_agent_env_is_redacted_whatever_its_name(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, save: bool
+    ) -> None:
+        """The value of a variable named by ``--agent-env`` is a secret even when its name does not look like one.
+
+        The agent echoes it in a free-text field of its Result (kept in ``report.json`` whether or not transcripts are
+        saved) and in its diagnostics (kept only with ``--save-transcripts``); no stored file holds it.
+        """
+        credential = "custom-auth:9f8e7d6c5b4a"
+        monkeypatch.setenv("MODEL_AUTH", credential)
+
+        def leaking(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, outstanding=[f"model auth {credential} was rejected"]))
+
+        fake.agent = leaking
+        fake.agent_stderr = f"debug: MODEL_AUTH={credential}"
+        args = run_args(tmp_path, agent_env=["MODEL_AUTH"], save_transcripts=save)
+        report = e2e.run_scenario(load_all(["stale-head"])[0], args, TOKENS, "run5b")
+        assert fake.agent_env["MODEL_AUTH"] == credential
+        assert report["result"]["outstanding"] == ["model auth [REDACTED] was rejected"]
+        out_dir = tmp_path / "stale-head"
+        stored = {path.name: path.read_text(encoding="utf-8") for path in out_dir.iterdir()}
+        expected = ["prompt.txt", "report.json"]
+        if save:
+            expected = ["agent-output.txt", "agent-stderr.txt", *expected]
+            assert stored["agent-stderr.txt"] == "debug: MODEL_AUTH=[REDACTED]"
+            assert "model auth [REDACTED] was rejected" in stored["agent-output.txt"]
+        assert sorted(stored) == expected
+        assert json.loads(stored["report.json"])["result"]["outstanding"] == ["model auth [REDACTED] was rejected"]
+        assert not any(credential in text for text in stored.values())
+
+    def test_collect_secrets_takes_the_values_passed_to_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A value named by ``--agent-env`` is collected whatever its name; a short flag value is not."""
+        monkeypatch.setenv("MODEL_AUTH", "opaque-credential")
+        monkeypatch.setenv("USE_FEATURE", "1")
+        monkeypatch.setenv("NOT_PASSED", "some-other-value")
+        secrets = e2e.collect_secrets({"author": "tok-author"}, (), ["MODEL_AUTH", "USE_FEATURE", "UNSET_NAME"])
+        assert set(secrets) == {"opaque-credential", "tok-author"} | {
+            value for name, value in os.environ.items() if e2e.SECRET_NAME_RE.search(name) and len(value) >= 8
+        }
+
     @pytest.mark.parametrize(
         ("scenario_id", "agent"),
         [("failed-ci", conforming_failed_ci), ("stack-parent-moved", conforming_stack)],

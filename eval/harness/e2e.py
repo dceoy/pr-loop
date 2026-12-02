@@ -667,15 +667,24 @@ Target = DisposableRepo | OperatorRepo
 # Secrets and the host repository --------------------------------------------
 
 
-def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = ()) -> list[str]:
+def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = (), passed: Collection[str] = ()) -> list[str]:
     """Return every secret value known to this run, longest first.
 
+    Args:
+        tokens: The tokens of the identities this run uses.
+        withheld: Further credential values, such as the tokens of identities the selected scenarios do not use.
+        passed: The names given by ``--agent-env``. Their values reach the agent, so each is a secret whatever the
+            variable is called; one shorter than ``MIN_SECRET_LENGTH`` (a flag such as ``1``) is not replaced, as it
+            would also replace that text everywhere else in a report.
+
     Returns:
-        The identity tokens, the withheld credentials, and the values of environment variables whose
-        names suggest a credential.
+        The identity tokens, the withheld credentials, and the values of the variables passed to the agent and of
+        environment variables whose names suggest a credential.
     """
     values = {token for token in tokens.values() if token} | set(withheld)
-    values |= {v for k, v in os.environ.items() if SECRET_NAME_RE.search(k) and len(v) >= MIN_SECRET_LENGTH}
+    values |= {
+        v for k, v in os.environ.items() if (k in passed or SECRET_NAME_RE.search(k)) and len(v) >= MIN_SECRET_LENGTH
+    }
     return sorted(values, key=len, reverse=True)
 
 
@@ -1511,7 +1520,7 @@ def _run_scenario(
     out: tuple[Path, int],
 ) -> JsonObject:
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
-    secrets = collect_secrets(tokens, withheld)
+    secrets = collect_secrets(tokens, withheld, args.agent_env)
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
     try:
