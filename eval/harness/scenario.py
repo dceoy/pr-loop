@@ -7,18 +7,23 @@ either the live GitHub API or a dry-run recorder that only logs the calls.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import selectors
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import IO, TYPE_CHECKING, Protocol, cast
 
 from result import OPS, JsonObject, JsonValue, resolve
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+READ_CHUNK = 1 << 16
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 IDENTITIES = ("author", "reviewer")
 REVIEW_EVENTS = ("COMMENT", "REQUEST_CHANGES", "APPROVE")
@@ -252,6 +257,68 @@ def run_process(
     )
 
 
+class OutputLimitError(RuntimeError):
+    """A command wrote more output than ``run_bounded`` keeps; what it was run for cannot be judged."""
+
+
+def run_bounded(
+    argv: list[str], data: bytes, env: dict[str, str], timeout: float, limits: tuple[int, int]
+) -> tuple[int, bytes, bytes]:
+    """Run a command and read its standard output and error while it runs, never holding more than a bound of either.
+
+    Args:
+        argv: The command.
+        data: Its standard input (written at once and closed; the probe reads it before anything else runs).
+        env: Its environment.
+        timeout: Seconds before it is killed.
+        limits: The most bytes kept of standard output and of standard error.
+
+    Returns:
+        The exit status, standard output, and standard error.
+
+    Raises:
+        OutputLimitError: A stream exceeded its limit (the command is killed as soon as it does).
+        subprocess.TimeoutExpired: The command did not finish in time (it is killed).
+    """
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
+    stdin, stdout, stderr = (cast("IO[bytes]", stream) for stream in (proc.stdin, proc.stdout, proc.stderr))
+    kept = {stdout.fileno(): bytearray(), stderr.fileno(): bytearray()}
+    bounds = {stdout.fileno(): limits[0], stderr.fileno(): limits[1]}
+    try:
+        with contextlib.suppress(BrokenPipeError):  # a launcher that exits without reading its input
+            stdin.write(data)
+        with contextlib.suppress(BrokenPipeError):
+            stdin.close()
+        with selectors.DefaultSelector() as selector:
+            for stream in (stdout, stderr):
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fd, READ_CHUNK)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    kept[key.fd] += chunk
+                    if len(kept[key.fd]) > bounds[key.fd]:
+                        name = "standard output" if key.fd == stdout.fileno() else "standard error"
+                        msg = f"{argv[0]} wrote more than {bounds[key.fd]} bytes to its {name}"
+                        raise OutputLimitError(msg)
+        code = proc.wait(timeout=max(deadline - time.monotonic(), 0))
+        return code, bytes(kept[stdout.fileno()]), bytes(kept[stderr.fileno()])
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stdout.close()
+        stderr.close()
+
+
 def load(path: Path) -> JsonObject:
     """Read and validate one scenario file.
 
@@ -282,9 +349,14 @@ def load_all(selected: list[str] | None = None) -> list[JsonObject]:
         The scenarios in file-name order.
 
     Raises:
-        ValueError: If a selected ID does not exist.
+        ValueError: If a selected ID does not exist, or two files define the same ID (which names the report
+            directory, the summary entry, and the disposable repository).
     """
     scenarios = [load(path) for path in sorted(SCENARIO_DIR.glob("*.json"))]
+    ids = [s["id"] for s in scenarios]
+    if duplicated := sorted({scenario_id for scenario_id in ids if ids.count(scenario_id) > 1}):
+        msg = f"scenario id(s) defined more than once: {', '.join(duplicated)}"
+        raise ValueError(msg)
     if selected:
         unknown = set(selected) - {s["id"] for s in scenarios}
         if unknown:
@@ -514,8 +586,12 @@ def _validate_input(scenario: JsonObject, scope: _Scope) -> list[str]:
         problems.extend(problem for problem in refs if problem)
         problems.extend(_text_problems("input", [spec["prompt"]], scope))
     prs = spec.get("prs")
-    if not _text_list(prs) or not set(cast("list[str]", prs)) <= scope.aliases:
+    aliases = cast("list[str]", prs) if _text_list(prs) else []
+    if not aliases or not set(aliases) <= scope.aliases:
         problems.append("input.prs must list created PR aliases")
+    elif duplicated := sorted({alias for alias in aliases if aliases.count(alias) > 1}):
+        # The Result lists each target PR once, so a repeated alias leaves no Result that could pass.
+        problems.append(f"input.prs lists {duplicated} more than once")
     return problems
 
 

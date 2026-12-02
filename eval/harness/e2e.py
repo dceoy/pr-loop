@@ -17,6 +17,7 @@ hosts the harness), where all branches live under e2e/<run-id>/ and are closed/d
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -49,6 +50,7 @@ from scenario import (
     git,
     init_workdir,
     load_all,
+    run_bounded,
     run_process,
 )
 
@@ -81,7 +83,8 @@ SANDBOX_WORK, SANDBOX_GRADER, SANDBOX_HOME = "/work", "/grader", "/home/grader"
 SANDBOX_ENV = {"HOME": SANDBOX_HOME, "TMPDIR": SANDBOX_HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
 SANDBOX_ENV_COMMAND = "/usr/bin/env"
-MAX_PROBE_OUTPUT = 1 << 16
+MAX_PROBE_OUTPUT = 1 << 16  # bytes of one probe run's answer
+MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe run
 
 
 def log(message: str) -> None:
@@ -774,10 +777,14 @@ HEAD_CHECK_LAUNCHER: Callable[[Path], list[str]] = bwrap_launcher
 
 
 def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, list[JsonValue] | None, str]:
-    """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER`` and read back the values it reports.
+    """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER``, once per case, and collect the values.
 
-    Only the module and each case's ``call`` and ``args`` are sent; the expected values stay with the harness.
-    The launcher itself runs with nothing but ``PATH`` from the harness's environment.
+    The harness owns the cases: each run of the probe (a fresh process, which imports the module anew) gets one
+    case and a nonce of its own, and only an answer that carries that nonce is taken as the case's value, so the
+    PR's code cannot report a case it was not run for, or every case at once from its import. Only the module and
+    the case's ``call`` and ``args`` are sent; the expected values stay with the harness. The launcher itself runs
+    with nothing but ``PATH`` from the harness's environment, and both of its output streams are bounded while they
+    are read (``run_bounded``).
 
     Args:
         work: The host directory that holds the tree.
@@ -785,28 +792,49 @@ def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, li
         cases: The calls to make (``call``, ``args``).
 
     Returns:
-        The exit status, the reported values (``None`` unless the output is one JSON list), and standard error.
+        The exit status of the last run, the values reported so far (``None`` when a run exited non-zero), and the
+        last run's standard error. A run that exits 0 without a valid answer stops the collection, so the values are
+        then fewer than the cases.
     """
-    request = {"module": module, "cases": [{"call": case["call"], "args": case["args"]} for case in cases]}
-    proc = run_process(
-        HEAD_CHECK_LAUNCHER(work),
-        input_text=json.dumps(request),
-        env={"PATH": os.environ.get("PATH", os.defpath)},
-        timeout=LOCAL_CHECK_TIMEOUT_SECONDS,
-        check=False,
-    )
-    return proc.returncode, probe_values(proc.stdout), proc.stderr
+    values: list[JsonValue] = []
+    code, stderr = 0, b""
+    for case in cases:
+        nonce = secrets.token_hex(16)
+        request = {"module": module, "call": case["call"], "args": case["args"], "nonce": nonce}
+        code, stdout, stderr = run_bounded(
+            HEAD_CHECK_LAUNCHER(work),
+            json.dumps(request).encode(),
+            {"PATH": os.environ.get("PATH", os.defpath)},
+            LOCAL_CHECK_TIMEOUT_SECONDS,
+            (MAX_PROBE_OUTPUT, MAX_PROBE_STDERR),
+        )
+        if code != 0:
+            return code, None, stderr.decode(errors="replace")
+        answer = probe_value(stdout.decode(errors="replace"), nonce)
+        if answer is None:
+            break
+        values.append(answer[0])
+    return code, values, stderr.decode(errors="replace")
 
 
-def probe_values(stdout: str) -> list[JsonValue] | None:
-    """Return the values the probe reported, or ``None`` when its output is oversized or not one JSON list."""
-    if len(stdout) > MAX_PROBE_OUTPUT:
-        return None
+def probe_value(stdout: str, nonce: str) -> tuple[JsonValue] | None:
+    """Return the value one probe run reported, or ``None`` unless its output is one answer that carries the nonce.
+
+    Args:
+        stdout: What the run wrote to its result descriptor.
+        nonce: The nonce sent with the run's case.
+
+    Returns:
+        The value in a one-element tuple (a ``null`` value is a value), or ``None``.
+    """
     try:
-        values = json.loads(stdout)
+        answer = json.loads(stdout)
     except json.JSONDecodeError:
         return None
-    return cast("list[JsonValue]", values) if isinstance(values, list) else None
+    if not isinstance(answer, dict) or set(cast("JsonObject", answer)) != {"nonce", "value"}:
+        return None
+    data = cast("JsonObject", answer)
+    return (data["value"],) if data["nonce"] == nonce else None
 
 
 def export_tree(repo: Path, commit: str, work: Path) -> None:
@@ -983,7 +1011,7 @@ def _execute(
     report.update(fixture=state.fixture, prs=state.prs)
     ctx = state.context(target.repo, identities)
     prompt = render_prompt(scenario, ctx)
-    (out_dir / "prompt.txt").write_text(cast("str", redact(prompt, secrets)), encoding="utf-8")
+    write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
 
     run_process(
         ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(agent_dir)],
@@ -1007,7 +1035,7 @@ def _execute(
         failures.append(f"the agent exited with status {proc.returncode}")
     if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
         for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
-            (out_dir / name).write_text(cast("str", redact(text, secrets)), encoding="utf-8")
+            write_output(out_dir, name, cast("str", redact(text, secrets)))
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
@@ -1024,27 +1052,74 @@ def _execute(
     failures.extend(evaluate(scenario["expect"], context))
 
 
-def report_dir(out: str, scenario_id: str) -> Path:
-    """Return the directory of a scenario's prompt and report, refusing any that is not directly under ``--out``.
+def _open_output_directory(directory: Path) -> int:
+    """Open an output directory without following a symbolic link at its last component.
 
-    ``validate`` already limits IDs to one safe path component; this also resolves symbolic links, so an existing
-    link at ``<out>/<id>`` cannot redirect the report elsewhere.
+    The parent (``--out`` itself, resolved, or the filesystem above it) is the operator's choice and is followed;
+    the last component must be a real directory.
+
+    Returns:
+        A descriptor of the directory.
+    """
+    parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def write_output(directory: Path, name: str, text: str) -> None:
+    """Write one output file without following a symbolic link at the directory or at the file.
+
+    The text goes to a new file in the directory, which then replaces ``name``: an existing link (symbolic or hard)
+    at ``name`` is replaced as a directory entry, and what it pointed to is neither opened nor truncated. A link at
+    the directory itself is refused (``_open_output_directory``) each time a file is written.
+
+    Args:
+        directory: The output directory (``--out``, resolved, or a scenario's directory directly under it).
+        name: The file name.
+        text: The content.
+    """
+    fd = _open_output_directory(directory)
+    temporary = f".{name}.{secrets.token_hex(8)}.tmp"
+    try:
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def report_dir(out: str, scenario_id: str) -> Path:
+    """Create the directory of a scenario's prompt and report directly under ``--out``, refusing anything else.
+
+    ``validate`` already limits IDs to one safe path component; this also refuses an existing ``<out>/<id>`` that
+    is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory, and every
+    later write checks it again (``write_output``).
 
     Args:
         out: The ``--out`` directory.
         scenario_id: The scenario's ``id``.
 
     Returns:
-        The resolved directory.
+        The directory (``--out`` resolved, then the ID).
 
     Raises:
-        ValueError: If the ID is not a single safe path component or resolves outside ``--out``.
+        ValueError: If the ID is not a single safe path component or ``<out>/<id>`` is not a real directory.
     """
-    root = Path(out).resolve()
-    target = (root / scenario_id).resolve()
-    if not SCENARIO_ID_RE.fullmatch(scenario_id) or target.parent != root:
-        msg = f"scenario id {scenario_id!r} does not name a directory directly under {root}"
+    root = Path(out)
+    msg = f"scenario id {scenario_id!r} does not name a directory directly under {root}"
+    if not SCENARIO_ID_RE.fullmatch(scenario_id):
         raise ValueError(msg)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root.resolve() / scenario_id
+    with contextlib.suppress(FileExistsError):
+        target.mkdir()
+    try:
+        os.close(_open_output_directory(target))
+    except OSError as exc:
+        raise ValueError(msg) from exc
     return target
 
 
@@ -1073,7 +1148,6 @@ def run_scenario(
     """
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
     out_dir = report_dir(args.out, scenario["id"])
-    out_dir.mkdir(parents=True, exist_ok=True)
     secrets = collect_secrets(tokens, withheld)
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
@@ -1086,7 +1160,7 @@ def run_scenario(
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
     report = cast("JsonObject", redact(report, secrets))
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_output(out_dir, "report.json", json.dumps(report, indent=2) + "\n")
     return report
 
 
@@ -1229,7 +1303,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
     reports = [run_scenario(s, args, tokens, run_id, withheld) for s in scenarios]
     summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-    (Path(args.out) / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    write_output(Path(args.out).resolve(), "summary.json", json.dumps(summary, indent=2) + "\n")
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:

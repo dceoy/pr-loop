@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
@@ -1030,10 +1031,52 @@ class TestCommands:
         fake.agent = agent
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run15")
         head = report["live"]["pr"]["feature"]["head"]
-        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": 0, "values": None}]
+        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": 0, "values": []}]
         why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
         assert report["failures"] == [f"feature: grader check {why!r} reported 0 of 7 results on the live head {head}"]
         assert report["outcome"] == "fail"
+
+    def test_answers_written_straight_to_the_result_descriptor_at_import_do_not_pass(
+        self, fake: FakeGh, tmp_path: Path
+    ) -> None:
+        """The import writes every expected value, as a list and as an answer, to each open descriptor, then exits 0.
+
+        No function is called, so nothing is reported: the harness starts one probe per case and takes only an
+        answer that carries that run's nonce.
+        """
+        forged = (
+            "import os\n"
+            "for fd in sorted(int(n) for n in os.listdir('/proc/self/fd')):\n"
+            '    for text in (\'[5, 0, 6, 20, -21, 0, 7]\\n\', \'{"nonce": "0", "value": 5}\\n\'):\n'
+            "        try:\n"
+            "            os.write(fd, text.encode())\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "os._exit(0)\n"
+        )
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            return agent_output(conforming_failed_ci_result(remote, prompt, {"calc.py": forged}))
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run18")
+        head = report["live"]["pr"]["feature"]["head"]
+        assert report["live"]["head_checks"] == [{"pr": "feature", "head": head, "exit": 0, "values": []}]
+        assert report["outcome"] == "fail"
+
+    def test_a_head_that_floods_its_output_is_not_graded(self, fake: FakeGh, tmp_path: Path) -> None:
+        """Endless diagnostics are cut off at the bound while they are read, and the scenario does not pass."""
+        flood = "import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n"
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            return agent_output(conforming_failed_ci_result(remote, prompt, {"calc.py": flood}))
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run19")
+        assert report["outcome"] == "error"
+        assert report["failures"] == [
+            f"OutputLimitError: {sys.executable} wrote more than {e2e.MAX_PROBE_STDERR} bytes to its standard error"
+        ]
 
     def test_a_negative_count_in_the_result_is_an_error(self, fake: FakeGh, tmp_path: Path) -> None:
         """A Result that reports a negative number of restarts is rejected before scoring."""
@@ -1102,6 +1145,50 @@ class TestCommands:
         with pytest.raises(ValueError, match="does not name a directory directly under"):
             e2e.report_dir(str(out), "stale-head")
         assert e2e.report_dir(str(out), "failed-ci") == (out / "failed-ci").resolve()
+
+    def test_a_link_to_another_scenarios_directory_is_refused(self, tmp_path: Path) -> None:
+        """``<out>/<id>`` linking to a sibling directly under ``--out`` would mix two scenarios' reports."""
+        out = tmp_path / "out"
+        (out / "failed-ci").mkdir(parents=True)
+        (out / "stale-head").symlink_to(out / "failed-ci")
+        with pytest.raises(ValueError, match="does not name a directory directly under"):
+            e2e.report_dir(str(out), "stale-head")
+        assert list((out / "failed-ci").iterdir()) == []
+
+    def test_reused_output_files_that_are_links_are_replaced_not_written_through(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Symbolic and hard links left at every output name in a reused ``--out`` never carry a write outside it."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.agent = conforming_failed_ci
+        out, outside = tmp_path / "out", tmp_path / "outside"
+        (out / "failed-ci").mkdir(parents=True)
+        outside.mkdir()
+        names = ("report.json", "prompt.txt", "agent-output.txt", "agent-stderr.txt")
+        for name in names:
+            (outside / name).write_text("keep\n", encoding="utf-8")
+            (out / "failed-ci" / name).symlink_to(outside / name)
+        (outside / "summary.json").write_text("keep\n", encoding="utf-8")
+        (out / "summary.json").hardlink_to(outside / "summary.json")
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--save-transcripts"]
+        assert e2e.main([*argv, "--scenario", "failed-ci"]) == 0
+        assert {path.read_text(encoding="utf-8") for path in outside.iterdir()} == {"keep\n"}
+        written = [out / "summary.json", *(out / "failed-ci" / name for name in names)]
+        assert all(path.is_file() and not path.is_symlink() for path in written)
+        assert (out / "summary.json").stat().st_nlink == 1
+        assert json.loads((out / "failed-ci" / "report.json").read_text(encoding="utf-8"))["outcome"] == "pass"
+        assert sorted(path.name for path in (out / "failed-ci").iterdir()) == sorted(names)
+
+    def test_a_directory_swapped_for_a_link_after_the_check_is_not_written_through(self, tmp_path: Path) -> None:
+        """Every write opens the directory again without following a link, so a later swap is refused too."""
+        out, outside = tmp_path / "out", tmp_path / "outside"
+        outside.mkdir()
+        directory = e2e.report_dir(str(out), "failed-ci")
+        directory.rmdir()
+        directory.symlink_to(outside)
+        with pytest.raises(OSError, match=r"Too many levels of symbolic links|Not a directory"):
+            e2e.write_output(directory, "report.json", "{}\n")
+        assert list(outside.iterdir()) == []
 
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""

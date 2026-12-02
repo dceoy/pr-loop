@@ -6,13 +6,15 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import e2e
 import probe
 import pytest
-from scenario import git, init_workdir
+import scenario as scenario_module
+from scenario import OutputLimitError, git, init_workdir, run_bounded
 
 if TYPE_CHECKING:
     from result import JsonObject
@@ -70,16 +72,21 @@ def commit_tree(repo: Path, files: dict[str, str]) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
+PKG_NAMES = ("e2e_probe_target", "e2e_probe_pkg", "e2e_probe_pkg.inner", "e2e_probe_ns", "e2e_probe_ns.mod")
+
+
 class TestProbe:
-    """The probe imports the PR's module after the standard library and reports only the returned values."""
+    """The probe imports the PR's module after the standard library and reports only the returned value."""
 
     @pytest.fixture
     def tree(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        """Return a work tree whose modules are imported fresh and dropped from ``sys.modules`` afterwards."""
+        """Return a work tree (beside an ``outside`` directory) whose modules are dropped from ``sys.modules``."""
         monkeypatch.setattr(sys, "path", list(sys.path))
-        for name in ("e2e_probe_target", "e2e_probe_pkg", "e2e_probe_pkg.inner", "e2e_probe_ns", "e2e_probe_ns.mod"):
+        for name in PKG_NAMES:
             monkeypatch.delitem(sys.modules, name, raising=False)
-        return tmp_path
+        (tmp_path / "outside").mkdir()
+        (tmp_path / "work").mkdir()
+        return tmp_path / "work"
 
     def run_main(self, tree: Path, monkeypatch: pytest.MonkeyPatch, request: JsonObject) -> int:
         """Run ``probe.main`` on the tree with the request on standard input; the test's streams come back afterwards.
@@ -94,25 +101,25 @@ class TestProbe:
         finally:
             sys.stdout = saved
 
-    def test_values_go_to_the_original_stdout_and_everything_else_to_stderr(
+    def test_the_value_goes_to_the_original_stdout_with_the_nonce_and_everything_else_to_stderr(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
     ) -> None:
-        """What the module prints, at import, in a call, or after the probe, never reaches the reported values."""
+        """What the module prints, at import, in a call, or after the probe, never reaches the reported answer."""
         (tree / "e2e_probe_target.py").write_text(
             'print("[6]")\n\n\ndef mul(a, b):\n    print("[6]")\n    return a * b\n', encoding="utf-8"
         )
-        request: JsonObject = {"module": "e2e_probe_target", "cases": [{"call": "mul", "args": [2, 3]}]}
+        request: JsonObject = {"module": "e2e_probe_target", "call": "mul", "args": [2, 3], "nonce": "n1"}
         assert self.run_main(tree, monkeypatch, request) == 0
         os.write(1, b"[6]\n")  # the descriptor stays redirected after the probe
         out, err = capfd.readouterr()
-        assert out == "[6]\n"
+        assert out == '{"nonce": "n1", "value": 6}\n'
         assert err == "[6]\n[6]\n[6]\n"
 
     def test_the_prs_tree_is_searched_after_the_standard_library(self, tree: Path) -> None:
         """The tree is appended to ``sys.path``, so a file named like a standard module does not replace it."""
+        (tree / "json.py").write_text("raise SystemExit('the tree replaced json')\n", encoding="utf-8")
         (tree / "e2e_probe_target.py").write_text("import json\n\n\ndef dump():\n    return json.dumps(1)\n", "utf-8")
-        cases: list[JsonObject] = [{"call": "dump", "args": []}]
-        assert probe.run(str(tree), {"module": "e2e_probe_target", "cases": cases}) == ["1"]
+        assert probe.run(str(tree), {"module": "e2e_probe_target", "call": "dump", "args": []}) == "1"
         assert sys.path[-1] == str(tree)
 
     def test_a_dotted_module_is_loaded_with_its_packages_from_the_tree(self, tree: Path) -> None:
@@ -124,11 +131,26 @@ class TestProbe:
         )
         (tree / "e2e_probe_ns").mkdir()
         (tree / "e2e_probe_ns" / "mod.py").write_text("def one():\n    return 1\n", encoding="utf-8")
-        cases: list[JsonObject] = [{"call": "scale", "args": [3]}]
-        assert probe.run(str(tree), {"module": "e2e_probe_pkg.inner", "cases": cases}) == [6]
+        assert probe.run(str(tree), {"module": "e2e_probe_pkg.inner", "call": "scale", "args": [3]}) == 6
         assert sys.modules["e2e_probe_pkg"].inner is sys.modules["e2e_probe_pkg.inner"]
-        cases = [{"call": "one", "args": []}]
-        assert probe.run(str(tree), {"module": "e2e_probe_ns.mod", "cases": cases}) == [1]
+        assert probe.run(str(tree), {"module": "e2e_probe_ns.mod", "call": "one", "args": []}) == 1
+
+    def test_a_submodule_the_package_imports_itself_is_run_once_and_is_the_same_object(self, tree: Path) -> None:
+        """A package that re-exports its submodule's class sees the very object the probe calls, imported once."""
+        (tree / "e2e_probe_pkg").mkdir()
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text(
+            "INITS = []\nfrom e2e_probe_pkg.inner import Thing\n", encoding="utf-8"
+        )
+        (tree / "e2e_probe_pkg" / "inner.py").write_text(
+            "import sys\n\nsys.modules['e2e_probe_pkg'].INITS.append(__name__)\n\n\nclass Thing:\n    pass\n\n\n"
+            "def same():\n    import e2e_probe_pkg\n    return e2e_probe_pkg.Thing is Thing\n",
+            encoding="utf-8",
+        )
+        assert probe.run(str(tree), {"module": "e2e_probe_pkg.inner", "call": "same", "args": []}) is True
+        package = sys.modules["e2e_probe_pkg"]
+        assert package.INITS == ["e2e_probe_pkg.inner"]
+        assert package.inner is sys.modules["e2e_probe_pkg.inner"]
+        assert package.Thing is package.inner.Thing
 
     @pytest.mark.parametrize(
         ("module", "error"),
@@ -146,40 +168,139 @@ class TestProbe:
         with pytest.raises(error):
             probe.load(str(tree), module)
 
+    def test_a_file_link_out_of_the_tree_is_refused(self, tree: Path) -> None:
+        """A module of the tree that is a symbolic link to a file of the standard library is not loaded."""
+        (tree / "e2e_probe_target.py").symlink_to(Path(json.__file__).parent / "decoder.py")
+        with pytest.raises(ImportError, match="resolves outside the tree"):
+            probe.load(str(tree), "e2e_probe_target")
+        assert "e2e_probe_target" not in sys.modules
+
+    def test_a_directory_link_out_of_the_tree_is_refused(self, tree: Path) -> None:
+        """A package directory that links out of the tree is refused before any of its code runs."""
+        outside = tree.parent / "outside"
+        (outside / "__init__.py").write_text("raise SystemExit('ran outside code')\n", encoding="utf-8")
+        (outside / "inner.py").write_text("def one():\n    return 1\n", encoding="utf-8")
+        (tree / "e2e_probe_pkg").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ImportError, match="resolves outside the tree"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+        (tree / "e2e_probe_ns").mkdir()
+        (tree / "e2e_probe_ns" / "mod").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ImportError, match="resolves outside the tree"):
+            probe.load(str(tree), "e2e_probe_ns.mod")
+
+    def test_a_search_path_the_package_moves_out_of_the_tree_is_not_followed(self, tree: Path) -> None:
+        """``__path__`` changed by the package's code neither finds nor supplies a submodule outside the tree."""
+        outside = tree.parent / "outside"
+        (outside / "inner.py").write_text("def one():\n    return 1\n", encoding="utf-8")
+        (tree / "e2e_probe_pkg").mkdir()
+        init = tree / "e2e_probe_pkg" / "__init__.py"
+        init.write_text(f"__path__.append({str(outside)!r})\n", encoding="utf-8")
+        with pytest.raises(ModuleNotFoundError):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+        del sys.modules["e2e_probe_pkg"]
+        init.write_text(f"__path__[:] = [{str(outside)!r}]\nfrom . import inner\n", encoding="utf-8")
+        with pytest.raises(ImportError, match="resolves outside the tree"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+
+    def test_a_submodule_the_package_fakes_in_sys_modules_is_refused(self, tree: Path) -> None:
+        """A module object without an import spec, planted by the package, is not taken for the submodule."""
+        (tree / "e2e_probe_pkg").mkdir()
+        (tree / "e2e_probe_pkg" / "__init__.py").write_text(
+            "import sys\nimport types\n\nsys.modules[__name__ + '.inner'] = types.ModuleType(__name__ + '.inner')\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ImportError, match="has no import spec"):
+            probe.load(str(tree), "e2e_probe_pkg.inner")
+
     def test_an_exception_reports_nothing(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
     ) -> None:
-        """A module that raises ends the probe without values."""
+        """A module that raises ends the probe without a value."""
         (tree / "e2e_probe_target.py").write_text("def mul(a, b):\n    raise ValueError(a)\n", encoding="utf-8")
-        request: JsonObject = {"module": "e2e_probe_target", "cases": [{"call": "mul", "args": [2, 3]}]}
+        request: JsonObject = {"module": "e2e_probe_target", "call": "mul", "args": [2, 3], "nonce": "n"}
         with pytest.raises(ValueError, match="2"):
             self.run_main(tree, monkeypatch, request)
         assert not capfd.readouterr().out
 
 
+@pytest.mark.usefixtures("probe_without_sandbox")
 class TestRunProbe:
-    """The harness side of a probe run: the request it sends and the values it accepts."""
+    """The harness side of a probe run: one process per case, the request it sends, and the answers it accepts."""
 
-    def test_only_the_calls_reach_the_probe_never_the_expected_values(
+    def test_each_case_is_its_own_run_and_only_the_calls_reach_the_probe(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The probe's standard input carries the module and the calls; ``expect`` stays with the harness."""
+        """Every run gets one case and a fresh nonce; ``expect`` stays with the harness."""
+        log = tmp_path / "requests.jsonl"
+        script = (
+            "import json, sys\nrequest = json.loads(sys.stdin.read())\n"
+            f"open({str(log)!r}, 'a', encoding='utf-8').write(json.dumps(request) + '\\n')\n"
+            "print(json.dumps({'nonce': request['nonce'], 'value': request['args'][0]}))\n"
+        )
 
         def recorder(work: Path) -> list[str]:
             del work
-            return [sys.executable, "-c", "import sys; sys.stderr.write(sys.stdin.read()); print('[1]')"]
+            return [sys.executable, "-c", script]
 
         monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", recorder)
-        code, values, stderr = e2e.run_probe(tmp_path, "calc", [{"call": "mul", "args": [2, 3], "expect": 424242}])
-        assert (code, values) == (0, [1])
-        assert json.loads(stderr) == {"module": "calc", "cases": [{"call": "mul", "args": [2, 3]}]}
+        cases: list[JsonObject] = [
+            {"call": "f", "args": [1], "expect": 424242},
+            {"call": "g", "args": [2], "expect": 7},
+        ]
+        assert e2e.run_probe(tmp_path, "calc", cases) == (0, [1, 2], "")
+        requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert [{k: v for k, v in r.items() if k != "nonce"} for r in requests] == [
+            {"module": "calc", "call": "f", "args": [1]},
+            {"module": "calc", "call": "g", "args": [2]},
+        ]
+        assert len({r["nonce"] for r in requests}) == len(requests) == 2
+
+    def test_printing_passes_but_writing_to_the_result_descriptor_does_not(self, tmp_path: Path) -> None:
+        """Ordinary output is harmless; a direct write to the result descriptor is never a reported value."""
+        (tmp_path / "printer.py").write_text(
+            'print(\'[6]\')\n\n\ndef mul(a, b):\n    print(\'{"nonce": "0", "value": 6}\')\n    return a * b\n',
+            encoding="utf-8",
+        )
+        cases: list[JsonObject] = [{"call": "mul", "args": [2, 3]}, {"call": "mul", "args": [4, 5]}]
+        code, values, stderr = e2e.run_probe(tmp_path, "printer", cases)
+        assert (code, values) == (0, [6, 20])
+        assert "[6]" in stderr
+        forged = (
+            "import os\n\n"  # descriptor 3 is the probe's result descriptor, the first it duplicated
+            'for text in (\'[6, 20]\\n\', \'{"nonce": "0", "value": 6}\\n\'):\n'
+            "    os.write(3, text.encode())\n"
+            "    os._exit(0)\n\n\ndef mul(a, b):\n    return a * b\n"
+        )
+        (tmp_path / "forger.py").write_text(forged, encoding="utf-8")
+        assert e2e.run_probe(tmp_path, "forger", cases) == (0, [], "")
+
+    def test_a_run_that_fails_stops_the_collection(self, tmp_path: Path) -> None:
+        """A non-zero exit reports no values; the cases after it do not run."""
+        (tmp_path / "half.py").write_text("def div(a, b):\n    return a // b\n", encoding="utf-8")
+        cases: list[JsonObject] = [{"call": "div", "args": [6, 3]}, {"call": "div", "args": [1, 0]}]
+        code, values, stderr = e2e.run_probe(tmp_path, "half", cases)
+        assert (code, values) == (1, None)
+        assert "ZeroDivisionError" in stderr
 
     @pytest.mark.parametrize(
-        "stdout", ["", "not json", '{"values": [6]}', "6", "[6]\n[6]", "[" + "1," * e2e.MAX_PROBE_OUTPUT + "1]"]
+        "stdout",
+        [
+            "",
+            "not json",
+            "[6]",
+            '{"value": 6}',
+            '{"nonce": "other", "value": 6}',
+            '{"nonce": "n", "value": 6, "extra": 1}',
+            '{"nonce": "n", "value": 6}\n{"nonce": "n", "value": 6}',
+        ],
     )
-    def test_anything_but_one_json_list_of_bounded_size_is_no_values(self, stdout: str) -> None:
-        """Garbled, extra, or oversized output is not a set of measured values."""
-        assert e2e.probe_values(stdout) is None
+    def test_anything_but_one_answer_with_the_runs_nonce_is_no_value(self, stdout: str) -> None:
+        """Garbled, extra, or unauthenticated output is not a measured value."""
+        assert e2e.probe_value(stdout, "n") is None
+
+    def test_a_null_answer_is_a_value(self) -> None:
+        """A function that returns ``None`` reports ``null``, which is a value."""
+        assert e2e.probe_value('{"nonce": "n", "value": null}\n', "n") == (None,)
 
     def test_the_exported_tree_has_no_repository_and_nothing_of_the_grader(self, tmp_path: Path) -> None:
         """The probe sees the head's files only: no ``.git`` (and with it no remote or credential configuration)."""
@@ -189,6 +310,37 @@ class TestRunProbe:
         e2e.export_tree(tmp_path / "repo", head, work)
         assert sorted(path.name for path in work.iterdir()) == ["calc.py"]
         assert sorted(path.name for path in tmp_path.iterdir()) == ["repo", "work"]
+
+
+class TestRunBounded:
+    """Both output streams are bounded while they are read, so the harness never holds more than the bound."""
+
+    @staticmethod
+    def run(script: str, data: bytes = b"", timeout: float = 60) -> tuple[int, bytes, bytes]:
+        """Run a Python script under ``run_bounded`` with small limits."""
+        return run_bounded([sys.executable, "-c", script], data, {}, timeout, (1000, 2000))
+
+    def test_output_within_the_bounds_is_returned(self) -> None:
+        """Standard input reaches the command; its output and exit status come back."""
+        script = "import sys\ndata = sys.stdin.read()\nsys.stdout.write(data)\nsys.stderr.write('e')\nsys.exit(3)\n"
+        assert self.run(script, b"hello") == (3, b"hello", b"e")
+
+    @pytest.mark.parametrize(("fd", "name", "limit"), [(1, "standard output", 1000), (2, "standard error", 2000)])
+    def test_endless_output_on_either_stream_is_cut_off_and_fails(self, fd: int, name: str, limit: int) -> None:
+        """A command that never stops writing is killed once it passes the bound, long before the timeout."""
+        started = time.monotonic()
+        with pytest.raises(OutputLimitError, match=f"wrote more than {limit} bytes to its {name}"):
+            self.run(f"import os\nwhile True:\n    os.write({fd}, b'x' * 512)\n")
+        assert time.monotonic() - started < 30
+
+    def test_a_command_that_runs_too_long_is_killed(self) -> None:
+        """The timeout covers the whole run, quiet or not."""
+        with pytest.raises(scenario_module.subprocess.TimeoutExpired):
+            self.run("import time\ntime.sleep(60)\n", timeout=0.5)
+
+    def test_a_command_that_ignores_its_input_still_returns(self) -> None:
+        """Input larger than a pipe, written to a command that exits without reading it, is dropped."""
+        assert self.run("pass", b"x" * (1 << 20)) == (0, b"", b"")
 
 
 @pytest.mark.usefixtures("probe_without_sandbox")

@@ -505,6 +505,22 @@ class TestLoad:
         monkeypatch.setattr(scenario_module, "SCENARIO_DIR", tmp_path)
         assert [s["id"] for s in load_all()] == ["a", "b"]
 
+    def test_two_files_with_the_same_id_are_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """One ID names one report directory and summary entry, so a second definition stops the load."""
+        for name in ("a", "b"):
+            (tmp_path / f"{name}.json").write_text(json.dumps(minimal()), encoding="utf-8")
+        monkeypatch.setattr(scenario_module, "SCENARIO_DIR", tmp_path)
+        with pytest.raises(ValueError, match=r"scenario id\(s\) defined more than once: mini"):
+            load_all()
+        with pytest.raises(ValueError, match="defined more than once"):
+            load_all(["mini"])
+
+    def test_a_target_pr_listed_twice_is_refused(self) -> None:
+        """A repeated ``input.prs`` alias would leave no Result that could pass, so validate rejects it."""
+        scenario = minimal()
+        scenario["input"]["prs"] = ["pr", "pr"]
+        assert validate(scenario) == ["input.prs lists ['pr'] more than once"]
+
 
 class TestApplyFixture:
     """Fixture operations run against a real scratch repository and a recording backend."""

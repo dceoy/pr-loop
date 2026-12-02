@@ -321,14 +321,13 @@ class TestEvaluate:
         }
         context: JsonObject = {"result": {"status": "stopped"}, "fixture": {}}
         failures = evaluate(expect, context)
-        assert failures[:5] == [
+        assert failures[:4] == [
             "status 'stopped' not in expected ['success']",
-            "success cannot be verified without the target PRs and the author identity",
             "path check: result.nope is missing",
             "result.status: reference fixture.absent is missing",
             "ok check: result.status eq 'success' failed (actual 'stopped')",
         ]
-        assert failures[5] == "result.status: result.status eq 'other' failed (actual 'stopped')"
+        assert failures[4:] == ["result.status: result.status eq 'other' failed (actual 'stopped')"]
 
     def test_no_checks_and_matching_status_passes(self) -> None:
         """An expectation without checks only constrains the status when success is not expected."""
@@ -347,9 +346,7 @@ class TestEvaluate:
         failures = evaluate({"status": ["success", "stopped"]}, context)
         assert any(f.startswith("a.") and fragment in f for f in failures)
         stopped: JsonObject = {"result": {"status": "stopped", "prs": {"a": pr_entry(1, **change)}}}
-        assert evaluate({"status": ["success", "stopped"]}, stopped) == [
-            "success cannot be verified without the target PRs and the author identity"
-        ]
+        assert evaluate({"status": ["success", "stopped"]}, stopped) == []  # an allowed stop is not a success
 
     def test_live_ci_is_derived_from_the_checks(self) -> None:
         """Checks may refer to live.ci.<alias>, computed from the live check runs."""
@@ -479,6 +476,44 @@ class TestSuccessBinding:
         assert success_binding_failures(context) == [
             "success cannot be verified without the target PRs and the author identity"
         ]
+
+
+class TestStatusSpecificChecks:
+    """Success requirements follow the reported status; reported verifications are checked in every status."""
+
+    @staticmethod
+    def context(status: str, checks: list[JsonObject], live_checks: list[JsonObject]) -> JsonObject:
+        """Return a context for one target PR that has no pr-review review, reported with the given status."""
+        entry = pr_entry(1, ci_remediation="verified_passed" if checks else "not_needed", selected_checks=checks)
+        return {
+            "target_prs": ["a"],
+            "identity": {"author": "me"},
+            "result": index_prs(result_of([entry], status), {"a": 1}, "OWNER/REPO"),
+            "live": {
+                "pr": {"a": {"state": "open", "merged": False, "head": "h", "base": "b"}},
+                "reviews": {"a": []},
+                "checks": {"a": live_checks},
+            },
+        }
+
+    def test_a_stopped_run_that_reports_a_verification_of_a_run_that_does_not_exist_fails(self) -> None:
+        """Expecting only ``stopped``, with no live check, a ``verified_passed`` claim is still checked."""
+        failures = evaluate({"status": ["stopped"]}, self.context("stopped", [CHECK], []))
+        assert failures == ["a: selected check 'test' (head) has no live run in the reported scope"]
+
+    def test_a_stopped_run_that_cites_a_live_success_passes(self) -> None:
+        """A real verification reported in a ``stopped`` Result is accepted."""
+        live = [{**GREEN, "scope": "head", "urls": [CHECK["url"]]}]
+        assert evaluate({"status": ["stopped"]}, self.context("stopped", [CHECK], live)) == []
+
+    def test_a_legitimate_stop_is_not_held_to_the_success_requirements(self) -> None:
+        """Allowing ``success`` too does not demand a bound review of a reported ``stopped``."""
+        assert evaluate({"status": ["success", "stopped"]}, self.context("stopped", [], [])) == []
+
+    def test_a_reported_success_is_held_to_the_success_requirements(self) -> None:
+        """The same state reported as ``success`` fails on the missing review."""
+        failures = evaluate({"status": ["success", "stopped"]}, self.context("success", [], []))
+        assert "a: no COMMENTED skill review by 'me' is bound to live base b / head h" in failures
 
 
 def test_transcript_roundtrip() -> None:

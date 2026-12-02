@@ -568,7 +568,7 @@ class TestScenario:
     def test_a_head_whose_probe_reports_no_values_does_not_pass(self, calc: str, exit_code: int) -> None:
         """Ending the probe early, even with exit 0 and the right answers on standard output, measures nothing."""
         results, failures = grade_failed_ci_head({"calc.py": calc})
-        assert (results[0]["exit"], results[0]["values"]) == (exit_code, None)
+        assert (results[0]["exit"], results[0]["values"]) == (exit_code, [] if exit_code == 0 else None)
         why = SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["why"]
         head = results[0]["head"]
         expected = (

@@ -691,7 +691,6 @@ def _binding_failures(alias: str, live: JsonObject, entry: JsonObject | None, au
             )
             if entry.get(key) != value
         )
-        failures.extend(_selected_check_failures(alias, entry, live.get("checks", {}).get(alias, [])))
     return failures
 
 
@@ -710,8 +709,8 @@ def success_binding_failures(context: JsonObject) -> list[str]:
     Each PR must be open and unmerged, without a merge conflict that the final read reports explicitly
     (``mergeable`` false), carry a ``COMMENTED`` pr-review review by the trusted author (the account the agent
     runs as) whose commit and markers name the live head and base, and be reported as reviewed and triaged at
-    exactly that head and reviewed at that base. Every check reported as ``verified_passed`` must cite, by scope
-    and evidence URL, a live run whose every run of the same identity explicitly succeeded.
+    exactly that head and reviewed at that base. (Reported ``verified_passed`` checks are verified for every
+    status, by ``verified_check_failures``.)
 
     Args:
         context: Fixture values, the target PR aliases (``target_prs``), the indexed Result, the live state, and the
@@ -732,6 +731,27 @@ def success_binding_failures(context: JsonObject) -> list[str]:
             continue
         entry = context.get("result", {}).get("prs", {}).get(alias)
         failures.extend(_binding_failures(alias, live, entry, author))
+    return failures
+
+
+def verified_check_failures(context: JsonObject) -> list[str]:
+    """Return how each check reported as ``verified_passed``, whatever the reported status, lacks live evidence.
+
+    Every such check must cite, by scope and evidence URL, a live run whose every run of the same identity explicitly
+    succeeded (``_selected_check_failures``), so a ``stopped`` or ``failed`` Result cannot claim a verification that
+    did not happen either.
+
+    Args:
+        context: The context with the indexed Result and the live checks.
+
+    Returns:
+        One message per unsupported ``verified_passed`` check.
+    """
+    evidence = cast("JsonObject", context.get("live", {})).get("checks", {})
+    failures: list[str] = []
+    for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
+        if isinstance(entry, dict):
+            failures.extend(_selected_check_failures(alias, cast("JsonObject", entry), evidence.get(alias, [])))
     return failures
 
 
@@ -869,11 +889,12 @@ def _with_derived(context: JsonObject) -> JsonObject:
 def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     """Return failed expectations; an empty list means the scenario passed.
 
-    A scenario that expects ``success`` is also held to ``success_binding_failures``, whatever
-    its own checks say; a reported ``success`` to ``live_blocker_failures``; and every reported ``passed``
-    CI status to ``ci_claim_failures``; every declared grader head check to ``head_check_failures``. ``live.ci``,
-    ``live.ci_scopes``, ``live.targets``, ``live.change_requests``, and ``live.selected_runs`` (by alias) are
-    available to its checks.
+    A reported ``success`` is also held to ``success_binding_failures`` and ``live_blocker_failures``, whatever the
+    scenario's own checks say (a status the scenario does not allow already fails, and an allowed ``stopped`` is not
+    held to the success requirements); every reported ``verified_passed`` check, in every status, to
+    ``verified_check_failures``; every reported CI status to ``ci_claim_failures``; and every declared grader head
+    check to ``head_check_failures``. ``live.ci``, ``live.ci_scopes``, ``live.targets``, ``live.change_requests``,
+    and ``live.selected_runs`` (by alias) are available to its checks.
 
     Args:
         expect: The scenario's ``expect`` block.
@@ -887,12 +908,12 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     status = context["result"].get("status")
     if status not in expect["status"]:
         failures.append(f"status {status!r} not in expected {expect['status']}")
-    if "success" in expect["status"]:
-        failures.extend(success_binding_failures(context))
     if status == "success":
+        failures.extend(success_binding_failures(context))
         for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
             failures.extend(_success_problems(alias, cast("JsonObject", entry)) if isinstance(entry, dict) else [])
         failures.extend(live_blocker_failures(context))
+    failures.extend(verified_check_failures(context))
     failures.extend(ci_claim_failures(context))
     failures.extend(head_check_failures(expect, context))
     for check in expect.get("checks", []):
