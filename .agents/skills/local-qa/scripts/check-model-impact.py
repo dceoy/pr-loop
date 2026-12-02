@@ -1466,6 +1466,32 @@ def is_flanking_space(char: str) -> bool:
     return char in "\t\n\f\r" or unicodedata.category(char) == "Zs"
 
 
+def flank_neighbours(text: str, start: int, end: int, offset: int, width: int, mark: str) -> tuple[str, str]:
+    """Find the characters that decide whether an emphasis run opens or closes.
+
+    Next to a strikethrough mark GitHub looks at the character beyond it, so
+    "_a_~b~" does not close at the second "_". The label's own brackets stand
+    for the text before and after it.
+
+    Args:
+        text: The paragraph text.
+        start: The offset where the label starts.
+        end: The offset where the label ends.
+        offset: The offset of the run.
+        width: The width of the run.
+        mark: The mark of the run.
+
+    Returns:
+        The character before the run and the character after it.
+    """
+    before_at, after_at = offset - 1, offset + width
+    while mark != "~" and before_at >= start and text[before_at] == "~":
+        before_at -= 1
+    while mark != "~" and after_at < end and text[after_at] == "~":
+        after_at += 1
+    return (text[before_at] if before_at >= start else "[", text[after_at] if after_at < end else "]")
+
+
 def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- the CommonMark delimiter-stack algorithm
     text: str, start: int, end: int, runs: list[tuple[int, str, int]], hide: set[int]
 ) -> set[int]:
@@ -1489,8 +1515,7 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
     # [offset, mark, original width, marks left, can open, can close]
     stack: list[list] = []
     for offset, mark, width in runs:
-        before = text[offset - 1] if offset > start else "["
-        after = text[offset + width] if offset + width < end else "]"
+        before, after = flank_neighbours(text, start, end, offset, width, mark)
         white_before, white_after = is_flanking_space(before), is_flanking_space(after)
         punct_before, punct_after = is_unicode_punctuation(before), is_unicode_punctuation(after)
         left = not white_after and (not punct_after or white_before or punct_before)
@@ -2535,6 +2560,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         "duplicate declaration in an emphasis label after a symbol character",
         "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo\u2665*a](doc)\n",
+        1,
+    ),
+    # A "~" beside an emphasis run is looked through, not taken as the neighbouring character.
+    ("emphasis stays open before a strikethrough mark after the closer", "[_Model-Impact: none -- typo_~a~](doc)\n", 1),
+    ("emphasis stays open before a lone tilde after the closer", "[_Model-Impact: none -- typo_~a](doc)\n", 1),
+    ("emphasis closes after a tilde at the label end", "[*Model-Impact: none -- typo~**](doc)\n", 0),
+    ("emphasis closes after a tilde before a letter", "[*Model-Impact: none -- typo~*a](doc)\n", 0),
+    (
+        "duplicate declaration in an emphasis label that closes after a tilde",
+        "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo~**](doc)\n",
         1,
     ),
     # A label of only U+00A0 (or a vertical tab) is a label GFM defines.
