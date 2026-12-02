@@ -753,7 +753,8 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
 ANGLE_AUTOLINK_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
 )
-BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?:(?:https?|ftp)://|www\.)[^\s<]+", re.IGNORECASE)
+# The scheme matches ASCII-only (U+017F must not match "s"); the rest of the URL keeps Unicode.
+BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:(?:https?|ftp)://|www\.)[^\s<]+")
 # As in cmark-gfm, the domain runs over letters, digits, "-", "_" and a "." followed by a letter or
 # digit; it needs a "." and must end in a letter ("a@b.c1" is text, "a@b.c1d" a link).
 BARE_EMAIL_RE = re.compile(
@@ -2458,6 +2459,32 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         ),
         1,
     ),
+    (
+        "declaration after a long-s URL scheme in an open attribute",
+        '<div title="unfinished\n\nhttp\u017f://example.com\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        "declaration beside a long-s URL scheme in an open attribute",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            '<div title="unfinished\n\nhttp\u017f://example.com\nModel-Impact: none -- typo\n'
+        ),
+        0,
+    ),
+    (
+        "declaration after an uppercase URL in an open attribute",
+        '<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        "duplicate of a declaration after an uppercase URL in an open attribute",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            '<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n'
+        ),
+        1,
+    ),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
     (
         "duplicate of a declaration in an escaped hyphen in a link label",
@@ -2775,7 +2802,8 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         "open value closed by an uppercase-scheme URL, U-prefixed",
         (
-            'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n'
+            "Model-Impact: updated -- step ↔ action\n\n"
+            '<div title="unfinished\n'
             "\nHTTP://example.com\nModel-Impact: none -- typo\n"
         ),
         1,
@@ -2788,7 +2816,8 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         "open value closed by an ftp URL, U-prefixed",
         (
-            'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n'
+            "Model-Impact: updated -- step ↔ action\n\n"
+            '<div title="unfinished\n'
             "\nftp://example.com\nModel-Impact: none -- typo\n"
         ),
         1,
