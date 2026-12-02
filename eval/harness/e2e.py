@@ -24,6 +24,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -1573,11 +1574,13 @@ class OutputRoot:
     def recorded(self) -> list[str]:
         """Return the scenario IDs that an earlier run recorded in ``MANIFEST``.
 
-        No manifest records nothing. One that exists but is not a file holding a JSON list (a symbolic link, which is
-        not followed, a directory, or unreadable or malformed content, as an oversized one is once cut off) is refused:
-        the IDs it was meant to record are unknown, so the outputs of a renamed scenario would stay behind untracked
-        once a new manifest replaced it. Of a list, only the entries that are scenario IDs (one safe path component,
-        ``SCENARIO_ID_RE``) are taken; no other name can be a directory that the harness wrote.
+        No manifest records nothing. One that exists but is not a regular file holding a JSON list is refused: a
+        symbolic link (not followed), a directory, a FIFO or another special file (``fstat`` of the opened descriptor),
+        content larger than ``MAX_MANIFEST`` bytes (one byte more is read, so a valid list followed by padding up to the
+        limit and anything after it is not taken for the whole file), and unreadable, malformed, or too deeply nested
+        content. The IDs it was meant to record are unknown, so the outputs of a renamed scenario would stay behind
+        untracked once a new manifest replaced it. Of a list, only the entries that are scenario IDs (one safe path
+        component, ``SCENARIO_ID_RE``) are taken; no other name can be a directory that the harness wrote.
 
         Returns:
             The recorded IDs.
@@ -1594,8 +1597,17 @@ class OutputRoot:
             raise ManifestError(msg) from exc
         try:
             with os.fdopen(handle, "rb") as stream:
-                ids = json.loads(stream.read(MAX_MANIFEST))
-        except (OSError, ValueError) as exc:
+                regular = stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+                data = stream.read(MAX_MANIFEST + 1) if regular else b""
+        except OSError as exc:
+            raise ManifestError(msg) from exc
+        if not regular:
+            raise ManifestError(msg) from ValueError("not a regular file")
+        if len(data) > MAX_MANIFEST:
+            raise ManifestError(msg) from ValueError(f"larger than {MAX_MANIFEST} bytes")
+        try:
+            ids = json.loads(data)
+        except (ValueError, RecursionError) as exc:
             raise ManifestError(msg) from exc
         if not isinstance(ids, list):
             raise ManifestError(msg)

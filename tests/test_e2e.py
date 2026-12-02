@@ -1591,10 +1591,30 @@ class TestCommands:
         elif manifest == "link":
             (tmp_path / "linked.json").write_text('["old-id"]', encoding="utf-8")
             (out / "scenarios.json").symlink_to(tmp_path / "linked.json")
+        elif manifest == "fifo":
+            os.mkfifo(out / "scenarios.json")
+        elif manifest == "padded-past-the-limit":
+            # A valid list and blanks fill exactly the first MiB; what follows it is not JSON.
+            head = '["old-id"]'
+            (out / "scenarios.json").write_bytes(head.encode() + b" " * ((1 << 20) - len(head)) + b"garbage")
+        elif manifest == "deeply-nested":
+            (out / "scenarios.json").write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
         else:
             (out / "scenarios.json").write_text(manifest, encoding="utf-8")
 
-    @pytest.mark.parametrize("manifest", ["not json", '{"old-id": 1}', '"old-id"', "directory", "link"])
+    @pytest.mark.parametrize(
+        "manifest",
+        [
+            "not json",
+            '{"old-id": 1}',
+            '"old-id"',
+            "directory",
+            "link",
+            "fifo",
+            "padded-past-the-limit",
+            "deeply-nested",
+        ],
+    )
     def test_a_manifest_that_cannot_be_read_stops_the_run_before_anything_is_removed_or_created(
         self,
         fake: FakeGh,
@@ -1603,11 +1623,13 @@ class TestCommands:
         capsys: pytest.CaptureFixture[str],
         manifest: str,
     ) -> None:
-        """Malformed content, a value that is not a list, a directory, or a link at the manifest exits 2.
+        """A manifest that is not a regular file holding a JSON list exits 2.
 
-        The IDs it should hold are unknown, so cleaning up and writing a new manifest would leave the transcripts of a
-        renamed scenario behind for good; instead every output of the earlier run stays, nothing is created on GitHub,
-        and no manifest or temporary file is written. Reading the manifest directly raises before anything is removed.
+        That is malformed content, a value that is not a list, a directory, a link, a FIFO, content past 1 MiB (even
+        when the first MiB alone is a valid list), or nesting too deep to decode. The IDs it should hold are unknown,
+        so cleaning up and writing a new manifest would leave the transcripts of a renamed scenario behind for good;
+        instead every output of the earlier run stays, nothing is created on GitHub, and no manifest or temporary file
+        is written. Reading the manifest directly raises before anything is removed.
         """
         set_tokens(monkeypatch, E2E_GH_TOKEN="author")
         out = tmp_path / "out"
@@ -1624,6 +1646,33 @@ class TestCommands:
         with e2e.OutputRoot(str(out)) as root, pytest.raises(e2e.ManifestError):
             root.discard_earlier_run(["stale-head"])
         assert sorted(str(path.relative_to(out)) for path in out.rglob("*")) == before
+
+    def test_a_manifest_of_exactly_the_limit_is_read(self, tmp_path: Path) -> None:
+        """A list padded with blanks to exactly 1 MiB is a whole manifest; one byte more is not."""
+        head = b'["old-id"]'
+        (tmp_path / "scenarios.json").write_bytes(head + b" " * ((1 << 20) - len(head)))
+        with e2e.OutputRoot(str(tmp_path)) as root:
+            assert root.recorded() == ["old-id"]
+            with (tmp_path / "scenarios.json").open("ab") as stream:
+                stream.write(b" ")
+            with pytest.raises(e2e.ManifestError) as raised:
+                root.recorded()
+        assert str(raised.value.__cause__) == "larger than 1048576 bytes"
+
+    def test_a_manifest_that_cannot_be_inspected_once_opened_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An error while the opened manifest is inspected or read is a manifest that cannot be read."""
+        (tmp_path / "scenarios.json").write_text('["old-id"]', encoding="utf-8")
+
+        def failing(_fd: int) -> NoReturn:
+            raise OSError(5, "Input/output error")
+
+        with e2e.OutputRoot(str(tmp_path)) as root:
+            monkeypatch.setattr(e2e.os, "fstat", failing)
+            with pytest.raises(e2e.ManifestError) as raised:
+                root.recorded()
+        assert isinstance(raised.value.__cause__, OSError)
 
     def test_an_output_that_cannot_replace_its_name_leaves_no_temporary_file(self, tmp_path: Path) -> None:
         """A directory at an output name stops the write, and the new file written beside it is removed again."""
