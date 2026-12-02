@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import io
 import json
 import os
 import re
@@ -122,6 +121,9 @@ TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit
 UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
 # Writes a redacted Result block as compactly as JSON allows, a piece at a time (iterencode).
 COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
+# Characters of a rewritten Result block that are joined into one string at a time (``capped_json``), so its many short
+# pieces are not each kept as a string object until the end, on any supported Python.
+JSON_BLOCK = 1 << 12
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
 ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
@@ -915,17 +917,24 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
 def capped_json(value: JsonValue, limit: int) -> str | None:
     """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
 
-    Each piece is copied into one buffer as it comes, so a value of many short items (each its own piece) holds about
-    as much memory as its text, not one string object per piece until the end.
+    The pieces are joined into a string every ``JSON_BLOCK`` characters, so a value of many short items (each its own
+    piece) holds about as much memory as its text, not one string object per piece until the end. (An ``io.StringIO``
+    does not do this on every supported Python: before 3.12, one written only at its end keeps each piece as a string
+    until it holds 100,000 of them.)
     """
-    buffer = io.StringIO()
-    size = 0
+    blocks: list[str] = []
+    pending: list[str] = []
+    size = pending_size = 0
     for piece in COMPACT_JSON.iterencode(value):
         size += len(piece)
         if size > limit:
             return None
-        buffer.write(piece)
-    return buffer.getvalue()
+        pending.append(piece)
+        pending_size += len(piece)
+        if pending_size >= JSON_BLOCK:
+            blocks.append("".join(pending))
+            pending, pending_size = [], 0
+    return "".join([*blocks, *pending])
 
 
 class _CappedText:
