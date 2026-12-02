@@ -126,7 +126,9 @@ P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset(
 # Elements without content (no closing tag), which are never left open.
 VOID_ELEMENTS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 # The elements whose end tag is tracked (RawHtml.stack); <pre> is a block.
-TRACKED_ELEMENTS = BLOCK_ELEMENTS - VOID_ELEMENTS
+# Elements GitHub removes (such as <article>) are tracked as well: their end
+# tag still closes what is open inside them, such as a <pre>, in the parser.
+TRACKED_ELEMENTS = P_CLOSING_ELEMENTS - VOID_ELEMENTS
 # Raw HTML tags, as CommonMark scans them (an attribute value may not hold a
 # line break here, as these are matched within one line).
 TAG_ATTRIBUTE = (
@@ -1945,6 +1947,21 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'pre closed by the end tag of its ancestor, duplicate declaration',
         'Model-Impact: updated -- a ↔ b\n\n<div><pre>example</div>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'pre closed by the end tag of a removed ancestor, declaration after it',
+        '<article><pre>example</article>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'pre closed by the end tag of a removed ancestor, duplicate declaration',
+        'Model-Impact: updated -- a ↔ b\n\n<article><pre>example</article>\n\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'declarations inside a pre that an unrelated end tag does not close',
+        '<article><pre>\nModel-Impact: none -- typo\n</section>\n\nModel-Impact: updated -- a ↔ b\n',
         1,
     ),
     (
