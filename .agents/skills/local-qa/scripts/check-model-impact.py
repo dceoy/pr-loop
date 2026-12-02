@@ -645,7 +645,7 @@ def reference_definition_end(text: str, i: int) -> int | None:
     title, the definition ends after the destination if only spaces follow it.
     """
     label = REFERENCE_LABEL_RE.match(text, i)
-    if not label or not label.group(1).strip():
+    if not label or not label.group(1).strip(" \t\r\n"):
         return None
     space = required(REFERENCE_SPACE_RE.match(text, label.end()))
     j = space.end()
@@ -2452,6 +2452,23 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
             "Model-Impact: updated -- step ↔ action\n\n"
             "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n"
         ),
+        0,
+    ),
+    # A label of only U+00A0 (or a vertical tab) is a label GFM defines.
+    (
+        "declaration in a link to a no-break-space definition",
+        "[\u00a0]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n",
+        0,
+    ),
+    (
+        "duplicate declaration in a link to a no-break-space definition",
+        "Model-Impact: updated -- step ↔ action\n\n[\u00a0]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n",
+        1,
+    ),
+    ("declaration in a link to a vertical-tab definition", "[\v]: doc\n\n[Model-Impact: none -- typo][\v]\n", 0),
+    (
+        "declaration beside a space-only definition that is not one",
+        "Model-Impact: updated -- step ↔ action\n\n[ ]: doc\n\n[Model-Impact: none -- typo][ ]\n",
         0,
     ),
     (
