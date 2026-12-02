@@ -51,6 +51,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from fnmatch import fnmatchcase
 from typing import NamedTuple
 from urllib.parse import quote
@@ -993,6 +994,17 @@ def paragraph_lines(
     # delimiter stack: [start, image, active]. Once a link forms, the "["
     # before it are inactive (a link cannot contain a link).
     openers: list[list] = []
+    # In-code writes made while an image label is open, as (start, old bytes):
+    # closing the image undoes them, so only the changes are kept, never a
+    # copy of the rest of the paragraph.
+    journal: list[tuple[int, bytes]] = []
+    open_images = 0
+
+    def mark_code(lo: int, hi: int) -> None:
+        if open_images and hi > lo:
+            journal.append((lo, bytes(in_code[lo:hi])))
+        in_code[lo:hi] = b"\1" * (hi - lo)
+
     i = 0
     continues_earlier_line = comment and raw.joined
     if raw.mode == "quoted":
@@ -1026,8 +1038,9 @@ def paragraph_lines(
             image = text[i] == "!"
             # An image's label is an attribute, so its tags must not change
             # the raw code state: keep that state to restore it.
-            saved = (raw.stack[:], raw.open_code, code_start, bytes(in_code[i:]), in_paragraph) if image else None
+            saved = (raw.stack[:], raw.open_code, code_start, len(journal), in_paragraph) if image else None
             openers.append([i, image, True, saved])
+            open_images += image
             i += 2 if image else 1
         elif text[i] == "]":
             # A link's destination, title and reference label are attributes,
@@ -1036,12 +1049,16 @@ def paragraph_lines(
             # its alt attribute, not text, either. A link is an inline one or
             # a reference to a label defined in the body.
             opener = openers.pop() if openers else None
+            if opener and opener[1]:
+                open_images -= 1
             tail = None
             if opener and opener[2]:
                 tail = inline_link_tail_end(text, i + 1)
                 if tail is None:
                     tail = reference_link_end(text, opener[0] + (2 if opener[1] else 1), i, raw.labels)
             if tail is None:
+                if not open_images:
+                    journal.clear()
                 i += 1
                 continue
             start, image, _, saved = opener
@@ -1050,7 +1067,13 @@ def paragraph_lines(
                 raw.stack[:] = saved[0]
                 raw.open_code = saved[1]
                 code_start = saved[2]
-                in_code[start:] = saved[3]
+                while len(journal) > saved[3]:
+                    lo, old = journal.pop()
+                    if lo + len(old) > start:
+                        cut = max(start - lo, 0)
+                        in_code[lo + cut : lo + len(old)] = old[cut:]
+                if not open_images:
+                    journal.clear()
                 in_paragraph = saved[4]
                 hidden[start:tail] = b"\1" * (tail - start)
                 breaks.difference_update(range(start, tail))
@@ -1107,7 +1130,7 @@ def paragraph_lines(
                 if not was_code and raw.code:
                     code_start = tag.end()
                 elif was_code and not raw.code and code_start is not None:
-                    in_code[code_start:i] = b"\1" * (i - code_start)
+                    mark_code(code_start, i)
                     code_start = None
             i = tag.end()
         elif text[i] == "`":
@@ -1120,7 +1143,7 @@ def paragraph_lines(
             if closer is None:
                 i = run.end()
                 continue
-            in_code[i + 1 : closer.end()] = b"\1" * (closer.end() - i - 1)
+            mark_code(i + 1, closer.end())
             i = closer.end()
         else:
             i += 1
@@ -2553,6 +2576,10 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         '[guide]: docs/a\t"notes"\nModel-Impact: none -- typo\n',
         0,
     ),
+    ("valid after many unclosed image openers", "Summary " + "![" * 50 + "\nModel-Impact: none -- typo\n", 0),
+    ("declaration after many unclosed U-prefixed image openers", "Summary " + "U![" * 50 + "\nModel-Impact: none -- typo\n", 0),
+    ("declaration in an alt text after many unclosed image openers", "Summary " + "![" * 50 + " ![a](d.png)\nModel-Impact: none -- typo\n", 0),
+    ("declaration only in an alt text after unclosed image openers", "Summary " + "![" * 20 + "![a<br>Model-Impact: none -- typo](d.png)\n", 1),
 )
 WATCHED_PATHS = (
     "README.md",
@@ -2581,6 +2608,16 @@ def self_test() -> int:
         expect(f"watched {path}", [path], "", 1)
     for path in UNWATCHED_PATHS:
         expect(f"unwatched {path}", [path], "", 0)
+
+    # Image-label state saving must not copy the rest of the paragraph for
+    # every opener: unclosed "![" openers may only cost memory linear in n.
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    prose_lines("![" * 400)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    if peak > 180_000:
+        failures.append(f"unclosed image openers: peak {peak} bytes, expected under 180000")
 
     # Real git output: non-ASCII and space-containing paths must not be
     # C-quoted, and a rename must report its watched source path.
