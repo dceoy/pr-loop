@@ -11,7 +11,7 @@ import sys
 import tracemalloc
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
 from urllib.parse import quote
 
 import e2e
@@ -1392,10 +1392,16 @@ class TestHostGuard:
     # A passed value that percent-encoding spells differently (``#`` as ``%23``, ``%`` as ``%25``).
     ENCODED_SETTING = "Demo#Set%42"
 
+    # How gh's error names a failed request whose path is ``shown_path`` once redacted: its URL, or only the ref.
+    ECHOES: ClassVar[dict[str, str]] = {
+        "url": "gh: Not Found (HTTP 404) https://api.github.com{shown_path}",
+        "ref": "gh: Reference [REDACTED] does not exist",
+    }
+
     def run_with_encoded_setting(
-        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, branch_ref: str
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, branch_ref: str, echo: str
     ) -> int:
-        """Run against ``o/r`` with ``ENCODED_SETTING`` passed to the agent, gh echoing the URL of a failed request.
+        """Run against ``o/r`` with ``ENCODED_SETTING`` passed to the agent, gh echoing a failed request as ``echo``.
 
         Returns:
             The exit status of the run.
@@ -1403,7 +1409,7 @@ class TestHostGuard:
         set_tokens(monkeypatch, E2E_GH_TOKEN="author")
         monkeypatch.setenv("AGENT_SETTING", self.ENCODED_SETTING)
         fake.refs = [{"ref": branch_ref}]
-        fake.echo_failed_url = True
+        fake.failed_echo = echo
         return self.run_against("o/r", tmp_path, "--agent-env", "AGENT_SETTING")
 
     def assert_setting_not_spelled(self, texts: Sequence[str]) -> None:
@@ -1411,41 +1417,54 @@ class TestHostGuard:
         spellings = (self.ENCODED_SETTING, quote(self.ENCODED_SETTING), "Set%2542")
         assert not [spelling for spelling in spellings for text in texts if spelling in text]
 
+    @pytest.mark.parametrize("echo", ["url", "ref"])
     def test_a_failed_branch_deletion_shows_the_ref_redacted_as_written(
-        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        echo: str,
     ) -> None:
         """The DELETE of a branch whose name holds a passed value fails; its diagnostic names the ref as written.
 
-        The DELETE path is percent-encoded (``ref_path``), so a diagnostic that quoted it, or gh's echo of it, would
-        spell the value as no redaction finds it. Nothing in ``report.json``, ``summary.json``, or the output does.
+        The DELETE path is percent-encoded (``ref_path``), so a diagnostic that quoted it, or gh's echo of it (the whole
+        URL, or the ref alone), would spell the value as no redaction finds it. Nothing in ``report.json``,
+        ``summary.json``, or the output does.
         """
         fake.fail_path, fake.fail_method = "/git/refs/", "DELETE"
         branch = f"refs/heads/e2e/run/{self.ENCODED_SETTING}"
-        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, branch) == 1
+        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, branch, echo) == 1
         printed = capsys.readouterr().out
         stored = [(tmp_path / name).read_text(encoding="utf-8") for name in ("stale-head/report.json", "summary.json")]
         shown_path = "/repos/o/r/git/refs/heads/e2e/run/[REDACTED]"
-        failure = f"RuntimeError: gh api DELETE {shown_path} failed: gh: Not Found (HTTP 404) https://api.github.com{shown_path}"
+        failure = f"RuntimeError: gh api DELETE {shown_path} failed: {self.ECHOES[echo].format(shown_path=shown_path)}"
         assert failure in json.loads(stored[0])["failures"]
         assert f"      {failure}\n" in printed
         self.assert_setting_not_spelled([*stored, printed])
 
+    @pytest.mark.parametrize("echo", ["url", "ref"])
     def test_a_failed_default_branch_check_shows_the_branch_redacted_as_written(
-        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        echo: str,
     ) -> None:
         """A default branch that holds a passed value and cannot be read is refused with its name redacted.
 
         The refusal is printed before any scenario runs, so it is redacted itself; the gh failure in it names the path
-        as written, not percent-encoded.
+        as written, not percent-encoded, and so does gh's echo of the request, whether it is the URL or the ref alone.
         """
         fake.default_branch = f"rel/{self.ENCODED_SETTING}"
         fake.empty_repos.add("o/r")
-        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, "refs/heads/unused") == 2
+        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, "refs/heads/unused", echo) == 2
         printed = capsys.readouterr()
         shown_path = "/repos/o/r/git/ref/heads/rel/[REDACTED]"
         assert printed.err == (
             "o/r has no rel/[REDACTED] branch; use an initialized repository "
-            f"(gh api GET {shown_path} failed: gh: Not Found (HTTP 404) https://api.github.com{shown_path})\n"
+            f"(gh api GET {shown_path} failed: {self.ECHOES[echo].format(shown_path=shown_path)})\n"
         )
         self.assert_setting_not_spelled([printed.out, printed.err])
         assert fake.pushes == []

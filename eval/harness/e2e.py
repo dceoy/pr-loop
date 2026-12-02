@@ -263,10 +263,13 @@ class LiveGitHub:
         )
         if proc.returncode != 0:
             # The diagnostic names the path as written before it was percent-encoded for sending (``ref_path``), in gh's
-            # output too: a secret in an encoded ref is no longer spelled as itself, so redaction would not find it.
-            readable = unquote(path)
-            detail = (proc.stderr.strip() or proc.stdout.strip()).replace(path.lstrip("/"), readable.lstrip("/"))
-            msg = f"gh api {method} {readable} failed: {detail}"
+            # output too: a secret in an encoded ref is no longer spelled as itself, so redaction would not find it. gh
+            # may quote the whole URL or only a part of it (GitHub names a missing ref by its last component), so each
+            # encoded component of the path is written back wherever the output holds it, the longest first.
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            for part in sorted({part for part in path.split("/") if unquote(part) != part}, key=len, reverse=True):
+                detail = detail.replace(part, unquote(part))
+            msg = f"gh api {method} {unquote(path)} failed: {detail}"
             raise RuntimeError(msg)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 

@@ -102,7 +102,9 @@ class FakeGh:
         self.default_branch = "main"  # of every repository that is not headless
         self.moving_pulls: set[int] = set()
         self.workflows: dict[int, str] = {}  # workflow file path of the Actions run behind each check suite ID
-        self.echo_failed_url = False  # a failed ``gh api`` names the URL it requested, as sent, in its error
+        # What a failed ``gh api`` names in its error, as sent: ``url`` the URL it requested, ``ref`` only the last
+        # component of the path (as GitHub names a ref that does not exist), ``""`` neither.
+        self.failed_echo = ""
 
     def __call__(
         self,
@@ -119,8 +121,12 @@ class FakeGh:
         self.commands.append(list(cmd))
         if cmd[0] == "gh":
             proc = self._gh(list(cmd), env or {}, input_text)
-            if self.echo_failed_url and proc.returncode:
-                return completed(cmd, 1, "", f"gh: Not Found (HTTP 404) https://api.github.com{cmd[4]}\n")
+            echoes = {
+                "url": f"gh: Not Found (HTTP 404) https://api.github.com{cmd[4]}\n",
+                "ref": f"gh: Reference {cmd[4].rsplit('/', 1)[1]} does not exist\n",
+            }
+            if self.failed_echo and proc.returncode:
+                return completed(cmd, 1, "", echoes[self.failed_echo])
             return proc
         if cmd[0] == "git" and "push" in cmd:
             self.pushes.append(list(cmd))
