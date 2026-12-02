@@ -1047,6 +1047,25 @@ class TestProxyAndJsonRedaction:
         assert written == expected
         assert peak < 4 * len(expected)
 
+    @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
+        """A string longer than what is left of the limit is not escaped whole before its length is known.
+
+        100,000 emoji escape to 1,200,002 characters; escaping the string at once peaked at about 1.2 MB with only 3
+        characters left. Written within the limit, the string is the same JSON as ``json.dumps`` writes.
+        """
+        text = "\U0001f600" * 100_000
+        value: JsonValue = [text] if where == "value" else {text: 1}
+        tracemalloc.start()
+        try:
+            written = e2e.capped_json(value, 3)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert written is None
+        assert peak < 100_000
+        assert e2e.capped_json(value, e2e.MAX_SAVED_TRANSCRIPT) == json.dumps(value, separators=(",", ":"))
+
     @pytest.mark.parametrize("limit", [48, 52], ids=["body", "closing-fence"])
     def test_a_result_that_fits_alone_but_not_after_the_text_before_it_is_left_out_whole(self, limit: int) -> None:
         """What is left of the limit after the prose and the opening fence decides; no part of the body is stored.

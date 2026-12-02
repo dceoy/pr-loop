@@ -119,11 +119,14 @@ MAX_SAVED_TRANSCRIPT = 32 << 20
 TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
 # Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
 UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
-# Writes a redacted Result block as compactly as JSON allows, a piece at a time (iterencode).
+# Writes each scalar and each chunk of a string of a redacted Result block as compactly as JSON allows (capped_json).
 COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 # Characters of a rewritten Result block that are joined into one string at a time (``capped_json``), so its many short
 # pieces are not each kept as a string object until the end, on any supported Python.
 JSON_BLOCK = 1 << 12
+# Characters of a string in a rewritten Result block that are escaped at a time, so a long string is given up once its
+# escaped text passes what is left of the limit, not after it is escaped whole.
+JSON_STRING_CHUNK = 1 << 10
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
 ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
@@ -917,24 +920,92 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
 def capped_json(value: JsonValue, limit: int) -> str | None:
     """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
 
-    The pieces are joined into a string every ``JSON_BLOCK`` characters, so a value of many short items (each its own
-    piece) holds about as much memory as its text, not one string object per piece until the end. (An ``io.StringIO``
-    does not do this on every supported Python: before 3.12, one written only at its end keeps each piece as a string
-    until it holds 100,000 of them.)
+    It is the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
+    ``JSON_STRING_CHUNK`` characters at a time and given up once its escaped text passes what is left of ``limit``, so
+    one long string is never escaped whole before its length is known, and the pieces are joined into a string every
+    ``JSON_BLOCK`` characters, so a value of many short items holds about as much memory as its text, not one string
+    object per piece until the end. (An ``io.StringIO`` does not do this on every supported Python: before 3.12, one
+    written only at its end keeps each piece as a string until it holds 100,000 of them.)
     """
-    blocks: list[str] = []
-    pending: list[str] = []
-    size = pending_size = 0
-    for piece in COMPACT_JSON.iterencode(value):
-        size += len(piece)
-        if size > limit:
-            return None
-        pending.append(piece)
-        pending_size += len(piece)
-        if pending_size >= JSON_BLOCK:
-            blocks.append("".join(pending))
-            pending, pending_size = [], 0
-    return "".join([*blocks, *pending])
+    writer = _CappedJson(limit)
+    try:
+        writer.value(value)
+    except _JsonTooLongError:
+        return None
+    return writer.text()
+
+
+class _JsonTooLongError(Exception):
+    """The JSON that ``_CappedJson`` writes has passed its limit."""
+
+
+class _CappedJson:
+    """Compact JSON written a piece at a time, up to a number of characters (``capped_json``)."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.size = 0
+        self.blocks: list[str] = []
+        self.pending: list[str] = []
+        self.pending_size = 0
+
+    def value(self, value: JsonValue) -> None:
+        """Write a value as ``COMPACT_JSON`` would, stopping (``_JsonTooLongError``) as soon as it passes the limit."""
+        if isinstance(value, str):
+            self.string(value)
+        elif isinstance(value, list):
+            self.write("[")
+            for index, item in enumerate(cast("list[JsonValue]", value)):
+                self.write("," if index else "")
+                self.value(item)
+            self.write("]")
+        elif isinstance(value, dict):
+            self.write("{")
+            for index, (key, item) in enumerate(cast("JsonObject", value).items()):
+                self.write("," if index else "")
+                self.string(key)
+                self.write(":")
+                self.value(item)
+            self.write("}")
+        else:
+            self.write(COMPACT_JSON.encode(value))
+
+    def string(self, text: str) -> None:
+        """Write a string literal, escaped a chunk at a time while what is escaped so far fits.
+
+        JSON escapes each character on its own, so the chunks escape to the literal of the whole string.
+        """
+        parts: list[str] = []
+        size = 2  # the quotes
+        for start in range(0, len(text), JSON_STRING_CHUNK):
+            part = COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
+            size += len(part)
+            self.fit(size)
+            parts.append(part)
+        self.write(f'"{"".join(parts)}"')
+
+    def fit(self, size: int) -> None:
+        """Require that ``size`` more characters fit.
+
+        Raises:
+            _JsonTooLongError: When they do not.
+        """
+        if self.size + size > self.limit:
+            raise _JsonTooLongError
+
+    def write(self, piece: str) -> None:
+        """Append a piece that fits; the pending pieces become one string every ``JSON_BLOCK`` characters."""
+        self.fit(len(piece))
+        self.size += len(piece)
+        self.pending.append(piece)
+        self.pending_size += len(piece)
+        if self.pending_size >= JSON_BLOCK:
+            self.blocks.append("".join(self.pending))
+            self.pending, self.pending_size = [], 0
+
+    def text(self) -> str:
+        """Return what has been written."""
+        return "".join([*self.blocks, *self.pending])
 
 
 class _CappedText:
