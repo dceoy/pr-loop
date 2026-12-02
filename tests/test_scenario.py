@@ -489,6 +489,42 @@ class TestValidate:
         assert validate(mutated("expect.checks.0.value", ref)) == []
 
     @pytest.mark.parametrize(
+        ("value", "resolved"),
+        [
+            ("$repo", "OWNER/REPO"),
+            ("$pr_number.feature", 7),
+            ("$pr_url.feature", "https://github.com/OWNER/REPO/pull/7"),
+            ("${repo}#${pr_number.feature}", "OWNER/REPO#7"),
+        ],
+    )
+    def test_an_expected_value_may_use_every_reference_the_fixture_context_resolves(
+        self, value: str, resolved: object
+    ) -> None:
+        """``$repo`` and the PR number and URL of a created alias are accepted in ``expect`` and resolve at run time."""
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        scenario["expect"]["checks"] = [{"path": "result.status", "op": "eq", "value": value}]
+        assert validate(scenario) == []
+        state = FixtureState(branches={"main": "main"}, prs={"feature": 7})
+        state.pr_url["feature"] = "https://github.com/OWNER/REPO/pull/7"
+        assert resolve(value, state.context("OWNER/REPO", {})) == resolved
+
+    @pytest.mark.parametrize(
+        ("value", "problem"),
+        [
+            ("$pr_number.ghost", "unknown PR alias in pr_number.ghost"),
+            ("${pr_url.ghost}", "unknown PR alias in pr_url.ghost"),
+            ("$pr_url", "unknown PR alias in pr_url"),
+            ("$pr_number.feature.x", "unknown PR alias in pr_number.feature.x"),
+            ("$repo.name", "unknown reference root in repo.name"),
+        ],
+    )
+    def test_an_expected_value_naming_a_missing_pr_alias_is_rejected(self, value: str, problem: str) -> None:
+        """A PR alias that the fixture never creates, or a reference past the value, would only fail after the run."""
+        scenario = copy.deepcopy(load_all(["stale-head"])[0])
+        scenario["expect"]["checks"] = [{"path": "result.status", "op": "eq", "value": value}]
+        assert validate(scenario) == [f"expect.checks[0]: {problem}"]
+
+    @pytest.mark.parametrize(
         ("value", "problem"),
         [
             ("${identity.author-typo}", "expect.checks[0]: unknown identity in identity.author-typo"),

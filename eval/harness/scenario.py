@@ -62,6 +62,8 @@ NAMED_REF_PROBLEMS = {
     "fixture": "unknown fixture value",
     "branch": "unknown branch in",
     "identity": "unknown identity in",
+    "pr_number": "unknown PR alias in",
+    "pr_url": "unknown PR alias in",
 }
 LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
 # Fields of one inline review comment as the review API takes them: text fields and line numbers.
@@ -815,7 +817,13 @@ def validate(scenario: JsonObject) -> list[str]:
 def _check_ref(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> list[str]:
     root, *rest = ref.split(".")
     section, alias = ([*rest, "", ""])[:2]
-    names = {"fixture": scope.records, "branch": scope.branches, "identity": set(scenario["identities"])}
+    names = {
+        "fixture": scope.records,
+        "branch": scope.branches,
+        "identity": set(scenario["identities"]),
+        "pr_number": scope.aliases,
+        "pr_url": scope.aliases,
+    }
     problem = ""
     if root in names:
         if len(rest) != 1 or rest[0] not in names[root]:
@@ -827,7 +835,7 @@ def _check_ref(where: str, ref: str, scope: _Scope, scenario: JsonObject) -> lis
         if section not in LIVE_SECTIONS | DERIVED_SECTIONS or alias not in scope.aliases:
             sections = "|".join(sorted(LIVE_SECTIONS | DERIVED_SECTIONS))
             problem = f"{where}: live references are live.({sections}).<alias>[...], got {ref}"
-    else:
+    elif ref != "repo":
         problem = f"{where}: unknown reference root in {ref}"
     return [problem] if problem else []
 
