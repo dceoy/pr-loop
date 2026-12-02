@@ -955,7 +955,7 @@ class TestRealSandbox:
         assert proc.returncode == 0, proc.stderr
         seen = json.loads(proc.stdout)
         linked = {os.path.realpath(name) for name in e2e.AGENT_LINKED_FILES}
-        assert seen.pop("run") <= {path for path in linked if path.startswith("/run/")}
+        assert set(seen.pop("run")) <= {path for path in linked if path.startswith("/run/")}
         assert seen.pop("home_env") == str(area.home)
         variables = set(seen.pop("variables"))
         assert not {"SERVICE_TOKEN", "DOCKER_HOST", "XDG_CONFIG_HOME"} & variables
