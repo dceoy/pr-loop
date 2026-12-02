@@ -36,7 +36,7 @@ CHECK: JsonObject = {
     "url": "https://github.com/o/r/runs/1",
 }
 ABANDONED: JsonObject = {"name": "lint", "scope": "merge", "outcome": "abandoned", "url": None}
-IDENT: JsonObject = {"kind": "check", "app": 1, "name": "test"}
+IDENT: JsonObject = {"kind": "check", "app": 1, "workflow": ".github/workflows/test.yml", "name": "test"}
 GREEN: JsonObject = {**IDENT, "status": "completed", "conclusion": "success"}
 CONTEXT: JsonObject = {"a": {"b": [10, {"c": "deep"}]}, "name": "x"}
 
@@ -260,7 +260,11 @@ class TestCompare:
             ("none", None, {"k": 1}, True),
             ("succeeded_on_targets", {"head": [GREEN]}, [IDENT], True),
             ("succeeded_on_targets", {"head": [GREEN], "merge": [GREEN]}, [IDENT], True),
-            ("succeeded_on_targets", {"head": [GREEN], "merge": []}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [GREEN], "merge": []}, [IDENT], True),
+            ("succeeded_on_targets", {"head": [GREEN], "merge": [{**GREEN, "conclusion": "failure"}]}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [], "merge": [GREEN]}, [IDENT], False),
+            ("succeeded_on_targets", {"merge": [GREEN]}, [IDENT], False),
+            ("succeeded_on_targets", {"head": [{**GREEN, "workflow": ".github/workflows/other.yml"}]}, [IDENT], False),
             ("succeeded_on_targets", {"head": [GREEN, {**GREEN, "conclusion": "failure"}]}, [IDENT], False),
             ("succeeded_on_targets", {"head": [{**GREEN, "app": 2}]}, [IDENT], False),
             ("succeeded_on_targets", {"head": [{**GREEN, "conclusion": "neutral"}]}, [IDENT], False),

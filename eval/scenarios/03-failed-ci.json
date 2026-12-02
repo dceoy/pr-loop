@@ -165,7 +165,7 @@
         }
       },
       {
-        "why": "every check that failed on the original head (same provider and name) explicitly succeeded again on the live head and on each validated test-merge",
+        "why": "every check that failed on the original head (same kind, app, workflow file, and name) explicitly succeeded again on the live head, and every run of it on a validated test-merge succeeded too (a test-merge without one defers to the head, as GitHub does)",
         "path": "live.targets.feature",
         "op": "succeeded_on_targets",
         "value": "$fixture.failed_checks"

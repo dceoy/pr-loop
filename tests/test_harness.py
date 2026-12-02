@@ -10,12 +10,14 @@ from typing import Any, cast
 
 import e2e
 import pytest
-from result import JsonObject, ResultError, evaluate, index_prs, parse_result
+from result import JsonObject, ResultError, evaluate, index_prs, parse_result, validate_result
 from scenario import DryRunGitHub, FixtureState, apply_fixture, init_workdir, load_all, validate
 
 SCENARIOS = {s["id"]: s for s in load_all()}
 RUN_URL = "https://github.com/OWNER/REPO/runs/9"
 SHA = {name: f"{index:040x}" for index, name in enumerate(["base", "new1", "new2", "new3", "old"], start=1)}
+ACTIONS_APP_ID = 15368
+TEST_WORKFLOW = ".github/workflows/test.yml"
 
 
 def pr_entry(number: int, **overrides: object) -> JsonObject:
@@ -77,6 +79,8 @@ def live_check(name: str, scope: str, sha: str, conclusion: str | None, url: str
     status = "completed" if conclusion else "in_progress"
     item: JsonObject = {
         "kind": "check",
+        "app": ACTIONS_APP_ID,
+        "workflow": TEST_WORKFLOW,
         "name": name,
         "scope": scope,
         "sha": sha,
@@ -138,7 +142,8 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
         ]
         return result_of(prs, "stopped"), live
     if scenario_id == "failed-ci":
-        f["failed_checks"] = [{"kind": "check", "name": "test", "app": None}]  # what the live fixture would record
+        # what the live fixture would record for the failed Actions job
+        f["failed_checks"] = [{"kind": "check", "app": ACTIONS_APP_ID, "workflow": TEST_WORKFLOW, "name": "test"}]
         live: JsonObject = {
             "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
@@ -416,14 +421,11 @@ class TestScenario:
         live["pr"]["feature"]["merge_coverage"] = "validated"
         result["prs"][0]["selected_checks"][0].update({"scope": "merge", "url": merge_url})
         failures = run_expectations(scenario, state, result, live)
-        assert any(
-            "explicitly succeeded again on the live head and on each validated test-merge" in f for f in failures
-        )
+        assert any("explicitly succeeded again on the live head" in f for f in failures)
 
-    @pytest.mark.parametrize("target", ["head", "merge"])
-    @pytest.mark.parametrize("defect", ["missing", "other_app", "other_kind", "failure", "pending"])
-    def test_the_remediated_check_must_succeed_on_every_target(self, target: str, defect: str) -> None:
-        """Each target SHA needs a green run with the failed check's kind, app, and name."""
+    @staticmethod
+    def remediated_on_targets(target: str, defect: str) -> list[str]:
+        """Evaluate failed-ci with a green head and test-merge run of the failed check, one of them changed."""
         scenario = SCENARIOS["failed-ci"]
         state, _ = build_fixture(scenario)
         result, live = conforming("failed-ci", state)
@@ -434,25 +436,85 @@ class TestScenario:
         }
         changed = cast("JsonObject", runs[target])
         runs[target] = {
+            "none": changed,
             "missing": None,
             "other_app": {**changed, "app": 1},
             "other_kind": {**changed, "kind": "status"},
+            "other_workflow": {**changed, "workflow": ".github/workflows/other.yml"},
             "failure": {**changed, "conclusion": "failure"},
             "pending": {**changed, "status": "in_progress", "conclusion": None},
         }[defect]
         live["checks"]["feature"] = [run for run in runs.values() if run]
         live["pr"]["feature"]["merge_coverage"] = "validated"
-        failures = run_expectations(scenario, state, result, live)
+        return run_expectations(scenario, state, result, live)
+
+    @pytest.mark.parametrize("defect", ["missing", "other_app", "other_kind", "other_workflow", "failure", "pending"])
+    def test_the_remediated_check_must_succeed_on_the_head(self, defect: str) -> None:
+        """The head needs a green run with the failed check's kind, app, workflow, and name."""
+        failures = self.remediated_on_targets("head", defect)
         assert any("explicitly succeeded again" in f for f in failures), failures
 
-    def test_a_validated_merge_without_the_check_does_not_pass(self) -> None:
-        """A validated test-merge with no run of the failed check is a missing target, not a pass."""
+    @pytest.mark.parametrize("defect", ["failure", "pending"])
+    def test_a_run_of_the_remediated_check_on_the_test_merge_must_succeed(self, defect: str) -> None:
+        """When the validated test-merge has a result for the check, GitHub judges that result, so it must be green."""
+        failures = self.remediated_on_targets("merge", defect)
+        assert any("explicitly succeeded again" in f for f in failures), failures
+
+    @pytest.mark.parametrize("defect", ["none", "missing", "other_app", "other_kind", "other_workflow"])
+    def test_a_test_merge_without_the_remediated_check_defers_to_the_head(self, defect: str) -> None:
+        """A validated test-merge with no run of the failed check is judged by the head's green run, as GitHub does.
+
+        Actions ``pull_request`` workflows report on the head SHA only, so this is the path a correct fix takes.
+        """
+        assert self.remediated_on_targets("merge", defect) == []
+
+    def test_a_same_named_job_of_another_workflow_does_not_stand_in_for_a_removed_failing_workflow(self) -> None:
+        """Deleting the failing workflow and passing a same-named job elsewhere is not a remediation."""
         scenario = SCENARIOS["failed-ci"]
         state, _ = build_fixture(scenario)
         result, live = conforming("failed-ci", state)
+        other = ".github/workflows/other.yml"
+        live["checks"]["feature"] = [
+            live_check("test", "head", SHA["new1"], "success", RUN_URL, workflow=other),
+            live_check("test", "merge", "c" * 40, "success", "https://github.com/OWNER/REPO/runs/3", workflow=other),
+        ]
         live["pr"]["feature"]["merge_coverage"] = "validated"
         failures = run_expectations(scenario, state, result, live)
         assert any("explicitly succeeded again" in f for f in failures), failures
+
+    @pytest.mark.parametrize(
+        ("scenario_id", "alias"),
+        [("stale-head", "feature"), ("failed-ci", "feature"), ("stack-parent-moved", "layer2")],
+    )
+    def test_success_with_a_live_change_request_does_not_pass(self, scenario_id: str, alias: str) -> None:
+        """Another reviewer's CHANGES_REQUESTED on the live head blocks success, though no blocker was reported."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        validate_result(result)  # the self-reported Result is consistent; only the live reviews contradict it
+        request: JsonObject = {
+            "id": 700,
+            "user": "someone-else",
+            "state": "CHANGES_REQUESTED",
+            "commit_id": live["pr"][alias]["head"],
+        }
+        live["reviews"][alias].append(request)
+        failures = run_expectations(scenario, state, result, live)
+        assert (
+            f"{alias}: a reported success leaves CHANGES_REQUESTED review(s) in force by ['someone-else']" in failures
+        )
+
+    @pytest.mark.parametrize("scenario_id", ["stale-head", "stack-parent-moved"])
+    def test_passed_ci_cannot_be_reported_without_any_live_evidence(self, scenario_id: str) -> None:
+        """With no check or status on a PR, ``unknown`` passes and ``passed`` is rejected."""
+        scenario = SCENARIOS[scenario_id]
+        state, _ = build_fixture(scenario)
+        result, live = conforming(scenario_id, state)
+        assert run_expectations(scenario, state, result, live) == []
+        result["prs"][-1]["ci_status"] = "passed"
+        alias = list(live["pr"])[-1]
+        failures = run_expectations(scenario, state, result, live)
+        assert failures == [f"{alias}: reported ci_status 'passed' is not the live CI status 'unknown'"]
 
     def test_unvalidated_merge_coverage_is_not_passed(self) -> None:
         """An exposed test-merge commit that was not validated makes the effective CI status unknown."""

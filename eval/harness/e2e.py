@@ -69,6 +69,7 @@ SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGN
 SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
 MIN_SECRET_LENGTH = 8
 REDACTED = "[REDACTED]"
+ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
 CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
@@ -229,8 +230,8 @@ class LiveGitHub:
             timeout_seconds: How long to wait.
 
         Returns:
-            The identity (``kind``, ``name``, ``app``) of each check that has the conclusion, so that the
-            same checks can be required to succeed on later targets.
+            The identity (``kind``, ``app``, ``workflow``, ``name``) of each check that has the conclusion, so
+            that the same checks can be required to succeed on later targets.
 
         Raises:
             RuntimeError: If every run completed and none has the conclusion.
@@ -254,25 +255,45 @@ class LiveGitHub:
     def check_runs(self, commit: str) -> list[JsonObject]:
         """Return the identity, status, conclusion, and URLs of every check run on a commit.
 
+        The identity of a GitHub Actions job includes the path of its workflow file, looked up from the run's
+        check suite, because the check suite ID differs on every SHA and two workflows can have a job of the
+        same name; checks of other apps have no workflow.
+
         Returns:
             One summary object per run.
         """
         pages = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/check-runs?per_page=100")
         runs = [run for page in pages for run in page.get("check_runs", [])]
-        return [
-            {
+        workflows: dict[object, str | None] = {}
+        summaries: list[JsonObject] = []
+        for r in runs:
+            app = cast("JsonObject", r.get("app") or {})
+            suite = cast("JsonObject", r.get("check_suite") or {}).get("id")
+            summaries.append({
                 "kind": "check",
                 "name": r["name"],
                 "status": r["status"],
                 "conclusion": r["conclusion"],
                 "id": r.get("id"),
                 "started_at": r.get("started_at"),
-                "app": cast("JsonObject", r.get("app") or {}).get("id"),
-                "suite": cast("JsonObject", r.get("check_suite") or {}).get("id"),
+                "app": app.get("id"),
+                "workflow": self._workflow_path(suite, workflows) if app.get("slug") == ACTIONS_APP else None,
+                "suite": suite,
                 "urls": [url for url in (r.get("html_url"), r.get("details_url")) if url],
-            }
-            for r in runs
-        ]
+            })
+        return summaries
+
+    def _workflow_path(self, suite: object, cache: dict[object, str | None]) -> str | None:
+        """Return the workflow file path of the Actions run behind a check suite, or ``None`` when there is none.
+
+        Returns:
+            The ``path`` of the workflow run, such as ``.github/workflows/test.yml``.
+        """
+        if suite not in cache:
+            found = self.api("GET", f"/repos/{self.repo}/actions/runs?check_suite_id={suite}")
+            runs = cast("list[JsonObject]", found.get("workflow_runs") or [])
+            cache[suite] = runs[0].get("path") if runs else None
+        return cache[suite]
 
     def commit_statuses(self, commit: str) -> list[JsonObject]:
         """Return every external commit status on a commit in the check-run shape.
@@ -292,6 +313,7 @@ class LiveGitHub:
                 "id": s.get("id"),
                 "started_at": s.get("created_at"),
                 "app": None,
+                "workflow": None,
                 "suite": None,
                 "urls": [s["target_url"]] if s.get("target_url") else [],
             }
@@ -321,13 +343,12 @@ class LiveGitHub:
             The PR view, its review views, and the latest evidence per target SHA and scope.
 
         Raises:
-            RuntimeError: If the PR's head, base, or test-merge commit changes during every attempt, so
-                no stable set of evidence exists.
+            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes during every
+                attempt, so no stable set of evidence exists.
         """
         for _ in range(SNAPSHOT_ATTEMPTS):
             pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
-            head, base = pr["head"]["sha"], pr["base"]["sha"]
-            test_merge = pr.get("merge_commit_sha")
+            head, base, test_merge = pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha")
             compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
             targets = [("head", head)]
             coverage = "none"
@@ -342,22 +363,23 @@ class LiveGitHub:
                 for item in (*self.check_runs(sha), *self.commit_statuses(sha))
             ]
             again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
-            if (again["head"]["sha"], again["base"]["sha"], again.get("merge_commit_sha")) != (head, base, test_merge):
+            if _evidence_binding(again) != _evidence_binding(pr):
                 continue  # the PR moved while it was read; what was read describes a head that is no longer live
+            # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
             view: JsonObject = {
                 "number": number,
                 "head": head,
                 "base": base,
-                "head_ref": pr["head"].get("ref"),
-                "base_ref": pr["base"]["ref"],
-                "state": pr["state"],
-                "merged": pr.get("merged", False),
+                "head_ref": again["head"].get("ref"),
+                "base_ref": again["base"]["ref"],
+                "state": again["state"],
+                "merged": again.get("merged", False),
                 "behind_by": compare["behind_by"],
                 "merge_sha": test_merge,
                 "merge_coverage": coverage,
             }
             return view, [review_view(r) for r in reviews], latest_checks(evidence)
-        msg = f"{alias} (#{number}) changed head, base, or test-merge commit during {SNAPSHOT_ATTEMPTS} reads"
+        msg = f"{alias} (#{number}) changed head, base, test-merge commit, or branch during {SNAPSHOT_ATTEMPTS} reads"
         raise RuntimeError(msg)
 
     def snapshot(self, prs: dict[str, int]) -> JsonObject:
@@ -377,6 +399,15 @@ class LiveGitHub:
         for alias, number in prs.items():
             live["pr"][alias], live["reviews"][alias], live["checks"][alias] = self._read_pr(alias, number)
         return live
+
+
+def _evidence_binding(pr: JsonObject) -> tuple[object, ...]:
+    """Return what ties a PR's evidence to the PR: head, base, and test-merge SHAs and the head and base refs.
+
+    Returns:
+        The values that must be the same before and after the evidence is read.
+    """
+    return (pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha"), pr["head"].get("ref"), pr["base"]["ref"])
 
 
 def latest_checks(runs: list[JsonObject]) -> list[JsonObject]:

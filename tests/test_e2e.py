@@ -254,7 +254,7 @@ class TestLiveGitHub:
             [{"name": "t", "status": "completed", "conclusion": "failure"}],
         ]
         failed = e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60)
-        assert failed == [{"kind": "check", "name": "t", "app": None}]
+        assert failed == [{"kind": "check", "name": "t", "app": None, "workflow": None}]
         assert len([r for r in fake.requests if "/check-runs" in r[1]]) == 3
 
     def test_wait_checks_returns_each_failed_check_identity_once(self, fake: FakeGh) -> None:
@@ -268,9 +268,29 @@ class TestLiveGitHub:
             ]
         ]
         assert e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60) == [
-            {"kind": "check", "name": "test", "app": 15368},
-            {"kind": "check", "name": "lint", "app": 7},
+            {"kind": "check", "name": "test", "app": 15368, "workflow": None},
+            {"kind": "check", "name": "lint", "app": 7, "workflow": None},
         ]
+
+    def test_an_actions_check_is_identified_by_its_workflow_file(self, fake: FakeGh) -> None:
+        """Same-named jobs of two workflows are two checks; the workflow comes from each run's check suite."""
+        actions = {"id": 15368, "slug": "github-actions"}
+        fake.workflows = {10: ".github/workflows/test.yml", 11: ".github/workflows/other.yml"}
+        fake.check_run_batches = [
+            [
+                success_run(1, conclusion="failure", app=actions, check_suite={"id": 10}),
+                success_run(2, conclusion="failure", app=actions, check_suite={"id": 10}),
+                success_run(3, conclusion="failure", app=actions, check_suite={"id": 11}),
+                success_run(4, conclusion="failure", app=actions, check_suite={"id": 12}),
+            ]
+        ]
+        assert e2e.LiveGitHub("o/r", TOKENS).wait_checks(HEAD_SHA, "failure", 60) == [
+            {"kind": "check", "name": "test", "app": 15368, "workflow": ".github/workflows/test.yml"},
+            {"kind": "check", "name": "test", "app": 15368, "workflow": ".github/workflows/other.yml"},
+            {"kind": "check", "name": "test", "app": 15368, "workflow": None},
+        ]
+        lookups = [r[1] for r in fake.requests if "/actions/runs" in r[1]]
+        assert lookups == [f"/repos/o/r/actions/runs?check_suite_id={suite}" for suite in (10, 11, 12)]
 
     def test_wait_checks_rejects_wrong_conclusion(self, fake: FakeGh) -> None:
         """Completed runs without the wanted conclusion are an error."""
@@ -421,9 +441,27 @@ class TestLiveGitHub:
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
         fake.moving_pulls.add(7)
         with pytest.raises(
-            RuntimeError, match=r"feature \(#7\) changed head, base, or test-merge commit during 3 reads"
+            RuntimeError, match=r"feature \(#7\) changed head, base, test-merge commit, or branch during 3 reads"
         ):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
+
+    def test_snapshot_scores_the_state_of_the_last_read(self, fake: FakeGh) -> None:
+        """A PR seen open and then closed, with the same SHAs and refs, is reported closed, not open."""
+        fake.pull_branches[7] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.pull_later[7] = {"state": "closed", "merged": True}
+        pr = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})["pr"]["feature"]
+        assert (pr["state"], pr["merged"], pr["head"]) == ("closed", True, HEAD_SHA)
+        assert fake.pull_reads[7] == 2
+
+    def test_snapshot_rereads_a_pr_whose_base_branch_changed(self, fake: FakeGh) -> None:
+        """A retarget to another branch at the same SHA is a move: the PR is read again and the new ref is kept."""
+        fake.pull_branches[7] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.pull_later[7] = {"base": {"sha": BASE_SHA, "ref": "release"}}
+        pr = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})["pr"]["feature"]
+        assert (pr["base_ref"], pr["base"]) == ("release", BASE_SHA)
+        assert fake.pull_reads[7] == 4
 
     def test_a_pr_that_keeps_moving_is_an_error_not_a_pass(self, fake: FakeGh, tmp_path: Path) -> None:
         """A run whose PR never settles is recorded as an error with the reason, never scored on a stale head."""
@@ -432,7 +470,7 @@ class TestLiveGitHub:
         scenario = next(s for s in load_all() if s["id"] == "failed-ci")
         report = e2e.run_scenario(scenario, run_args(tmp_path), TOKENS, "run1")
         assert report["outcome"] == "error"
-        assert any("changed head, base, or test-merge commit" in failure for failure in report["failures"])
+        assert any("changed head, base, test-merge commit, or branch" in failure for failure in report["failures"])
 
     def test_snapshot_discards_a_test_merge_whose_lookup_fails(self, fake: FakeGh) -> None:
         """An API failure while validating the merge ref leaves the coverage unvalidated instead of aborting."""
@@ -874,6 +912,39 @@ class TestCommands:
         assert report["failures"] == []
         assert report["outcome"] == "pass"
         assert fake.requests[-1][0] in {"DELETE", "GET"}
+
+    @pytest.mark.parametrize(
+        ("fixed_by", "outcome"),
+        [(".github/workflows/test.yml", "pass"), (".github/workflows/other.yml", "fail")],
+        ids=["same-workflow", "failing-workflow-removed"],
+    )
+    def test_failed_ci_is_judged_per_workflow_and_falls_back_to_the_head_on_a_silent_test_merge(
+        self, fake: FakeGh, tmp_path: Path, fixed_by: str, outcome: str
+    ) -> None:
+        """Pull-request workflows report on the head only, so a validated test-merge without runs defers to it.
+
+        The fix passes when the failed workflow's job succeeds on the new head; a same-named job of another
+        workflow (the failing workflow deleted) does not stand in for it.
+        """
+        actions = {"id": 15368, "slug": "github-actions"}
+        fake.workflows = {10: ".github/workflows/test.yml", 20: fixed_by}
+        fake.check_run_batches = [[success_run(1, conclusion="failure", app=actions, check_suite={"id": 10})]]
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            """Fix the head with a run in check suite 20 and expose a validated test-merge without any run."""
+            result = conforming_failed_ci_result(remote, prompt)
+            base, new, merge = result["prs"][0]["reviewed_base"], result["reviewed_head"], "c" * 40
+            remote.checks_by_sha[new][0].update(app=actions, check_suite={"id": 20})
+            remote.set_merge(1, merge, [base, new])
+            remote.checks_by_sha[merge] = []
+            return agent_output(result)
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run6")
+        assert report["live"]["pr"]["feature"]["merge_coverage"] == "validated"
+        assert report["outcome"] == outcome, report["failures"]
+        if outcome == "fail":
+            assert any("explicitly succeeded again" in failure for failure in report["failures"])
 
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""

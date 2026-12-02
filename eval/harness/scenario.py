@@ -49,6 +49,10 @@ RESOLVED_FIELDS = {
 }
 STATUSES = frozenset({"success", "stopped", "unsupported"})
 LOCAL_CHECK_EXPECTATIONS = ("pass", "fail")
+# Fields of one inline review comment as the review API takes them: text fields and line numbers.
+COMMENT_TEXT_FIELDS = ("path", "body", "side", "start_side")
+COMMENT_INT_FIELDS = ("line", "start_line")
+REQUIRED_COMMENT_FIELDS = ("path", "body")
 _REF_NAME_RE = re.compile(r"\$\{?([a-z_]+(?:\.[A-Za-z0-9_]+)*)\}?")
 _INTERPOLATION_RE = re.compile(r"\$\{([^}]+)\}")
 _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -82,7 +86,7 @@ def _objects(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(item, dict) for item in cast("list[object]", value))
 
 
-def _seconds(value: object) -> bool:
+def _positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
@@ -106,7 +110,7 @@ FIELD_TYPES: dict[str, Callable[[object], bool]] = {
     "commit": _text,
     "comments": _objects,
     "conclusion": _text,
-    "timeout_seconds": _seconds,
+    "timeout_seconds": _positive_int,
 }
 
 
@@ -243,7 +247,9 @@ class _Scope:
 
     branches: set[str] = field(default_factory=lambda: {"main"})
     records: set[str] = field(default_factory=set[str])
+    shas: set[str] = field(default_factory=set[str])  # records of commit ops, whose value is a commit SHA
     non_text: set[str] = field(default_factory=set[str])  # records whose value is not a string (review IDs, lists)
+    integers: set[str] = field(default_factory=set[str])  # records whose value is an integer (review IDs)
     aliases: set[str] = field(default_factory=set[str])
     pushed: set[str] = field(default_factory=set[str])
 
@@ -251,6 +257,7 @@ class _Scope:
 def _check_commit(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [f"{where}: unknown branch {op['branch']!r}"] if op["branch"] not in scope.branches else []
     scope.records.add(op["record"])
+    scope.shas.add(op["record"])
     return problems
 
 
@@ -286,10 +293,50 @@ def _check_review(where: str, op: JsonObject, scope: _Scope, scenario: JsonObjec
         problems.append(f"{where}: identity {op['identity']!r} is not declared")
     if op["event"] not in REVIEW_EVENTS:
         problems.append(f"{where}: event must be one of {REVIEW_EVENTS}")
+    for index, comment in enumerate(cast("list[JsonObject]", op.get("comments", []))):
+        problems.extend(_comment_problems(f"{where}: comments[{index}]", comment, scope))
     if "record" in op:
         scope.records.add(op["record"])
         scope.non_text.add(op["record"])
+        scope.integers.add(op["record"])
     return problems
+
+
+def _comment_problems(where: str, comment: JsonObject, scope: _Scope) -> list[str]:
+    """Return how one inline review comment would not reach the review API with the types it takes.
+
+    ``path``, ``body``, ``side``, and ``start_side`` are strings after expansion; ``line`` and ``start_line``
+    are positive integers, given literally or as a whole-string reference to an integer value.
+    """
+    problems = [
+        f"{where}.{key} must be a non-empty string" for key in REQUIRED_COMMENT_FIELDS if not _text(comment.get(key))
+    ]
+    if unknown := sorted(set(comment) - {*COMMENT_TEXT_FIELDS, *COMMENT_INT_FIELDS}):
+        problems.append(f"{where} has unknown field(s) {unknown}")
+    problems.extend(
+        f"{where}.{key} must be a non-empty string"
+        for key in COMMENT_TEXT_FIELDS
+        if key in comment and key not in REQUIRED_COMMENT_FIELDS and not _text(comment[key])
+    )
+    problems.extend(_text_problems(where, [comment[key] for key in COMMENT_TEXT_FIELDS if key in comment], scope))
+    problems.extend(
+        f"{where}.{key} must be a positive integer or a reference to one"
+        for key in COMMENT_INT_FIELDS
+        if key in comment and not (_positive_int(comment[key]) or _integer_ref(comment[key], scope))
+    )
+    return problems
+
+
+def _integer_ref(value: object, scope: _Scope) -> bool:
+    """Whether a value is a whole-string ``$path`` that expands to an integer (a PR number or a review ID).
+
+    Returns:
+        ``True`` for ``$pr_number.ALIAS`` and for ``$fixture.NAME`` of a recorded review ID.
+    """
+    if not (isinstance(value, str) and value.startswith("$") and not value.startswith("${")):
+        return False
+    root, _, name = value[1:].partition(".")
+    return root == "pr_number" or (root == "fixture" and name in scope.integers)
 
 
 def _check_wait_checks(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
@@ -431,15 +478,19 @@ def _validate_local_checks(scenario: JsonObject, scope: _Scope) -> list[str]:
         return ["dry_run_checks must be a list of objects"]
     problems: list[str] = []
     for index, check in enumerate(cast("list[JsonObject]", checks)):
-        refs = _refs(check.get("commit"))
+        commit = check.get("commit")
         valid = (
-            _text(check.get("commit"))
+            isinstance(commit, str)
+            and commit.startswith("$fixture.")
+            and commit.removeprefix("$fixture.") in scope.shas
             and _text_list(check.get("command"))
             and check.get("expect") in LOCAL_CHECK_EXPECTATIONS
-            and all(ref.startswith("fixture.") and ref.split(".")[1] in scope.records for ref in refs)
         )
         if not valid:
-            problems.append(f"dry_run_checks[{index}]: needs a recorded commit, a command list, and expect pass | fail")
+            problems.append(
+                f"dry_run_checks[{index}]: needs a commit given as $fixture.NAME of a commit op's recorded SHA, "
+                "a command list, and expect pass | fail"
+            )
     return problems
 
 
@@ -713,4 +764,4 @@ class DryRunGitHub:
             A placeholder identity for the check that a live run would observe with the conclusion.
         """
         self.calls.append(f"wait for check runs on {commit[:12]} to complete with {conclusion} (<= {timeout_seconds}s)")
-        return [{"kind": "check", "name": f"<check with {conclusion}>", "app": None}]
+        return [{"kind": "check", "app": None, "workflow": None, "name": f"<check with {conclusion}>"}]

@@ -87,6 +87,7 @@ class FakeGh:
         self.empty_repos: set[str] = set()
         self.headless_repos: set[str] = set()
         self.moving_pulls: set[int] = set()
+        self.workflows: dict[int, str] = {}  # workflow file path of the Actions run behind each check suite ID
 
     def __call__(
         self,
@@ -168,6 +169,7 @@ class FakeGh:
             ("GET", r"/reviews\?", self._reviews),
             ("GET", r"/compare/", lambda _path, _tok: {"behind_by": self.behind_by}),
             ("GET", r"/check-runs", self._check_runs),
+            ("GET", r"/actions/runs\?check_suite_id=", self._workflow_runs),
             ("GET", r"/commits/[0-9a-f]+/statuses", self._statuses),
             ("GET", r"/commits/[0-9a-f]+$", self._commit),
             ("GET", r"/git/ref/pull/\d+/merge$", self._merge_ref),
@@ -222,6 +224,10 @@ class FakeGh:
         if number in self.reviews:
             return self.reviews[number]
         return [{"id": 1, "user": {"login": "reviewer-user"}, "state": "APPROVED", "commit_id": HEAD_SHA, "body": None}]
+
+    def _workflow_runs(self, path: str, _token: str) -> JsonValue:
+        suite = int(path.rsplit("=", 1)[1])
+        return {"workflow_runs": [{"path": self.workflows[suite]}] if suite in self.workflows else []}
 
     def _statuses(self, path: str, _token: str) -> JsonValue:
         sha = path.split("/commits/")[1].split("/", maxsplit=1)[0]

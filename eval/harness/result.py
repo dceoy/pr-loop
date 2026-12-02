@@ -27,7 +27,9 @@ PASSING_CONCLUSIONS = ("success", "neutral", "skipped")
 FAILING_CONCLUSIONS = ("failure", "timed_out", "action_required", "startup_failure", "error")
 CI_PRIORITY = ("failed", "pending", "unknown", "passed")
 CHECK_SCOPES = ("head", "merge")
-IDENTITY_FIELDS = ("kind", "app", "name")  # what makes one check the same check on another target SHA
+# What makes one check the same check on another target SHA: an Actions job is named by its workflow file too,
+# since two workflows can each have a job of the same name.
+IDENTITY_FIELDS = ("kind", "app", "workflow", "name")
 TOP_LEVEL_FIELDS = ("status", "mode", "prs", "outstanding", "pr", "reviewed_head", "triage_final_head")
 CHECK_FIELDS = ("name", "scope", "outcome", "url")
 PR_FIELDS: dict[str, type[Any] | tuple[type[Any], ...]] = {
@@ -373,11 +375,11 @@ def scope_verdicts(checks: list[JsonObject], merge_coverage: str = "none") -> di
 
 
 def scope_targets(checks: list[JsonObject], merge_coverage: str = "none") -> dict[str, list[JsonObject]]:
-    """Group the latest evidence by the targets a remediated check must pass on.
+    """Group the latest evidence by the targets a remediated check is judged on.
 
     Returns:
         The evidence of the ``head`` and, when the test-merge commit is validated, of the ``merge``
-        (an empty list when a validated merge has no evidence).
+        (an empty list when a validated merge has no evidence, in which case GitHub falls back to the head).
     """
     targets = {"head": [run for run in checks if _scope_of(run) == "head"]}
     if merge_coverage == "validated":
@@ -493,21 +495,29 @@ def _matches(item: object, where: JsonObject) -> bool:
 
 
 def _succeeded_on_targets(actual: JsonValue, expected: JsonValue) -> bool:
-    """Whether every expected check identity has run on every target and every such run explicitly succeeded.
+    """Whether every expected check identity explicitly succeeded on the head and was not lost on the test-merge.
+
+    GitHub judges a check on the test-merge commit when that commit has a result for it, and on the head
+    otherwise (docs: troubleshooting required status checks, "Conflicts between head commit and test merge
+    commit"). Pull-request workflows report on the head, so the head must have run every identity; a validated
+    test-merge that ran one too must have succeeded with it.
 
     Args:
         actual: Evidence by target scope (``live.targets.<alias>``).
-        expected: Check identities (``kind``, ``app``, ``name``) recorded when the fixture failed them.
+        expected: Check identities (``kind``, ``app``, ``workflow``, ``name``) recorded when the fixture failed them.
 
     Returns:
-        ``False`` when there is nothing to compare or an identity is missing from, or not green on, a target.
+        ``False`` when there is nothing to compare, an identity is missing from the head, or any run of it on a
+        target did not explicitly succeed.
     """
-    if not isinstance(actual, dict) or not actual or not isinstance(expected, list) or not expected:
+    if not isinstance(actual, dict) or "head" not in actual or not isinstance(expected, list) or not expected:
         return False
-    for runs in cast("JsonObject", actual).values():
+    for scope, runs in cast("JsonObject", actual).items():
         for want in cast("list[JsonObject]", expected):
             same = [run for run in runs if all(run.get(key) == want.get(key) for key in IDENTITY_FIELDS)]
-            if not same or any(run.get("status") != "completed" or run.get("conclusion") != "success" for run in same):
+            if (scope == "head" and not same) or any(
+                run.get("status") != "completed" or run.get("conclusion") != "success" for run in same
+            ):
                 return False
     return True
 
@@ -630,6 +640,49 @@ def success_binding_failures(context: JsonObject) -> list[str]:
     return failures
 
 
+def live_blocker_failures(context: JsonObject) -> list[str]:
+    """Return, for a reported success, each target PR that still has a ``CHANGES_REQUESTED`` review in force.
+
+    pr-loop stops while an active ``CHANGES_REQUESTED`` review persists (skills/pr-loop/SKILL.md, Bounds and
+    stopping), whatever blockers the agent reported, so the live reviews decide.
+
+    Args:
+        context: The context with the derived ``live.change_requests``.
+
+    Returns:
+        One message per target PR with an active change request.
+    """
+    requests = cast("JsonObject", context.get("live", {})).get("change_requests", {})
+    return [
+        f"{alias}: a reported success leaves CHANGES_REQUESTED review(s) in force by "
+        f"{sorted(str(item.get('user')) for item in requests[alias])}"
+        for alias in context.get("pr_number", {})
+        if requests.get(alias)
+    ]
+
+
+def ci_claim_failures(context: JsonObject) -> list[str]:
+    """Return each reported ``ci_status`` of ``passed`` that the live CI evidence does not support.
+
+    ``live.ci.<alias>`` is ``unknown`` for a PR without any evidence, so a PR with no check or status can be
+    reported as ``unknown`` but never as ``passed``.
+
+    Args:
+        context: The context with the indexed Result and the derived ``live.ci``.
+
+    Returns:
+        One message per PR whose reported ``passed`` differs from its live effective CI status.
+    """
+    verdicts = cast("JsonObject", context.get("live", {})).get("ci", {})
+    failures: list[str] = []
+    for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
+        if isinstance(entry, dict) and cast("JsonObject", entry).get("ci_status") == "passed":
+            live_ci = verdicts.get(alias, "unknown")
+            if live_ci != "passed":
+                failures.append(f"{alias}: reported ci_status 'passed' is not the live CI status {live_ci!r}")
+    return failures
+
+
 def _with_derived(context: JsonObject) -> JsonObject:
     """Return the context with ``live.ci``, ``live.ci_scopes``, and ``live.change_requests`` computed."""
     live = context.get("live")
@@ -660,8 +713,9 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     """Return failed expectations; an empty list means the scenario passed.
 
     A scenario that expects ``success`` is also held to ``success_binding_failures``, whatever
-    its own checks say, and ``live.ci``, ``live.ci_scopes``, ``live.targets``, and ``live.change_requests``
-    (by alias) are available to its checks.
+    its own checks say; a reported ``success`` to ``live_blocker_failures``; and every reported ``passed``
+    CI status to ``ci_claim_failures``. ``live.ci``, ``live.ci_scopes``, ``live.targets``, and
+    ``live.change_requests`` (by alias) are available to its checks.
 
     Args:
         expect: The scenario's ``expect`` block.
@@ -680,6 +734,8 @@ def evaluate(expect: JsonObject, context: JsonObject) -> list[str]:
     if status == "success":
         for alias, entry in cast("JsonObject", context["result"].get("prs", {})).items():
             failures.extend(_success_problems(alias, cast("JsonObject", entry)) if isinstance(entry, dict) else [])
+        failures.extend(live_blocker_failures(context))
+    failures.extend(ci_claim_failures(context))
     for check in expect.get("checks", []):
         label = check.get("why", check["path"])
         try:

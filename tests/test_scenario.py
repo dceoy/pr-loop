@@ -283,6 +283,69 @@ class TestValidate:
         scenario = mutated(path, value) if "." in path else {**minimal(), path: value}
         assert any(message in problem for problem in validate(scenario)), validate(scenario)
 
+    @pytest.mark.parametrize(
+        ("path", "value", "message"),
+        [
+            ("comments.0.body", "$pr_number.feature", "comments[0]: $pr_number.feature is not text"),
+            ("comments.0.path", "$fixture.base0", ""),
+            ("comments.0.path", "$pr_number.feature", "comments[0]: $pr_number.feature is not text"),
+            ("comments.0.side", "$pr_number.feature", "comments[0]: $pr_number.feature is not text"),
+            ("comments.0.side", 1, "comments[0].side must be a non-empty string"),
+            ("comments.0.body", 7, "comments[0].body must be a non-empty string"),
+            ("comments.0.path", "", "comments[0].path must be a non-empty string"),
+            ("comments.0.line", "$fixture.head_a", "comments[0].line must be a positive integer"),
+            ("comments.0.line", "6", "comments[0].line must be a positive integer"),
+            ("comments.0.line", 0, "comments[0].line must be a positive integer"),
+            ("comments.0.line", "$pr_number.feature", ""),
+            ("comments.0.start_line", 5, ""),
+            ("comments.0.position", 3, "comments[0] has unknown field(s) ['position']"),
+        ],
+    )
+    def test_inline_review_comment_fields_keep_the_types_the_review_api_takes(
+        self, path: str, value: object, message: str
+    ) -> None:
+        """In the bundled changes-requested review, text fields must expand to text and line numbers to integers."""
+        scenario = copy.deepcopy(load_all(["changes-requested"])[0])
+        (review,) = (op for op in scenario["fixture"] if op["op"] == "review")
+        *parents, last = path.split(".")
+        node: Any = review
+        for part in parents:
+            node = cast("Any", node[int(part)] if isinstance(node, list) else node[part])
+        node[last] = value
+        problems = validate(scenario)
+        if message:
+            assert any(message in problem for problem in problems), problems
+        else:
+            assert problems == []
+
+    def test_a_review_id_in_an_inline_comment_body_is_not_text(self) -> None:
+        """A recorded review ID expands to an integer, so it cannot be a comment body."""
+        scenario = copy.deepcopy(load_all(["changes-requested"])[0])
+        (review,) = (op for op in scenario["fixture"] if op["op"] == "review")
+        follow_up = {key: value for key, value in review.items() if key != "record"}
+        follow_up["comments"] = [{"path": "calc.py", "line": 6, "body": "$fixture.blocking_review"}]
+        scenario["fixture"].append(follow_up)
+        problems = validate(scenario)
+        assert any("$fixture.blocking_review is not text" in problem for problem in problems), problems
+
+    @pytest.mark.parametrize(
+        ("commit", "valid"),
+        [
+            ("$fixture.head_a", True),
+            ("$fixture.blocking_review", False),
+            ("${fixture.head_a}", False),
+            ("main", False),
+        ],
+    )
+    def test_a_local_check_runs_at_a_recorded_commit_sha(self, commit: str, *, valid: bool) -> None:
+        """The bundled changes-requested local check accepts only a commit op's recorded SHA, never a review ID."""
+        scenario = copy.deepcopy(load_all(["changes-requested"])[0])
+        scenario["dry_run_checks"][0]["commit"] = commit
+        problems = validate(scenario)
+        assert (problems == []) is valid, problems
+        if not valid:
+            assert any("needs a commit given as $fixture.NAME of a commit op's recorded SHA" in p for p in problems)
+
     def test_valid_local_checks_and_prompt_references_are_accepted(self) -> None:
         """A recorded commit with a command, and every reference root a prompt may use, validate."""
         scenario = minimal()
@@ -382,7 +445,9 @@ class TestApplyFixture:
         state = FixtureState(branches={"main": "main", "feature": "feature"})
         init_workdir(tmp_path, "main")
         apply_fixture(scenario, tmp_path, DryRunGitHub(), state, "o/r", {}, str)
-        assert state.fixture["failed"] == [{"kind": "check", "name": "<check with success>", "app": None}]
+        assert state.fixture["failed"] == [
+            {"kind": "check", "app": None, "workflow": None, "name": "<check with success>"}
+        ]
 
     def test_wait_checks_defaults_to_fifteen_minutes(self, tmp_path: Path) -> None:
         """Without timeout_seconds the wait is 900 seconds, and a review without record records nothing."""
