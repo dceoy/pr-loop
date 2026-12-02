@@ -45,9 +45,22 @@ def unsandboxed_agent(command: list[str], area: e2e.AgentArea) -> list[str]:
 
 
 @pytest.fixture
-def agent_without_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use ``unsandboxed_agent``; the modules that run the agent through a fake apply this to every test."""
+def agent_without_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Use ``unsandboxed_agent``; the modules that run the agent through a fake apply this to every test.
+
+    Without a sandbox the preflight sees the host as it is, so it is pointed at what a sandbox would show: an empty
+    operator home, no host service socket, and an ``agent-stub`` program (the fake agent) on ``PATH``.
+    """
     monkeypatch.setattr(e2e, "AGENT_LAUNCHER", unsandboxed_agent)
+    host = tmp_path_factory.mktemp("unsandboxed-host")
+    (host / "bin").mkdir()
+    stub = host / "bin" / "agent-stub"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{host / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
+    monkeypatch.setenv("HOME", str(host / "home"))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(e2e, "HOST_SERVICE_SOCKETS", ())
 
 
 @pytest.fixture

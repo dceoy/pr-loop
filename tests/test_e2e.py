@@ -45,6 +45,8 @@ def run_args(tmp_path: Path, **overrides: object) -> argparse.Namespace:
         "agent_cmd": "agent-stub --flag",
         "agent_timeout": 5,
         "agent_home": None,
+        "agent_bind": [],
+        "agent_env": [],
         "save_transcripts": False,
         "host_repo": None,
     }
@@ -1607,6 +1609,46 @@ class TestCommands:
         assert fake.agent_env["HOME"] == str(area.home)
         assert fake.agent_env["TMPDIR"] == str(area.tmp)
         assert not {"GITHUB_ENV", "RUNNER_TEMP"} & set(fake.agent_env)
+
+    def test_the_agent_gets_only_the_shared_directories_and_variables_the_operator_names(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--agent-bind`` and ``--agent-env`` reach the agent; no other variable of the harness's environment does."""
+        tool = tmp_path / "tool"
+        tool.mkdir()
+        monkeypatch.setenv("AGENT_CREDENTIAL", "agent-secret")
+        monkeypatch.setenv("OTHER_SERVICE_TOKEN", "other-secret")
+        monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+        seen: list[e2e.AgentArea] = []
+
+        def recording(command: list[str], area: e2e.AgentArea) -> list[str]:
+            seen.append(area)
+            return command
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", recording)
+        fake.agent = conforming_failed_ci
+        args = run_args(tmp_path / "out", agent_bind=[str(tool)], agent_env=["AGENT_CREDENTIAL"])
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], args, TOKENS, "run31")
+        assert report["outcome"] == "pass", report["failures"]
+        assert [area.shared for area in seen] == [(tool.resolve(),)]
+        assert fake.agent_env["AGENT_CREDENTIAL"] == "agent-secret"
+        assert fake.agent_env["GH_TOKEN"] == TOKENS["author"]
+        assert not {"OTHER_SERVICE_TOKEN", "DOCKER_HOST", "GITHUB_REPOSITORY"} & set(fake.agent_env)
+
+    def test_cmd_run_refuses_an_agent_sandbox_that_shows_the_operators_home_before_anything_is_written(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A home that the sandbox shows (here: no sandbox at all) stops the run with exit 2 before any GitHub call."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        home = tmp_path / "home"
+        (home / ".config" / "gh").mkdir(parents=True)
+        (home / ".config" / "gh" / "hosts.yml").write_text("oauth_token: pseudo\n", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(home))
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path / "out")]
+        assert e2e.main([*argv, "--scenario", "stale-head"]) == 2
+        assert f"the agent sandbox shows {home.resolve() / '.config'} of the operator's home" in capsys.readouterr().err
+        assert fake.requests == []
+        assert not (tmp_path / "out").exists()
 
     def test_validate_command_lists_scenarios(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Validate prints one ok line per scenario."""

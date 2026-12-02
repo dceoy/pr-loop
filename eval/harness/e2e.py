@@ -97,6 +97,57 @@ ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_ST
 AGENT_DROPPED_VARS = frozenset({*ACTIONS_CONTROL_VARS, "RUNNER_TEMP", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"})
 # Per-user session services (D-Bus, systemd --user) could start processes outside the agent sandbox.
 SESSION_RUNTIME_DIR = Path("/run/user")
+# What the agent sees of the host's files, read-only: the system's programs, libraries, and configuration, and the real
+# file behind each name in AGENT_LINKED_FILES (on systemd hosts /etc/resolv.conf points into /run, which is not there).
+# Everything else (the operator's home, /run, /var, /srv, /mnt) is absent unless the operator exposes it (--agent-bind).
+AGENT_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib32", "/lib64", "/sbin", "/etc", "/opt")
+AGENT_LINKED_FILES = ("/etc/resolv.conf",)
+# The variables the agent's environment keeps (with ``LC_*``, ``GH_TOKEN``, and the names given by --agent-env); the
+# rest of the harness's environment is dropped.
+AGENT_ENV_NAMES = frozenset({
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+    "NO_COLOR",
+    "GH_TOKEN",
+    "GH_PROMPT_DISABLED",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+})
+# Sockets of host services that would act outside the agent sandbox on its behalf (a Docker or Podman daemon starts a
+# container with the host's root, the system bus starts services); the preflight requires that none of them is visible.
+# The per-user runtime directory (SESSION_RUNTIME_DIR) is covered by an empty mount instead (hidden_paths).
+HOST_SERVICE_SOCKETS = (
+    Path("/var/run/docker.sock"),
+    Path("/run/docker.sock"),
+    Path("/run/containerd/containerd.sock"),
+    Path("/run/podman/podman.sock"),
+    Path("/var/run/dbus/system_bus_socket"),
+    Path("/run/dbus/system_bus_socket"),
+)
+# Run in the agent sandbox before anything is created on GitHub: whether the agent's program is found, what is listed in
+# the operator's home, and which of the given host paths exist there.
+AGENT_PREFLIGHT = r"""
+program=$1 home=$2
+shift 2
+command -v "$program" >/dev/null 2>&1 || echo "missing"
+if [ -d "$home" ]; then ls -A "$home" | sed 's/^/home /'; fi
+for path in "$@"; do
+  if [ -e "$path" ] || [ -L "$path" ]; then echo "visible $path"; fi
+done
+"""
 
 
 def log(message: str) -> None:
@@ -790,12 +841,25 @@ HEAD_CHECK_LAUNCHER: Callable[[Path], list[str]] = bwrap_launcher
 
 @dataclass(frozen=True)
 class AgentArea:
-    """What the agent may write (its clone, a home, and a temporary directory) and what it must not see."""
+    """What the agent may write, what it must not see, and what else of the host it may read.
+
+    It writes its clone, a home, and a temporary directory; it reads the directories given by ``--agent-bind`` besides
+    ``AGENT_SYSTEM_DIRS``.
+    """
 
     work: Path
     home: Path
     tmp: Path
     hidden: tuple[Path, ...]
+    shared: tuple[Path, ...] = ()
+
+    def mounts(self) -> tuple[Path, ...]:
+        """Return every host directory that the sandbox mounts somewhere other than a system directory.
+
+        Returns:
+            The shared, hidden, and writable directories.
+        """
+        return (*self.shared, *self.hidden, self.work, self.home, self.tmp)
 
 
 def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
@@ -820,7 +884,7 @@ def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
     return tuple(sorted((path for path in found if path.parent != path), key=lambda path: (len(path.parts), path)))
 
 
-def agent_area(scratch: Path, out: Path, home_template: str | None) -> AgentArea:
+def agent_area(scratch: Path, out: Path, home_template: str | None, shared: Sequence[str] = ()) -> AgentArea:
     """Prepare the agent's private home and temporary directory under the scenario's scratch directory.
 
     Args:
@@ -828,6 +892,8 @@ def agent_area(scratch: Path, out: Path, home_template: str | None) -> AgentArea
         out: The resolved ``--out`` directory.
         home_template: A directory copied (links kept as links) to be the agent's home, such as one that holds the
             agent's installed skills; the home starts empty without one.
+        shared: Further host directories the agent may read (``--agent-bind``), such as the installation of its
+            program when that is outside ``AGENT_SYSTEM_DIRS``.
 
     Returns:
         The area.
@@ -839,31 +905,42 @@ def agent_area(scratch: Path, out: Path, home_template: str | None) -> AgentArea
     else:
         home.mkdir()
     tmp.mkdir()
-    return AgentArea(work=scratch / "agent", home=home, tmp=tmp, hidden=hidden_paths(scratch, out))
+    resolved = tuple(Path(path).resolve() for path in shared)
+    return AgentArea(work=scratch / "agent", home=home, tmp=tmp, hidden=hidden_paths(scratch, out), shared=resolved)
 
 
 def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
     """Return the command that runs the agent in a bubblewrap sandbox that can write only its own area.
 
-    The agent keeps the network (it talks to GitHub and its model) and sees the host's files, but the whole root is
-    read-only, so the harness checkout (the probe and the scenarios), the interpreter, and every program the harness
-    runs afterwards are out of its reach. Its clone, its home, and its temporary directory are the only writable host
-    directories. ``AgentArea.hidden`` (the fixture repository, ``--out``, the runner's temporary directory with the
-    Actions control files, and the session runtime directory) is covered by an empty ``tmpfs``, so what the agent
-    writes there never reaches the host. New PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes
-    and their environment (which holds the reviewer and administration tokens) out of sight, ``no_new_privs`` makes
-    ``sudo`` and other set-user-ID programs useless, and every process of the agent ends with the sandbox, so
-    nothing it started keeps running while the harness grades the result.
+    The agent keeps the network (it talks to GitHub and its model) but sees only what it needs of the host's files: the
+    system directories (``AGENT_SYSTEM_DIRS``, with the real file behind each of ``AGENT_LINKED_FILES``) and the
+    directories the operator shares (``--agent-bind``), all read-only. The operator's home (with its credentials and
+    configuration), the harness checkout (the probe and the scenarios), ``/run`` and ``/var`` (with the sockets of host
+    services such as Docker and the system bus) are not in its root at all. Its clone, its home, and its temporary
+    directory are the only writable host directories. ``AgentArea.hidden`` (the system's temporary directory, the
+    fixture repository, ``--out``, the runner's temporary directory with the Actions control files, and the session
+    runtime directory) is covered by an empty ``tmpfs`` too, in case one of them lies inside a shared directory. New
+    PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes and their environment (which holds the
+    reviewer and administration tokens) out of sight, ``no_new_privs`` makes ``sudo`` and other set-user-ID programs
+    useless, and every process of the agent ends with the sandbox, so nothing it started keeps running while the
+    harness grades the result.
 
     Args:
         command: The agent command.
-        area: Where it may write and what it must not see.
+        area: Where it may write, what it must not see, and what else it may read.
 
     Returns:
         The argument vector.
     """
     argv = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session"]
-    argv += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for directory in AGENT_SYSTEM_DIRS:
+        argv += ["--ro-bind-try", directory, directory]
+    for name in AGENT_LINKED_FILES:
+        if (real := os.path.realpath(name)) != name:
+            argv += ["--ro-bind-try", real, real]
+    for directory in area.shared:
+        argv += ["--ro-bind", str(directory), str(directory)]
+    argv += ["--dev", "/dev", "--proc", "/proc"]
     for directory in area.hidden:
         argv += ["--tmpfs", str(directory)]
     for directory in (area.work, area.home, area.tmp):
@@ -875,13 +952,23 @@ def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
 AGENT_LAUNCHER: Callable[[list[str], AgentArea], list[str]] = agent_launcher
 
 
-def agent_environment(env: dict[str, str], area: AgentArea) -> dict[str, str]:
-    """Return the agent's environment: no variable that names a hidden directory, and its own home and ``TMPDIR``.
+def agent_environment(env: dict[str, str], area: AgentArea, names: Collection[str] = ()) -> dict[str, str]:
+    """Return the agent's environment: only the variables it needs, and its own home and ``TMPDIR``.
+
+    Args:
+        env: The environment to take from (already without any identity's token but the author's ``GH_TOKEN``).
+        area: The agent's area.
+        names: Further variables to keep (``--agent-env``), such as the agent's own credential.
 
     Returns:
-        The environment.
+        ``AGENT_ENV_NAMES``, ``LC_*``, and ``names`` as far as ``env`` has them, without any variable that names a
+        hidden directory or a session service (``AGENT_DROPPED_VARS``), with ``HOME`` and ``TMPDIR`` in the area.
     """
-    kept = {name: value for name, value in env.items() if name not in AGENT_DROPPED_VARS}
+    kept = {
+        name: value
+        for name, value in env.items()
+        if (name in AGENT_ENV_NAMES or name.startswith("LC_") or name in names) and name not in AGENT_DROPPED_VARS
+    }
     return {**kept, "HOME": str(area.home), "TMPDIR": str(area.tmp)}
 
 
@@ -894,46 +981,93 @@ class AgentRun:
     stderr: str
 
 
-def run_agent(command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> AgentRun:
-    """Run the agent command in its clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
+def launch_agent(argv: list[str], prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> AgentRun:
+    """Run a command in the agent's clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
 
     Both output streams are bounded while they are read (``MAX_AGENT_OUTPUT`` and ``MAX_AGENT_STDERR``,
     ``run_bounded``), whether or not the transcripts are saved afterwards.
 
-    A stream that passes its bound stops the agent with ``OutputLimitError``.
+    Args:
+        argv: The command.
+        prompt: Its standard input.
+        area: The agent's area.
+        env: Its environment, as ``agent_environment`` returns it.
+        timeout: Seconds before it is killed.
+
+    A stream that passes its bound stops the command with ``OutputLimitError``.
 
     Returns:
         How the run ended, its output decoded.
     """
+    launched = AGENT_LAUNCHER(argv, area)
     code, stdout, stderr = run_bounded(
-        AGENT_LAUNCHER(shlex.split(command), area),
-        prompt.encode(),
-        agent_environment(env, area),
-        timeout,
-        (MAX_AGENT_OUTPUT, MAX_AGENT_STDERR),
-        cwd=area.work,
+        launched, prompt.encode(), env, timeout, (MAX_AGENT_OUTPUT, MAX_AGENT_STDERR), cwd=area.work
     )
     return AgentRun(code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
 
 
-def agent_sandbox_problem() -> str:
-    """Return why the agent sandbox cannot start here, or an empty string when it can.
+def run_agent(
+    command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int, names: Collection[str] = ()
+) -> AgentRun:
+    """Run the agent command in its sandbox (``launch_agent``) with the environment ``agent_environment`` keeps.
 
-    A trivial command is run through ``AGENT_LAUNCHER`` before anything is created on GitHub, so a host without a
-    working sandbox stops the run instead of running the agent with the harness's own reach.
+    Returns:
+        How the run ended.
     """
+    return launch_agent(shlex.split(command), prompt, area, agent_environment(env, area, names), timeout)
+
+
+def host_service_sockets() -> list[Path]:
+    """Return the host service sockets that the agent must not see: ``HOST_SERVICE_SOCKETS`` and ``DOCKER_HOST``'s.
+
+    Returns:
+        The paths.
+    """
+    docker = os.environ.get("DOCKER_HOST", "")
+    return [*HOST_SERVICE_SOCKETS, *([Path(docker.removeprefix("unix://"))] if docker.startswith("unix://") else [])]
+
+
+def agent_sandbox_problem(command: str = "true", shared: Sequence[str] = ()) -> str:
+    """Return why the agent sandbox cannot run the agent here as intended, or an empty string when it can.
+
+    ``AGENT_PREFLIGHT`` is run through ``AGENT_LAUNCHER``, with the area and environment a scenario's agent gets,
+    before anything is created on GitHub. The run stops when the sandbox cannot start, when the agent's program is
+    not found in it, when the operator's home shows anything but the way to a directory that the sandbox mounts
+    (``--agent-bind`` of the home itself, or of a directory above it, shows all of it), or when a host service socket
+    (``host_service_sockets``) is visible.
+
+    Args:
+        command: The agent command; its program is looked up in the sandbox.
+        shared: The ``--agent-bind`` directories.
+    """
+    home = Path(os.environ.get("HOME") or Path("~").expanduser()).resolve()
     with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-agent-sandbox-") as tmp:
         scratch = Path(tmp)
         (scratch / "agent").mkdir()
-        area = agent_area(scratch, scratch, None)
+        area = agent_area(scratch, scratch, None, shared)
+        program = (shlex.split(command) or [""])[0]
+        argv = ["/bin/sh", "-c", AGENT_PREFLIGHT, "sh", program, str(home), *map(str, host_service_sockets())]
         try:
-            proc = run_agent(f"{shlex.quote(sys.executable)} -c pass", "", area, {"PATH": os.defpath}, 60)
+            proc = launch_agent(argv, "", area, agent_environment(dict(os.environ), area), 60)
         except OSError as exc:
             return f"the agent runs in the bubblewrap sandbox (bwrap), which cannot start: {exc}"
     if proc.returncode != 0:
         detail = proc.stderr.strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
         return f"the agent needs a working bubblewrap sandbox (bwrap): {detail[0]}"
-    return ""
+    ways_in = {path.relative_to(home).parts[0] for path in area.mounts() if path.is_relative_to(home) and path != home}
+    problems: list[str] = []
+    for kind, _, value in (line.partition(" ") for line in proc.stdout.splitlines()):
+        if kind == "missing":
+            system = ", ".join(AGENT_SYSTEM_DIRS)
+            problems.append(
+                f"the agent command {program!r} is not found in the agent sandbox, which has {system} of the host; "
+                "install it there or share its installation with --agent-bind"
+            )
+        elif kind == "home" and value not in ways_in:
+            problems.append(f"the agent sandbox shows {home / value} of the operator's home; check --agent-bind")
+        elif kind == "visible":
+            problems.append(f"the agent sandbox shows the host service {value}; check --agent-bind")
+    return "; ".join(problems)
 
 
 def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, list[JsonValue] | None, str]:
@@ -1175,7 +1309,7 @@ def _execute(
     prompt = render_prompt(scenario, ctx)
     write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
 
-    area = agent_area(tmp, out_root, args.agent_home)
+    area = agent_area(tmp, out_root, args.agent_home, args.agent_bind)
     run_process(
         ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(area.work)],
         env=target.github.env(),
@@ -1183,7 +1317,7 @@ def _execute(
     )
     log(f"[{scenario['id']}] running agent in {target.repo}")
     started = time.monotonic()
-    proc = run_agent(args.agent_cmd, prompt, area, target.github.env(), args.agent_timeout)
+    proc = run_agent(args.agent_cmd, prompt, area, target.github.env(), args.agent_timeout, args.agent_env)
     report["agent_seconds"] = round(time.monotonic() - started)
     report["agent_exit"] = proc.returncode
     failures: list[str] = report["failures"]
@@ -1498,13 +1632,13 @@ def _actions_repository_id(host: str) -> int | None:
     return None
 
 
-def _sandboxes_problem(scenarios: list[JsonObject]) -> str:
+def _sandboxes_problem(scenarios: list[JsonObject], args: argparse.Namespace) -> str:
     """Return why the agent sandbox, or the grader sandbox that the scenarios' head checks need, cannot run here.
 
     Returns:
         The problem, or an empty string when every sandbox the run needs works.
     """
-    if problem := agent_sandbox_problem():
+    if problem := agent_sandbox_problem(args.agent_cmd, args.agent_bind):
         return problem
     return sandbox_problem() if any(scenario["expect"].get("head_checks") for scenario in scenarios) else ""
 
@@ -1531,7 +1665,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
         return 2
-    if problem := _sandboxes_problem(scenarios):
+    if problem := _sandboxes_problem(scenarios, args):
         log(problem)
         return 2
     withheld = _credential_values(args)
@@ -1579,6 +1713,22 @@ def main(argv: list[str] | None = None) -> int:
                 "--agent-home",
                 help="directory copied per scenario to be the sandboxed agent's HOME (for example one holding "
                 "the agent's installed skills); default: an empty home",
+            )
+            p.add_argument(
+                "--agent-bind",
+                action="append",
+                default=[],
+                metavar="DIR",
+                help="host directory the sandboxed agent may read (repeatable), such as the installation of its "
+                "program when that is outside /usr and /opt; never the home or a directory above it",
+            )
+            p.add_argument(
+                "--agent-env",
+                action="append",
+                default=[],
+                metavar="NAME",
+                help="environment variable passed to the agent (repeatable), such as its own credential; the "
+                "agent otherwise gets only PATH, locale, proxy, CA, and GH_TOKEN (the author token)",
             )
             p.add_argument("--author-token-env", default="E2E_GH_TOKEN")
             p.add_argument("--reviewer-token-env", default="E2E_REVIEWER_TOKEN")

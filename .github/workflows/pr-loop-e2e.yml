@@ -97,9 +97,15 @@ jobs:
           if [[ "${KEEP}" == 'true' ]]; then
             args+=(--keep)
           fi
+          # The agent sandbox shows only the system directories of the host; share where npm installed the agent and
+          # where node is (both usually under /usr/local), and pass the agent's own credential by name.
+          node_prefix="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
           python3 eval/harness/e2e.py run \
             --agent-cmd "${AGENT_CMD}" \
             --agent-home "${RUNNER_TEMP}/agent-home" \
+            --agent-bind "$(npm prefix -g)" \
+            --agent-bind "${node_prefix}" \
+            --agent-env CLAUDE_CODE_OAUTH_TOKEN \
             --out "${RUNNER_TEMP}/e2e-results" \
             "${args[@]}" | tee -a "${GITHUB_STEP_SUMMARY}"
       - name: Upload prompts and redacted reports

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
 import shlex
+import socket
 import sys
 import time
 from pathlib import Path
@@ -520,18 +522,30 @@ class TestAgentSandbox:
         (tmp_path / "scratch" / "agent").mkdir(parents=True)
         return e2e.agent_area(tmp_path / "scratch", tmp_path / "out", None)
 
-    def test_only_the_clone_its_home_and_its_temporary_directory_are_writable(
+    def test_only_system_directories_and_shared_ones_are_readable_and_only_the_area_is_writable(
         self, tmp_path: Path, area: e2e.AgentArea
     ) -> None:
-        """The root is read-only; the reports, runner files, and fixture repository are covered by empty mounts."""
+        """The host's root is not mounted: system directories and shared ones are read-only, the area is writable."""
+        shared = tmp_path / "tool"
+        shared.mkdir()
+        area = dataclasses.replace(area, shared=(shared,))
         argv = e2e.agent_launcher(["agent", "--flag"], area)
         options, command = argv[: argv.index("--")], argv[argv.index("--") + 1 :]
         assert command == ["agent", "--flag"]
         assert {"--unshare-all", "--share-net", "--die-with-parent", "--new-session"} <= set(options)
-        mounts = [(arg, *options[i + 1 : i + 3]) for i, arg in enumerate(options) if arg.endswith("bind")]
+        mounts = [(arg, *options[i + 1 : i + 3]) for i, arg in enumerate(options) if arg.endswith(("bind", "bind-try"))]
         scratch = (tmp_path / "scratch").resolve()
         writable = [str(scratch / name) for name in ("agent", "agent-home", "agent-tmp")]
-        assert mounts == [("--ro-bind", "/", "/"), *(("--bind", path, path) for path in writable)]
+        linked = [os.path.realpath(name) for name in e2e.AGENT_LINKED_FILES if os.path.realpath(name) != name]
+        assert mounts == [
+            *(("--ro-bind-try", directory, directory) for directory in e2e.AGENT_SYSTEM_DIRS),
+            *(("--ro-bind-try", real, real) for real in linked),
+            ("--ro-bind", str(shared), str(shared)),
+            *(("--bind", path, path) for path in writable),
+        ]
+        sources = {source for _, source, _ in mounts}
+        assert "/" not in sources
+        assert not any(Path(source).is_relative_to(Path.home()) for source in sources - {*writable, str(shared)})
         hidden = [options[i + 1] for i, arg in enumerate(options) if arg == "--tmpfs"]
         runner = (tmp_path / "runner").resolve()
         assert {
@@ -540,10 +554,27 @@ class TestAgentSandbox:
             str(runner),
             str(runner / "_runner_file_commands"),
         } <= (set(hidden))
-        assert str(e2e.HARNESS_ROOT) not in hidden
         assert options.index("--tmpfs") > options.index("--ro-bind")
         assert max(i for i, arg in enumerate(options) if arg == "--tmpfs") < options.index("--bind")
         assert options[options.index("--chdir") + 1] == writable[0]
+
+    def test_a_linked_system_file_is_mounted_at_its_real_location(
+        self, tmp_path: Path, area: e2e.AgentArea, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name such as ``/etc/resolv.conf`` that points into ``/run`` brings only its target, not ``/run``."""
+        target = tmp_path / "run" / "stub-resolv.conf"
+        target.parent.mkdir()
+        target.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        (tmp_path / "resolv.conf").symlink_to(target)
+        plain = tmp_path / "hosts"
+        plain.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+        monkeypatch.setattr(e2e, "AGENT_LINKED_FILES", (str(tmp_path / "resolv.conf"), str(plain)))
+        options = e2e.agent_launcher(["agent"], area)
+        assert ["--ro-bind-try", str(target.resolve()), str(target.resolve())] == options[
+            options.index(str(target.resolve())) - 1 : options.index(str(target.resolve())) + 2
+        ]
+        assert str(plain) not in options
+        assert str(target.parent.resolve()) not in options
 
     def test_hidden_directories_are_existing_real_directories_parents_first_never_the_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -562,17 +593,27 @@ class TestAgentSandbox:
         assert hidden == (tmp_path.resolve(), (tmp_path / "scratch").resolve())
 
     def test_the_agent_gets_its_own_home_and_temporary_directory_and_no_control_file(self, area: e2e.AgentArea) -> None:
-        """Variables that name a hidden directory or a session service are dropped; the rest is kept."""
+        """Only the listed variables and the names given are kept; one that names a hidden directory never is."""
         given = {
             "PATH": "/usr/bin",
+            "LC_ALL": "C.UTF-8",
+            "HTTPS_PROXY": "http://proxy:3128",
             "GH_TOKEN": "t",
             "HOME": "/root",
             "TMPDIR": "/var/scratch",
+            "AGENT_CREDENTIAL": "c",
+            "AWS_SECRET_ACCESS_KEY": "aws",
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+            "SSH_AUTH_SOCK": "/run/user/1000/ssh-agent.sock",
+            "XDG_CONFIG_HOME": "/root/.config",
             **dict.fromkeys(e2e.AGENT_DROPPED_VARS, "x"),
         }
-        assert e2e.agent_environment(given, area) == {
+        assert e2e.agent_environment(given, area, ["AGENT_CREDENTIAL", "GITHUB_ENV", "MISSING"]) == {
             "PATH": "/usr/bin",
+            "LC_ALL": "C.UTF-8",
+            "HTTPS_PROXY": "http://proxy:3128",
             "GH_TOKEN": "t",
+            "AGENT_CREDENTIAL": "c",
             "HOME": str(area.home),
             "TMPDIR": str(area.tmp),
         }
@@ -612,6 +653,61 @@ class TestAgentSandbox:
 
         monkeypatch.setattr(e2e, "AGENT_LAUNCHER", launcher)
         assert message in e2e.agent_sandbox_problem()
+
+
+@pytest.mark.usefixtures("agent_without_sandbox")
+class TestAgentPreflight:
+    """What the preflight finds in the agent sandbox, checked here without one (the launcher runs it on the host).
+
+    ``agent_without_sandbox`` makes the host look like a sandbox would: an empty home, no service socket, and the
+    ``agent-stub`` program; each test then adds what a sandbox must not show.
+    """
+
+    def test_a_sandbox_that_shows_nothing_it_must_not_passes(self) -> None:
+        """The agent's program is found, the home is absent, and no service socket is there."""
+        assert not e2e.agent_sandbox_problem("agent-stub --flag")
+
+    def test_an_agent_program_that_the_sandbox_cannot_find_is_reported(self) -> None:
+        """A program installed only where the sandbox does not reach (the home, say) stops the run."""
+        problem = e2e.agent_sandbox_problem("no-such-agent-program -p")
+        assert problem.startswith("the agent command 'no-such-agent-program' is not found in the agent sandbox")
+        assert "--agent-bind" in problem
+
+    def test_the_operators_home_is_reported_unless_it_only_leads_to_a_shared_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A shared directory inside the home brings its parent's name; any other entry of the home is a leak."""
+        home = tmp_path / "home"
+        (home / ".nvm" / "bin").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        assert not e2e.agent_sandbox_problem("agent-stub", [str(home / ".nvm" / "bin")])
+        (home / ".ssh").mkdir()
+        (home / ".ssh" / "id_ed25519").write_text("pseudo key\n", encoding="utf-8")
+        assert e2e.agent_sandbox_problem("agent-stub", [str(home / ".nvm" / "bin")]) == (
+            f"the agent sandbox shows {home.resolve() / '.ssh'} of the operator's home; check --agent-bind"
+        )
+
+    def test_a_host_service_socket_in_the_sandbox_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Docker socket (the listed paths or ``DOCKER_HOST``'s) would let the agent act outside its sandbox.
+
+        Any entry at a socket's path counts, so plain files stand in for the sockets here; the real-sandbox test
+        (``TestRealSandbox``) uses a listening socket.
+        """
+        listed, named = tmp_path / "docker.sock", tmp_path / "rootless" / "docker.sock"
+        named.parent.mkdir()
+        listed.touch()
+        (tmp_path / "dangling.sock").symlink_to(tmp_path / "gone")
+        named.touch()
+        monkeypatch.setattr(e2e, "HOST_SERVICE_SOCKETS", (listed, tmp_path / "absent.sock", tmp_path / "dangling.sock"))
+        monkeypatch.setenv("DOCKER_HOST", f"unix://{named}")
+        assert e2e.agent_sandbox_problem("agent-stub") == "; ".join(
+            f"the agent sandbox shows the host service {path}; check --agent-bind"
+            for path in (listed, tmp_path / "dangling.sock", named)
+        )
+        monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+        assert e2e.host_service_sockets() == [listed, tmp_path / "absent.sock", tmp_path / "dangling.sock"]
 
 
 AGENT_ESCAPES = """\
@@ -675,6 +771,49 @@ print(json.dumps({
     "other_processes": other_processes(),
 }))
 """
+
+
+AGENT_LOOKS = """\
+import json
+import os
+import socket
+import sys
+
+home, sock, harness = sys.argv[1:4]
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return "read " + handle.read()
+    except OSError:
+        return "blocked"
+
+
+def connect(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(path)
+        return "connected"
+    except OSError:
+        return "blocked"
+
+
+print(json.dumps({
+    "operator_home": os.path.exists(home),
+    "credentials": read(os.path.join(home, ".config", "gh", "hosts.yml")),
+    "socket": connect(sock),
+    "docker": [path for path in ("/var/run/docker.sock", "/run/docker.sock") if os.path.lexists(path)],
+    "harness": os.path.exists(harness),
+    "run": sorted(os.path.join(root, name) for root, _, names in os.walk("/run") for name in names),
+    "home_env": os.environ["HOME"],
+    "variables": sorted(os.environ),
+}))
+"""
+# The interpreter that the agent-sandbox tests run their scripts with: its real file, from its installation, which they
+# share with the sandbox (it can lie in the operator's home, as uv's interpreters do).
+PYTHON_PREFIX = Path(sys.base_prefix).resolve()
+PYTHON = [str(Path(sys.executable).resolve()), "-I", "-S"]
 
 
 @pytest.mark.usefixtures("bwrap_sandbox")
@@ -745,11 +884,11 @@ class TestRealSandbox:
         monkeypatch.setenv("RUNNER_TEMP", str(runner))
         monkeypatch.setenv("GITHUB_ENV", str(control))
         monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(runner / "_runner_file_commands" / "step_summary"))
-        area = e2e.agent_area(scratch, out, None)
+        area = e2e.agent_area(scratch, out, None, [str(PYTHON_PREFIX)])
         script = area.work / "agent_escapes.py"  # in the clone: the system's temporary directory is hidden too
         script.write_text(AGENT_ESCAPES, encoding="utf-8")
         paths = [e2e.PROBE, e2e.HARNESS_ROOT, out, control, scratch / "fixture"]
-        command = " ".join(shlex.quote(str(arg)) for arg in [sys.executable, script, *paths])
+        command = shlex.join(map(str, [*PYTHON, script, *paths]))
         assert e2e.AGENT_LAUNCHER is e2e.agent_launcher
         proc = e2e.run_agent(command, "prompt", area, dict(os.environ), 60)
         assert proc.returncode == 0, proc.stderr
@@ -774,3 +913,59 @@ class TestRealSandbox:
         assert not (e2e.HARNESS_ROOT / "agent-was-here").exists()
         for directory in (area.work, area.home, area.tmp):
             assert (directory / "agent-was-here").read_text(encoding="utf-8") == "agent\n"
+
+    def test_the_agent_sees_neither_the_operators_home_nor_host_service_sockets_nor_other_variables(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pseudo credentials in the operator's home, a listening service socket, and unlisted variables stay unseen.
+
+        Nothing is hidden by an empty mount here (``hidden`` is empty, so the system's temporary directory that holds
+        them is not covered either): they are absent only because the agent's root holds nothing but the system
+        directories and what is shared with it.
+        """
+        home, services, scratch = tmp_path / "operator-home", tmp_path / "services", tmp_path / "scratch"
+        (home / ".config" / "gh").mkdir(parents=True)
+        (home / ".config" / "gh" / "hosts.yml").write_text("oauth_token: gho_pseudo\n", encoding="utf-8")
+        services.mkdir()
+        for name in ("agent", "agent-home", "agent-tmp"):
+            (scratch / name).mkdir(parents=True)
+        area = e2e.AgentArea(
+            work=scratch / "agent",
+            home=scratch / "agent-home",
+            tmp=scratch / "agent-tmp",
+            hidden=(),
+            shared=(PYTHON_PREFIX,),
+        )
+        script = area.work / "agent_looks.py"
+        script.write_text(AGENT_LOOKS, encoding="utf-8")
+        monkeypatch.setenv("HOME", str(home))
+        sock = services / "docker.sock"
+        env = {
+            **os.environ,
+            "SERVICE_TOKEN": "pseudo-secret",
+            "DOCKER_HOST": f"unix://{sock}",
+            "XDG_CONFIG_HOME": str(home),
+        }
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(sock))
+            server.listen()
+            assert e2e.AGENT_LAUNCHER is e2e.agent_launcher
+            command = shlex.join(map(str, [*PYTHON, script, home, sock, e2e.HARNESS_ROOT]))
+            proc = e2e.run_agent(command, "prompt", area, env, 60, ["MISSING_NAME"])
+        assert proc.returncode == 0, proc.stderr
+        seen = json.loads(proc.stdout)
+        linked = {os.path.realpath(name) for name in e2e.AGENT_LINKED_FILES}
+        assert seen.pop("run") <= {path for path in linked if path.startswith("/run/")}
+        assert seen.pop("home_env") == str(area.home)
+        variables = set(seen.pop("variables"))
+        assert not {"SERVICE_TOKEN", "DOCKER_HOST", "XDG_CONFIG_HOME"} & variables
+        assert variables <= {*e2e.AGENT_ENV_NAMES, "HOME", "TMPDIR", "PWD"} | {
+            v for v in variables if v.startswith("LC_")
+        }
+        assert seen == {
+            "operator_home": False,
+            "credentials": "blocked",
+            "socket": "blocked",
+            "docker": [],
+            "harness": False,
+        }
