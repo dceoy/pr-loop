@@ -285,7 +285,18 @@ def starts_block(rest: str) -> bool:
 # matched as rendered (without it), and the reason of a declaration is still
 # checked for the placeholder (declarations).
 HOLE_OPEN, HOLE_CLOSE = "\ue000", "\ue001"
-INPUT_MARKER_MAP = str.maketrans({HOLE_OPEN: "\ue002", HOLE_CLOSE: "\ue003"})
+
+
+def input_marker_map(text: str) -> dict[int, str]:
+    """Map input characters equal to a marker onto characters absent from text.
+
+    The replacements are the first supplementary private-use characters the
+    text does not contain, so no input character, whatever private-use code
+    point it is, can collide with a marker or with a replacement.
+    """
+    used = set(text)
+    free = (chr(c) for c in range(0xF0000, 0x10FFFE) if chr(c) not in used)
+    return {ord(m): next(free) for m in (HOLE_OPEN, HOLE_CLOSE) if m in used}
 HOLE_RE = re.compile(f"{HOLE_OPEN}([^{HOLE_CLOSE}]*){HOLE_CLOSE}")
 
 
@@ -1248,7 +1259,8 @@ def read_prose_lines(
     """
     # A body character that equals an internal marker is kept, as another
     # ordinary private-use character, so it cannot be read as a placeholder hole.
-    text = body.replace("\r\n", "\n").replace("\r", "\n").translate(INPUT_MARKER_MAP)
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.translate(input_marker_map(text))
     # The rendered lines, each with whether it may hold a declaration.
     lines: list[tuple[str, bool]] = []
     containers: list[Container] = []
@@ -2425,6 +2437,36 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'marker character inside the key does not fabricate a second declaration',
         'Model-Impact: updated -- a ↔ b\n\nModel-\ue000Impact: none -- typo\n',
         0,
+    ),
+    (
+        'reference label with U+E002 does not match a use label with U+E000',
+        '[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        1,
+    ),
+    (
+        'reference label with U+E002 does not match a use label with U+E000, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        0,
+    ),
+    (
+        'reference label with U+E003 does not match a use label with U+E001',
+        '[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n',
+        1,
+    ),
+    (
+        'reference label with U+E003 does not match a use label with U+E001, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n',
+        0,
+    ),
+    (
+        'reference label with U+E000 matches a use label with U+E000',
+        '[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        0,
+    ),
+    (
+        'reference label with U+E000 matches a use label with U+E000, U-prefixed',
+        'Model-Impact: updated -- step ↔ action\n\n[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        1,
     ),
     (
         'closing marker character inside the key is kept and breaks the declaration',
