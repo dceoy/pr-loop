@@ -55,6 +55,9 @@ from fnmatch import fnmatchcase
 from typing import NamedTuple
 from urllib.parse import quote
 
+# The link reference definitions of a body: normalized label -> (destination, title).
+LinkLabels = dict[str, tuple[str, str | None]]
+
 PROSE_PATTERNS = (
     "README.md",
     "skills/pr-loop/SKILL.md",
@@ -313,11 +316,12 @@ class RawHtml:
     and `code` counts the <pre> and <code> elements open in raw HTML.
     """
 
-    def __init__(self, labels: frozenset[str] | set[str] = frozenset()) -> None:
-        # The link reference labels defined in the body (normalized), which
-        # make "[label]" a link, and those found while reading it.
-        self.labels = labels
-        self.found_labels: set[str] = set()
+    def __init__(self, labels: LinkLabels | None = None) -> None:
+        # The link reference labels defined in the body (normalized) with their
+        # destination and title, which make "[label]" a link, and those found
+        # while reading it.
+        self.labels = labels if labels is not None else {}
+        self.found_labels: LinkLabels = {}
         self.mode = "data"
         self.quote = ""
         self.expect_value = False
@@ -603,10 +607,54 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
 ANGLE_AUTOLINK_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
 )
-BARE_AUTOLINK_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]+"
-    r"|(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
-)
+BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?:https?://|www\.)[^\s<]+")
+BARE_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+def bare_domain_valid(text: str, start: int, need_period: bool) -> bool:
+    """Whether the domain at text[start:] passes GFM's domain check.
+
+    As in cmark-gfm's check_domain: the characters after the first, up to
+    the second-to-last of the text, are read until one that is not a letter,
+    digit, "-", "_" or "."; an "_" in the last two labels read rejects the
+    domain, and a bare "www." form needs a period (the one of "www." counts).
+    """
+    size = len(text) - start
+    periods = under_last = under_prev = 0
+    # The first character is skipped; if it is not ASCII, its next UTF-8 byte stops the reading.
+    k = 1 if text[start].isascii() else size
+    while k < size - 1:
+        char = text[start + k]
+        if char == "_":
+            under_last += 1
+        elif char == ".":
+            under_prev, under_last = under_last, 0
+            periods += 1
+        elif not (char.isascii() and char.isalnum()) and char != "-":
+            break
+        k += 1
+    return not under_prev and not under_last and (periods > 0 or not need_period)
+
+
+def bare_autolink(text: str, i: int) -> int | None:
+    """Return the end of the GFM bare autolink (a URL or an email) at text[i], or None.
+
+    GitHub links an "http(s)://" URL whose domain starts with a letter, digit or non-ASCII character
+    digit and passes bare_domain_valid, and "www." followed by a valid domain;
+    otherwise the text stays text (and "https://." renders nothing of a link).
+    """
+    if found := BARE_EMAIL_RE.match(text, i):
+        return found.end()
+    found = BARE_URL_RE.match(text, i)
+    if not found:
+        return None
+    url = found.group()
+    if url.startswith("www."):
+        ok = bare_domain_valid(text, i, True)
+    else:
+        start = i + url.index("//") + 2
+        ok = start < len(text) and (not text[start].isascii() or text[start].isalnum()) and bare_domain_valid(text, start, False)
+    return found.end() if ok else None
 ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
 REFERENCE_BRACKET_RE = re.compile(r"\[((?:[^\\\[\]]|\\[\s\S]){0,999})\]")
 
@@ -635,7 +683,7 @@ def normalize_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
-def reference_link_end(text: str, label_start: int, close: int, labels: frozenset[str] | set[str]) -> int | None:
+def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabels) -> int | None:
     """Return the end of a reference link or image whose label is
     text[label_start:close] (the "]" at `close`): a full "[label]", collapsed
     "[]" or shortcut reference to a label defined in the body."""
@@ -646,7 +694,7 @@ def reference_link_end(text: str, label_start: int, close: int, labels: frozense
     return None
 
 
-def inline_chunks(text: str, labels: frozenset[str] | set[str]) -> list[Chunk]:
+def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
     """Render a paragraph's inline markdown to the characters and tags of its HTML.
 
     Only what decides where an attribute value or tag left open before the
@@ -703,7 +751,8 @@ def inline_chunks(text: str, labels: frozenset[str] | set[str]) -> list[Chunk]:
                     ref = REFERENCE_BRACKET_RE.match(text, i + 1) if text.startswith("[", i + 1) else None
                     name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:i]
                     if normalize_label(name) in labels and (ref or not text.startswith("(", i + 1)):
-                        formed = (ref.end() if ref else i + 1, "x", None)
+                        dest, title = labels[normalize_label(name)]
+                        formed = (ref.end() if ref else i + 1, dest, title)
             if formed is None:
                 put("]", i + 1)
                 i += 1
@@ -781,11 +830,11 @@ def inline_chunks(text: str, labels: frozenset[str] | set[str]) -> list[Chunk]:
                 put(run.group(), run.end())
             i = run.end()
         else:
-            if (bare := BARE_AUTOLINK_RE.match(text, i)) and char != "&":
-                put(f'<a href="{href(bare.group())}">', i)
-                chars(i, bare.end())
-                put("</a>", bare.end())
-                i = bare.end()
+            if (bare_end := bare_autolink(text, i)) is not None and char != "&":
+                put(f'<a href="{href(text[i:bare_end])}">', i)
+                chars(i, bare_end)
+                put("</a>", bare_end)
+                i = bare_end
             else:
                 put(escape_html(char), i + 1)
                 i += 1
@@ -821,16 +870,40 @@ def quoted_value_resume(text: str, raw: RawHtml) -> Chunk | None:
 INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+[ \t\n\v\f\r][^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
 
 
-def reference_definition_lines(lines: list[str]) -> tuple[int, set[str]]:
+def reference_definition_value(text: str, i: int) -> tuple[str, str | None]:
+    """Return the destination and the title (None if it has none) of the link
+    reference definition at text[i] (see reference_definition_end)."""
+    label = REFERENCE_LABEL_RE.match(text, i)
+    assert label is not None
+    space = REFERENCE_SPACE_RE.match(text, label.end())
+    assert space is not None
+    j = space.end()
+    k = link_destination_end(text, j)
+    assert k is not None
+    dest = text[j:k].strip("<>")
+    space = REFERENCE_SPACE_RE.match(text, k)
+    assert space is not None
+    title = REFERENCE_TITLE_RE.match(text, space.end()) if space.end() > k else None
+    if title:
+        rest = title.end()
+        while rest < len(text) and text[rest] in " \t":
+            rest += 1
+        if rest == len(text) or text[rest] == "\n":
+            return dest, title.group()[1:-1]
+    return dest, None
+
+
+def reference_definition_lines(lines: list[str]) -> tuple[int, LinkLabels]:
     """Return how many of a paragraph's first lines are link reference
     definitions, which render nothing, titles included, and their labels
-    (normalized)."""
+    (normalized) with their destinations and titles (the first definition
+    of a label wins)."""
     text = "\n".join(line.lstrip(" \t") for line in lines)
-    i, labels = 0, set()
+    i, labels = 0, {}
     while i < len(text) and (end := reference_definition_end(text, i)) is not None:
         label = REFERENCE_LABEL_RE.match(text, i)
         assert label is not None
-        labels.add(normalize_label(label.group(1)))
+        labels.setdefault(normalize_label(label.group(1)), reference_definition_value(text, i))
         i = end
     return (len(lines) if i >= len(text) else text.count("\n", 0, i)), labels
 
@@ -877,7 +950,8 @@ def paragraph_lines(
     """
     if not heading:
         count, labels = reference_definition_lines([line for line, _ in parts])
-        raw.found_labels |= labels
+        for name, value in labels.items():
+            raw.found_labels.setdefault(name, value)
         parts = parts[count:]
     if not parts:
         return None, []
@@ -1049,16 +1123,18 @@ def prose_lines(body: str) -> list[str]:
     """Return the body lines that are not HTML comments or code examples (see
     read_prose_lines), with the link reference labels defined anywhere in the
     body, which decide what a paragraph renders to, found by reading it again."""
-    labels: set[str] = set()
+    labels: LinkLabels = {}
     for _ in range(4):
         lines, found = read_prose_lines(body, labels)
         if found == labels:
             break
-        labels |= found
+        labels.update(found)
     return lines
 
 
-def read_prose_lines(body: str, labels: set[str]) -> tuple[list[str], set[str]]:
+def read_prose_lines(
+    body: str, labels: LinkLabels
+) -> tuple[list[str], LinkLabels]:
     """Return the body lines that are not HTML comments or code examples.
 
     Blockquotes and list items are tracked as CommonMark containers. A fence
@@ -1941,6 +2017,46 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'open single-quoted value closed by an apostrophe in a code span',
         "<div title='unfinished\n\n`it's`\nModel-Impact: none -- typo\n",
         0,
+    ),
+    (
+        'open value not closed by a bare URL without a domain',
+        '<div title="unfinished\n\nhttps://.\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value closed by a bare URL with a domain',
+        '<div title="unfinished\n\nhttps://a.b\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open value not closed by a bare URL whose domain has an underscore',
+        '<div title="unfinished\n\nhttps://a_b.c x\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value not closed by "www." alone',
+        '<div title="unfinished\n\nwww.\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        'open value closed by "www." and a domain',
+        '<div title="unfinished\n\nwww.a\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open single-quoted value closed by an apostrophe in a reference link title',
+        '[guide]: doc "it\'s fine"\n\n<div title=\'unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'open double-quoted value closed by a double quote in a reference link title',
+        "[guide]: doc 'say \"hi\"'\n\n<div title=\"unfinished\n\n[guide]\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        'open single-quoted value stays open over a reference link with a plain title',
+        "[guide]: doc \"fine\"\n\n<div title='unfinished\n\n[guide]\nModel-Impact: none -- typo\n",
+        1,
     ),
     (
         'pre closed by the end tag of its ancestor, declaration after it',
