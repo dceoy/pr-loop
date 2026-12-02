@@ -512,7 +512,8 @@ def reference_definition_end(text: str, i: int) -> int | None:
     space = REFERENCE_SPACE_RE.match(text, label.end())
     assert space is not None
     j = space.end()
-    # Only ASCII spaces and controls end it, not other Unicode spaces.
+    # Only a space, a tab or a line ending ends it (GitHub keeps controls such as
+    # U+007F, and Unicode spaces such as U+3000, in it).
     k = link_destination_end(text, j)
     if k is None or (k == j and not text.startswith("<", j)):
         return None
@@ -541,9 +542,9 @@ def link_whitespace_end(text: str, i: int) -> int:
 def link_destination_end(text: str, i: int) -> int | None:
     """Return the end of a link destination at text[i] (possibly empty), or None.
 
-    As in CommonMark: in "<>" (on one line), or a run without ASCII space or
-    control characters and with balanced parentheses. Other Unicode spaces
-    (such as U+3000) are part of the destination.
+    In "<>" (on one line), or a run without a space, tab or line ending and
+    with balanced parentheses. As GitHub renders it, control characters such
+    as U+007F and other Unicode spaces (such as U+3000) are part of it.
     """
     if text.startswith("<", i):
         angle = REFERENCE_ANGLE_DESTINATION_RE.match(text, i)
@@ -554,7 +555,7 @@ def link_destination_end(text: str, i: int) -> int | None:
         if char == "\\" and k + 1 < len(text) and text[k + 1] in ASCII_PUNCTUATION:
             k += 2
             continue
-        if ord(char) <= 0x20 or char == "\x7f":
+        if char in " \t\n":
             break
         if char == "(":
             depth += 1
@@ -1995,6 +1996,41 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'placeholder glued before a declaration in a reference title is not counted',
         'Model-Impact: updated -- a ↔ b\n\n[g]: d "t\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n"\n',
+        0,
+    ),
+    (
+        'declaration in a reference title after a path with DEL only',
+        '[guide]: docs/a\x7fb "notes\nModel-Impact: none -- typo\n"\n',
+        1,
+    ),
+    (
+        'valid beside a reference title after a path with DEL',
+        'Model-Impact: updated -- a ↔ b\n\n[guide]: docs/a\x7fb "notes\nModel-Impact: none -- typo\n"\n',
+        0,
+    ),
+    (
+        'valid after a reference with a path with DEL',
+        '[guide]: docs/a\x7fb\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        'declaration in an inline link title after a path with DEL only',
+        '[guide](docs/a\x7fb "notes\nModel-Impact: none -- typo\n")\n',
+        1,
+    ),
+    (
+        'valid beside an inline link title after a path with DEL',
+        'Model-Impact: updated -- a ↔ b\n\n[guide](docs/a\x7fb "notes\nModel-Impact: none -- typo\n")\n',
+        0,
+    ),
+    (
+        'declaration in a reference title after a path with a control character only',
+        '[guide]: docs/a\x01b "notes\nModel-Impact: none -- typo\n"\n',
+        1,
+    ),
+    (
+        'valid after a reference whose path ends at a tab',
+        '[guide]: docs/a\t"notes"\nModel-Impact: none -- typo\n',
         0,
     ),
 )
