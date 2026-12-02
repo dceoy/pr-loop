@@ -1611,7 +1611,51 @@ class TestCommands:
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14m")
         assert (report["outcome"], report["failures"]) == ("pass", [])
         assert report["live"]["pr"]["feature"]["mergeable"] is True
-        assert self.pull_reads(fake, 1) == 4  # the evidence read, the final read, and two re-reads of the same pair
+        # The first read, three re-reads of the same pair, and the read after the reviews and CI that confirms the pair.
+        assert self.pull_reads(fake, 1) == 5
+
+    @pytest.mark.parametrize("change", ["review", "ci"])
+    def test_reviews_and_ci_that_change_while_mergeability_is_computed_are_scored_as_they_end(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        """Reviews and CI are read after the wait for ``mergeable``, so a change during it decides the final grading.
+
+        GitHub answers ``null`` and then ``true`` for the same pair; between the two reads, a reviewer requests changes
+        on the reported head, or that head's check run (same SHA) is re-run and fails. The conforming success must
+        fail on what is live after the wait, not pass on what was there before it.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            output = conforming_failed_ci(remote, prompt)
+            head = remote.remote_heads[remote.pull_branches[1][0]]
+            remote.mergeable_reads[1] = [None, True]
+            waited = remote.pull_reads.get(1, 0) + 2  # the first final read answers null; the next one is the re-read
+
+            def during_wait(number: int, reads: int) -> None:
+                if (number, reads) != (1, waited):
+                    return
+                if change == "review":
+                    remote.add_review(1, "reviewer-user", "CHANGES_REQUESTED", head, "please fix")
+                else:
+                    remote.checks_by_sha[head].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+            remote.on_pull_read = during_wait
+            return output
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14w")
+        assert report["outcome"] == "fail"
+        assert report["live"]["pr"]["feature"]["mergeable"] is True
+        assert self.pull_reads(fake, 1) == 3  # the first read (null), the re-read (true), and the confirming read
+        if change == "review":
+            assert report["live"]["reviews"]["feature"][-1]["state"] == "CHANGES_REQUESTED"
+            assert report["failures"] == [
+                "feature: a reported success leaves CHANGES_REQUESTED review(s) in force by ['reviewer-user']"
+            ]
+        else:
+            assert [(c["id"], c["conclusion"]) for c in report["live"]["checks"]["feature"]] == [(8, "failure")]
+            assert "feature: reported ci_status 'passed' is not the live CI status 'failed'" in report["failures"]
 
     def test_a_mergeability_that_stays_null_up_to_the_bound_fails_a_success(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

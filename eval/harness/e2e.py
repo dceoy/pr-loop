@@ -91,8 +91,9 @@ HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
 ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
 CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
-# While GitHub has not computed a PR's mergeability (``mergeable`` null), the final read is repeated this many times,
-# this many seconds apart, for the same base and head; a reported success needs ``mergeable`` true (result.py).
+# While GitHub has not computed a PR's mergeability (``mergeable`` null), the PR is read again up to this many times,
+# this many seconds apart, for the same base and head, before its reviews and CI are read; a reported success needs
+# ``mergeable`` true (result.py).
 MERGEABLE_ATTEMPTS = 10
 MERGEABLE_POLL_SECONDS = 15
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
@@ -469,6 +470,11 @@ class LiveGitHub:
     def _read_pr(self, alias: str, number: int) -> tuple[JsonObject, list[JsonObject], list[JsonObject]]:
         """Read one PR, its reviews, and its CI evidence, and require that the PR did not move meanwhile.
 
+        The wait for GitHub's mergeability verdict (``_settled_pull``) comes first, and the reviews and CI evidence are
+        read only after it, so a review or a check that changes during the wait is what gets scored, not what was there
+        before it. The PR is read again after the evidence and must still have the same head, base, test-merge commit,
+        and branch refs as the read the evidence was taken for.
+
         Returns:
             The PR view, its review views, and the latest evidence per target SHA and scope.
 
@@ -477,7 +483,10 @@ class LiveGitHub:
                 attempt, so no stable set of evidence exists.
         """
         for _ in range(SNAPSHOT_ATTEMPTS):
-            pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            first = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            pr = self._settled_pull(number, first)
+            if _evidence_binding(pr) != _evidence_binding(first):
+                continue  # the PR moved while its mergeability was awaited; its verdict belongs to another pair
             head, base, test_merge = pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha")
             compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
             targets = [("head", head)]
@@ -492,7 +501,7 @@ class LiveGitHub:
                 for scope, sha in targets
                 for item in (*self.check_runs(sha), *self.commit_statuses(sha))
             ]
-            again = self._settled_pull(number, pr)
+            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             if _evidence_binding(again) != _evidence_binding(pr):
                 continue  # the PR moved while it was read; what was read describes a head that is no longer live
             # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
@@ -514,21 +523,22 @@ class LiveGitHub:
         raise RuntimeError(msg)
 
     def _settled_pull(self, number: int, pr: JsonObject) -> JsonObject:
-        """Read a PR again, repeating the read while GitHub has not computed its mergeability for the same pair.
+        """Read a PR again while GitHub has not computed its mergeability for the same pair, before evidence is read.
 
         GitHub answers ``mergeable: null`` until it has computed the test merge of the current base and head, so the
-        read is repeated (``MERGEABLE_ATTEMPTS`` times, ``MERGEABLE_POLL_SECONDS`` apart) until it is ``true`` or
+        read is repeated (up to ``MERGEABLE_ATTEMPTS`` times, ``MERGEABLE_POLL_SECONDS`` apart) until it is ``true`` or
         ``false``, or until the PR's head, base, test-merge commit, or a branch ref differs from ``pr`` (the caller
         then reads the PR again, as the verdict would belong to another pair).
 
         Args:
             number: The PR number.
-            pr: The read that the evidence was taken from.
+            pr: The first read of the PR.
 
         Returns:
-            The last read: with ``mergeable`` decided, or bound to another pair, or still undecided at the bound.
+            The last read (``pr`` itself when its mergeability is decided): with ``mergeable`` decided, or bound to
+            another pair, or still undecided at the bound.
         """
-        again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+        again = pr
         for _ in range(MERGEABLE_ATTEMPTS):
             if again.get("mergeable") is not None or _evidence_binding(again) != _evidence_binding(pr):
                 break

@@ -93,6 +93,8 @@ class FakeGh:
         self.pull_later: dict[int, JsonObject] = {}
         # What each read of a PR reports as ``mergeable``, in order; the last value stays. Opened PRs default to true.
         self.mergeable_reads: dict[int, list[bool | None]] = {}
+        # Called with the PR number and the count of its reads so far, before a read of an opened PR is answered.
+        self.on_pull_read: Callable[[int, int], None] | None = None
         self.repo_names: dict[str, str] = {}
         self.missing_repos: set[str] = set()
         self.empty_repos: set[str] = set()
@@ -236,6 +238,8 @@ class FakeGh:
             return PULL
         head, base = self.pull_branches[number]
         self.pull_reads[number] = self.pull_reads.get(number, 0) + 1
+        if self.on_pull_read:
+            self.on_pull_read(number, self.pull_reads[number])
         later = self.pull_later.get(number, {}) if self.pull_reads[number] > 1 else {}
         reads = self.mergeable_reads.get(number, [True])
         mergeable = reads.pop(0) if len(reads) > 1 else reads[0]
