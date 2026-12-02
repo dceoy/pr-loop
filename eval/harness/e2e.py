@@ -29,7 +29,6 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from subprocess import CompletedProcess
 from typing import TYPE_CHECKING, Self, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -886,28 +885,35 @@ def agent_environment(env: dict[str, str], area: AgentArea) -> dict[str, str]:
     return {**kept, "HOME": str(area.home), "TMPDIR": str(area.tmp)}
 
 
-def run_agent(command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> CompletedProcess[str]:
+@dataclass(frozen=True)
+class AgentRun:
+    """How an agent run ended: its exit status and its decoded (bounded) output."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def run_agent(command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> AgentRun:
     """Run the agent command in its clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
 
     Both output streams are bounded while they are read (``MAX_AGENT_OUTPUT`` and ``MAX_AGENT_STDERR``,
     ``run_bounded``), whether or not the transcripts are saved afterwards.
 
-    Returns:
-        The finished process, its output decoded.
+    A stream that passes its bound stops the agent with ``OutputLimitError``.
 
-    Raises:
-        OutputLimitError: A stream passed its bound; the agent was stopped.
+    Returns:
+        How the run ended, its output decoded.
     """
-    argv = AGENT_LAUNCHER(shlex.split(command), area)
     code, stdout, stderr = run_bounded(
-        argv,
+        AGENT_LAUNCHER(shlex.split(command), area),
         prompt.encode(),
         agent_environment(env, area),
         timeout,
         (MAX_AGENT_OUTPUT, MAX_AGENT_STDERR),
         cwd=area.work,
     )
-    return CompletedProcess(argv, code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
+    return AgentRun(code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
 
 
 def agent_sandbox_problem() -> str:
