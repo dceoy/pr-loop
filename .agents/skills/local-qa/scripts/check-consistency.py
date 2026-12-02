@@ -18,7 +18,6 @@ Exit status: 0 when consistent, 1 when any check fails.
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,11 +49,14 @@ NUMBER_WORDS = {
     "nine": 9,
     "ten": 10,
 }
+SKILL_PATH_DEPTH = 2  # skills/<skill>/<file>: the skill name is the second part
 NUM = r"([0-9]+|" + "|".join(NUMBER_WORDS) + r")"
 
 
 @dataclass(frozen=True)
 class Constant:
+    """A numeric constant restated in several documents."""
+
     name: str
     value: int
     pattern: str
@@ -171,21 +173,28 @@ RETURN_TOKEN_RE = re.compile(r"\b[Rr]eturns? (?:only )?`(?:STATUS: )?([a-z_]+(?:
 SKILL_NAME_RE = re.compile(r"`(" + "|".join(SKILLS) + r")`")
 SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
 CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
-TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.M | re.S)
+TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
 class Checker:
+    """Scans the docs under a repository root and collects every inconsistency."""
+
     def __init__(self, root: Path) -> None:
+        """Collect the document list for the repository at ``root``."""
         self.root = root
         self.errors: list[str] = []
-        self.docs = [README] + sorted(
-            str(p.relative_to(root))
-            for pattern in ("skills/*/SKILL.md", "skills/*/references/*.md")
-            for p in root.glob(pattern)
-        )
+        self.docs = [
+            README,
+            *sorted(
+                str(p.relative_to(root))
+                for pattern in ("skills/*/SKILL.md", "skills/*/references/*.md")
+                for p in root.glob(pattern)
+            ),
+        ]
         self._text: dict[str, str] = {}
 
     def text(self, path: str) -> str:
+        """Return a document's text without bold markers, recording an error when it is missing."""
         if path not in self._text:
             file = self.root / path
             if not file.is_file():
@@ -197,27 +206,32 @@ class Checker:
         return self._text[path]
 
     def fail(self, path: str, line: int, message: str) -> None:
+        """Record one problem at ``path`` (and ``line`` when non-zero)."""
         where = f"{path}:{line}" if line else path
         self.errors.append(f"{where}: {message}")
 
     @staticmethod
     def line_of(text: str, offset: int) -> int:
+        """Return the 1-based line number of a character offset."""
         return text.count("\n", 0, offset) + 1
 
     @staticmethod
     def line_text(text: str, offset: int) -> str:
+        """Return the full line containing a character offset."""
         start = text.rfind("\n", 0, offset) + 1
         end = text.find("\n", offset)
         return text[start : end if end != -1 else len(text)]
 
     @staticmethod
     def skill_of(path: str) -> str | None:
+        """Return the skill that owns a document path, or ``None`` outside ``skills/``."""
         parts = Path(path).parts
-        return parts[1] if len(parts) > 2 and parts[0] == "skills" else None
+        return parts[1] if len(parts) > SKILL_PATH_DEPTH and parts[0] == "skills" else None
 
     # Constants -------------------------------------------------------------
 
     def check_constants(self) -> None:
+        """Check every numeric constant against its canonical value and required documents."""
         for const in CONSTANTS:
             regex = re.compile(const.pattern)
             seen: set[str] = set()
@@ -237,8 +251,7 @@ class Checker:
                         self.fail(
                             path,
                             self.line_of(text, match.start()),
-                            f"{const.name} is {value} in {match.group(0)!r}; "
-                            f"canonical value is {const.value}",
+                            f"{const.name} is {value} in {match.group(0)!r}; canonical value is {const.value}",
                         )
             for path in const.required:
                 if path not in seen:
@@ -247,12 +260,13 @@ class Checker:
     # Result statuses -------------------------------------------------------
 
     def declared_statuses(self, skill: str) -> set[str]:
+        """Return the statuses a skill's Result section declares."""
         text = self.text(f"skills/{skill}/SKILL.md")
-        result = text.split("\n## Result\n", 1)
-        if len(result) != 2:
+        _, found, result = text.partition("\n## Result\n")
+        if not found:
             self.fail(f"skills/{skill}/SKILL.md", 0, "missing a '## Result' section")
             return set()
-        section = result[1].split("\n## ", 1)[0]
+        section = result.split("\n## ", 1)[0]
         values: set[str] = set()
         for regex in (STATUS_TOKEN_RE, RETURN_TOKEN_RE):
             for match in regex.finditer(section):
@@ -260,6 +274,7 @@ class Checker:
         return values
 
     def check_statuses(self) -> None:
+        """Check declared and quoted statuses against the canonical set of each skill."""
         for skill, canonical in STATUSES.items():
             declared = self.declared_statuses(skill)
             if declared != set(canonical):
@@ -306,16 +321,14 @@ class Checker:
         sep: str,
         values_re: str = r"`([a-z_]+)`",
     ) -> None:
+        """Check that every enumeration matched by ``pattern`` equals the canonical values."""
         text = self.text(path)
-        matches = list(re.finditer(pattern, text, re.M))
+        matches = list(re.finditer(pattern, text, re.MULTILINE))
         if not matches:
             self.fail(path, 0, f"missing the {label} enumeration")
         for match in matches:
             group = match.group(1)
-            if "`" in group:
-                values = re.findall(values_re, group)
-            else:
-                values = [v.strip() for v in group.split(sep)]
+            values = re.findall(values_re, group) if "`" in group else [v.strip() for v in group.split(sep)]
             if set(values) != set(canonical) or len(values) != len(canonical):
                 self.fail(
                     path,
@@ -324,6 +337,7 @@ class Checker:
                 )
 
     def check_enumerations(self) -> None:
+        """Check the CI status, remediation, outcome, and evidence enumerations."""
         self.expect_set(TRIAGE, r"^CI_STATUS: (.+)$", CI_STATUS, "CI_STATUS", "|")
         self.expect_set(TRIAGE_CI_EVIDENCE, r"Aggregate `([a-z >]+)`", CI_STATUS, "CI_STATUS aggregation", ">")
         self.expect_set(README, r"CI status \(([a-z/]+)\)", CI_STATUS, "CI status", "/")
@@ -350,6 +364,7 @@ class Checker:
     # Vocabulary ------------------------------------------------------------
 
     def check_vocabulary(self) -> None:
+        """Check that every snake_case term in code spans and text blocks is registered."""
         for path in self.docs:
             text = self.text(path)
             spans = [(m.start(1), m.group(1)) for m in CODE_SPAN_RE.finditer(text)]
@@ -372,7 +387,8 @@ class Checker:
     # Markers ---------------------------------------------------------------
 
     def check_markers(self) -> None:
-        for path in self.docs + [REVIEW_WORKFLOW]:
+        """Check that review markers are canonical and present where required."""
+        for path in [*self.docs, REVIEW_WORKFLOW]:
             text = self.text(path)
             for match in MARKER_RE.finditer(text):
                 if match.group(0) not in MARKERS:
@@ -387,6 +403,7 @@ class Checker:
                     self.fail(path, 0, f"missing review marker {marker!r}")
 
     def check_signatures(self) -> None:
+        """Check that signature templates are present and their Signature sections match."""
         for signature, paths in SIGNATURES.items():
             canonical: bytes | None = None
             canonical_path = ""
@@ -397,10 +414,13 @@ class Checker:
                 if not file.is_file():
                     continue
                 text = file.read_bytes()
-                sections = list(re.finditer(
-                    rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
-                    text, re.M | re.S,
-                ))
+                sections = list(
+                    re.finditer(
+                        rb"^## Signature[ \t]*(?:\r?\n|\Z).*?(?=^#{1,2}(?:[ \t]+|\r?$)|\Z)",
+                        text,
+                        re.MULTILINE | re.DOTALL,
+                    )
+                )
                 if len(sections) != 1:
                     self.fail(path, 0, f"expected exactly one Signature section; found {len(sections)}")
                     continue
@@ -411,6 +431,11 @@ class Checker:
                     self.fail(path, 0, f"Signature section differs from {canonical_path}")
 
     def run(self) -> int:
+        """Run every check and report the result.
+
+        Returns:
+            0 when consistent, 1 when any check failed.
+        """
         self.check_constants()
         self.check_statuses()
         self.check_enumerations()
@@ -418,22 +443,22 @@ class Checker:
         self.check_markers()
         self.check_signatures()
         for error in self.errors:
-            print(f"consistency: {error}", file=sys.stderr)
+            sys.stderr.write(f"consistency: {error}\n")
         if self.errors:
-            print(f"consistency: {len(self.errors)} problem(s) found", file=sys.stderr)
+            sys.stderr.write(f"consistency: {len(self.errors)} problem(s) found\n")
             return 1
-        print(f"consistency: OK ({len(self.docs) + 1} files checked)")
+        sys.stdout.write(f"consistency: OK ({len(self.docs) + 1} files checked)\n")
         return 0
 
 
 def main() -> int:
-    root = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    return Checker(Path(root)).run()
+    """Check the repository that contains this script.
+
+    Returns:
+        The exit status of the checks.
+    """
+    # .agents/skills/local-qa/scripts/check-consistency.py sits four levels below the repository root.
+    return Checker(Path(__file__).resolve().parents[4]).run()
 
 
 if __name__ == "__main__":

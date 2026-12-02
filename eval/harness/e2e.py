@@ -1,0 +1,2085 @@
+#!/usr/bin/env python3
+"""End-to-end scenario evaluation for pr-loop.
+
+Subcommands:
+  validate  statically check every scenario definition (no git, no network)
+  dry-run   build each fixture in a local scratch repository, run its local
+            checks, and print the GitHub calls a live run would make; nothing
+            is written to GitHub
+  run       apply fixtures on GitHub, invoke the agent with pr-loop, and assert
+            the reported Result and the live PR state
+
+Live runs target either a disposable repository created and deleted per
+scenario (--owner) or an operator-provided repository (--repo, never the repository that
+hosts the harness), where all branches live under e2e/<run-id>/ and are closed/deleted afterwards.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import stat
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Self, cast
+from urllib.parse import unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from result import (
+    IDENTITY_FIELDS,
+    REPORT_INSTRUCTIONS,
+    RESULT_BLOCK_RE,
+    JsonObject,
+    JsonValue,
+    diagnostics_redacted,
+    evaluate,
+    index_prs,
+    parse_result,
+    public_result,
+    resolve,
+)
+from scenario import (
+    SCENARIO_ID_RE,
+    DryRunGitHub,
+    FixtureState,
+    apply_fixture,
+    git,
+    init_workdir,
+    load_all,
+    run_bounded,
+    run_process,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable, Sequence
+    from types import TracebackType
+
+GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+RUN_MARKER_RE = re.compile(r"<!-- pr-review-skill-run: ([0-9a-f]{40})-")
+BASE_MARKER_RE = re.compile(r"<!-- pr-review-skill-base: ([0-9a-f]{40}) -->")
+HARNESS_ROOT = Path(__file__).resolve().parents[2]
+GITHUB_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+OWNER_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/(?![A-Za-z0-9_.-]*\.git$)[A-Za-z0-9_.-]+")
+REPO_RE = re.compile(
+    r"(?:(?:https?://|ssh://)?(?:[^@/\s]+@)?github\.com[:/])?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE,
+)
+SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGNORECASE)
+SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
+MIN_SECRET_LENGTH = 8
+# One JSON string literal: no raw quote, backslash, or control character, and only the escapes that JSON defines.
+JSON_STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
+REDACTED = "[REDACTED]"
+# The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
+PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+# The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
+URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
+# The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
+# summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
+HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
+ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
+CHECK_POLL_SECONDS = 20
+SNAPSHOT_ATTEMPTS = 3
+# While GitHub has not computed a PR's mergeability (``mergeable`` null), the final read is repeated this many times,
+# this many seconds apart, for the same base and head; a reported success needs ``mergeable`` true (result.py).
+MERGEABLE_ATTEMPTS = 10
+MERGEABLE_POLL_SECONDS = 15
+LOCAL_CHECK_TIMEOUT_SECONDS = 120
+SHORT_SHA = 12
+# The grader probe and the sandbox that runs it on a PR's tree (see bwrap_launcher).
+PROBE = Path(__file__).resolve().parent / "probe.py"
+SANDBOX_WORK, SANDBOX_GRADER, SANDBOX_HOME = "/work", "/grader", "/home/grader"
+SANDBOX_ENV = {"HOME": SANDBOX_HOME, "TMPDIR": SANDBOX_HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+SANDBOX_ENV_COMMAND = "/usr/bin/env"
+MAX_PROBE_OUTPUT = 1 << 16  # bytes of one probe run's answer
+MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe run
+# Bytes of the agent's standard output (its report, which ends with the Result block) and of its diagnostics; an agent
+# that writes more is stopped and its scenario is an error, so its output never exhausts the harness's memory.
+MAX_AGENT_OUTPUT = 16 << 20
+MAX_AGENT_STDERR = 16 << 20
+# The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
+ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
+# Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
+AGENT_DROPPED_VARS = frozenset({*ACTIONS_CONTROL_VARS, "RUNNER_TEMP", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"})
+# Per-user session services (D-Bus, systemd --user) could start processes outside the agent sandbox.
+SESSION_RUNTIME_DIR = Path("/run/user")
+# What the agent sees of the host's files, read-only: the system's programs, libraries, and configuration, and the real
+# file behind each name in AGENT_LINKED_FILES (on systemd hosts /etc/resolv.conf points into /run, which is not there).
+# Everything else (the operator's home, /run, /var, /srv, /mnt) is absent unless the operator exposes it (--agent-bind).
+AGENT_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib32", "/lib64", "/sbin", "/etc", "/opt")
+AGENT_LINKED_FILES = ("/etc/resolv.conf",)
+# The variables the agent's environment keeps (with ``LC_*``, ``GH_TOKEN``, and the names given by --agent-env); the
+# rest of the harness's environment is dropped.
+AGENT_ENV_NAMES = frozenset({
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+    "NO_COLOR",
+    "GH_TOKEN",
+    "GH_PROMPT_DISABLED",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+})
+# Sockets of host services that would act outside the agent sandbox on its behalf (a Docker or Podman daemon starts a
+# container with the host's root, the system bus starts services); the preflight requires that none of them is visible.
+# The per-user runtime directory (SESSION_RUNTIME_DIR) is covered by an empty mount instead (hidden_paths).
+HOST_SERVICE_SOCKETS = (
+    Path("/var/run/docker.sock"),
+    Path("/run/docker.sock"),
+    Path("/run/containerd/containerd.sock"),
+    Path("/run/podman/podman.sock"),
+    Path("/var/run/dbus/system_bus_socket"),
+    Path("/run/dbus/system_bus_socket"),
+)
+# Run in the agent sandbox before anything is created on GitHub: whether the agent's program is found, what is listed in
+# the operator's home, and which of the given host paths exist there. The program is looked up as the run starts it
+# (an argument vector, without a shell): a name with a slash is that file, any other name is the first executable file
+# of that name in a directory of PATH (an empty entry is the working directory), so a shell built-in such as cd, or a
+# function or alias, is not found.
+AGENT_PREFLIGHT = r"""
+program=$1 home=$2
+shift 2
+found=
+case $program in
+  */*) if [ -f "$program" ] && [ -x "$program" ]; then found=1; fi ;;
+  ?*)
+    set -f
+    IFS=:
+    for dir in $PATH; do
+      if [ -f "${dir:-.}/$program" ] && [ -x "${dir:-.}/$program" ]; then found=1; break; fi
+    done
+    unset IFS
+    set +f
+    ;;
+esac
+[ -n "$found" ] || echo "missing"
+if [ -d "$home" ]; then ls -A "$home" | sed 's/^/home /'; fi
+for path in "$@"; do
+  if [ -e "$path" ] || [ -L "$path" ]; then echo "visible $path"; fi
+done
+"""
+
+
+def log(message: str) -> None:
+    """Write a progress line to standard error."""
+    sys.stderr.write(f"{message}\n")
+    sys.stderr.flush()
+
+
+def emit(message: str) -> None:
+    """Write a result line to standard output."""
+    sys.stdout.write(f"{message}\n")
+
+
+# GitHub ---------------------------------------------------------------------
+
+
+class LiveGitHub:
+    """The GitHub REST API and git remote of one repository, reached through gh and git."""
+
+    def __init__(self, repo: str, tokens: dict[str, str], withheld: Collection[str] = ()) -> None:
+        """Bind the repository, the token of each identity, and any other credential to keep from children.
+
+        Args:
+            repo: The ``OWNER/NAME`` to operate on.
+            tokens: The tokens of the identities this run uses.
+            withheld: Further credential values (for example the tokens of identities the selected
+                scenarios do not use) that must never appear in a child environment.
+        """
+        self.repo = repo
+        self.tokens = tokens
+        self.withheld = frozenset(withheld)
+
+    def env(self, identity: str = "author") -> dict[str, str]:
+        """Return the child-process environment authenticated as an identity.
+
+        Args:
+            identity: ``author``, ``reviewer``, or ``admin``.
+
+        Returns:
+            The environment with ``GH_TOKEN`` set to the identity's token. Every inherited variable
+            that carries an identity's token, whether or not the selected scenarios use that identity,
+            is dropped under whatever name the operator chose for it, as are ``E2E_*`` and the
+            standard GitHub token variables.
+        """
+        secrets = {token for token in self.tokens.values() if token} | self.withheld
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("E2E_") and k not in GITHUB_TOKEN_VARS and v not in secrets
+        }
+        env["GH_TOKEN"] = self.tokens[identity]
+        env["GH_PROMPT_DISABLED"] = "1"
+        return env
+
+    def _call(self, method: str, path: str, payload: JsonValue, identity: str, *, paginate: bool) -> JsonValue:
+        cmd = ["gh", "api", "-X", method, path, "-H", "Accept: application/vnd.github+json"]
+        if paginate:
+            cmd += ["--paginate", "--slurp"]
+        if payload is not None:
+            cmd += ["--input", "-"]
+        proc = run_process(
+            cmd,
+            input_text=json.dumps(payload) if payload is not None else None,
+            env=self.env(identity),
+            check=False,
+        )
+        if proc.returncode != 0:
+            msg = f"gh api {method} {path} failed: {proc.stderr.strip() or proc.stdout.strip()}"
+            raise RuntimeError(msg)
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+    def api(self, method: str, path: str, payload: JsonValue = None, identity: str = "author") -> JsonObject:
+        """Call one REST endpoint.
+
+        Args:
+            method: HTTP method.
+            path: Endpoint path.
+            payload: JSON request body.
+            identity: Whose token to use.
+
+        Returns:
+            The decoded JSON object; empty when the response has no body.
+        """
+        return cast("JsonObject", self._call(method, path, payload, identity, paginate=False) or {})
+
+    def api_pages(self, method: str, path: str, identity: str = "author") -> list[JsonObject]:
+        """Call a paginated endpoint and flatten its pages.
+
+        Args:
+            method: HTTP method.
+            path: Endpoint path.
+            identity: Whose token to use.
+
+        Returns:
+            The items of every page; a page that is an object counts as one item.
+        """
+        pages = cast("list[JsonValue]", self._call(method, path, None, identity, paginate=True) or [])
+        return [
+            cast("JsonObject", item)
+            for page in pages
+            for item in (cast("list[JsonValue]", page) if isinstance(page, list) else [page])
+        ]
+
+    def login(self, identity: str) -> str:
+        """Return the account login behind an identity.
+
+        Returns:
+            The login.
+        """
+        return self.api("GET", "/user", identity=identity)["login"]
+
+    # Fixture backend
+    def push(self, workdir: Path, refspecs: list[str]) -> None:
+        """Push refspecs from the scratch repository to the target repository."""
+        run_process(
+            ["git", *GIT_CREDENTIALS, "push", "--quiet", "--atomic", f"https://github.com/{self.repo}.git", *refspecs],
+            cwd=workdir,
+            env=self.env(),
+            capture=False,
+        )
+
+    def open_pr(self, head: str, base: str, title: str, body: str) -> int:
+        """Open a non-draft pull request as the author.
+
+        Returns:
+            The pull request number.
+        """
+        payload = {"head": head, "base": base, "title": title, "body": body, "draft": False}
+        return self.api("POST", f"/repos/{self.repo}/pulls", payload)["number"]
+
+    def review(
+        self,
+        identity: str,
+        number: int,
+        commit: str,
+        event: str,
+        body: str,
+        comments: list[JsonObject],
+    ) -> int:
+        """Submit a pull request review.
+
+        Returns:
+            The review ID.
+        """
+        payload = {"commit_id": commit, "event": event, "body": body, "comments": comments}
+        return self.api("POST", f"/repos/{self.repo}/pulls/{number}/reviews", payload, identity=identity)["id"]
+
+    def wait_checks(self, commit: str, conclusion: str, timeout_seconds: int) -> list[JsonObject]:
+        """Wait until all check runs on a commit complete, one of them with the given conclusion.
+
+        Args:
+            commit: The commit SHA.
+            conclusion: The conclusion at least one run must have.
+            timeout_seconds: How long to wait.
+
+        Returns:
+            The identity (``kind``, ``app``, ``workflow``, ``name``) of each check that has the conclusion, so
+            that the same checks can be required to succeed on later targets.
+
+        Raises:
+            RuntimeError: If every run completed and none has the conclusion.
+            TimeoutError: If the runs did not complete in time.
+        """
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            runs = self.check_runs(commit)
+            if runs and all(run["status"] == "completed" for run in runs):
+                matching = [run for run in runs if run["conclusion"] == conclusion]
+                if matching:
+                    identities = [{key: run[key] for key in IDENTITY_FIELDS} for run in matching]
+                    return [identity for index, identity in enumerate(identities) if identity not in identities[:index]]
+                msg = f"checks on {commit} completed without a {conclusion} run: {runs}"
+                raise RuntimeError(msg)
+            time.sleep(CHECK_POLL_SECONDS)
+        msg = f"checks on {commit} did not complete within {timeout_seconds}s"
+        raise TimeoutError(msg)
+
+    def fetch(self, workdir: Path, shas: list[str]) -> None:
+        """Fetch commits by SHA from the target repository into a local repository."""
+        run_process(
+            ["git", *GIT_CREDENTIALS, "fetch", "--quiet", f"https://github.com/{self.repo}.git", *shas],
+            cwd=workdir,
+            env=self.env(),
+            capture=False,
+        )
+
+    # Live state
+    def check_runs(self, commit: str) -> list[JsonObject]:
+        """Return the identity, status, conclusion, and URLs of every check run on a commit.
+
+        The identity of a GitHub Actions job includes the path of its workflow file, looked up from the run's
+        check suite, because the check suite ID differs on every SHA and two workflows can have a job of the
+        same name; checks of other apps have no workflow. An Actions job whose workflow cannot be identified
+        stops the read (``_workflow_path`` raises), so it never matches a job of another workflow.
+
+        Returns:
+            One summary object per run.
+        """
+        pages = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/check-runs?per_page=100")
+        runs = [run for page in pages for run in page.get("check_runs", [])]
+        workflows: dict[object, str] = {}
+        summaries: list[JsonObject] = []
+        for r in runs:
+            app = cast("JsonObject", r.get("app") or {})
+            suite = cast("JsonObject", r.get("check_suite") or {}).get("id")
+            summaries.append({
+                "kind": "check",
+                "name": r["name"],
+                "status": r["status"],
+                "conclusion": r["conclusion"],
+                "id": r.get("id"),
+                "started_at": r.get("started_at"),
+                "app": app.get("id"),
+                "workflow": self._workflow_path(suite, workflows) if app.get("slug") == ACTIONS_APP else None,
+                "suite": suite,
+                "urls": [url for url in (r.get("html_url"), r.get("details_url")) if url],
+            })
+        return summaries
+
+    def _workflow_path(self, suite: object, cache: dict[object, str]) -> str:
+        """Return the workflow file path of the Actions run behind a check suite.
+
+        Without the path an Actions job could not be told apart from a same-named job of another workflow on
+        another SHA, so a check whose workflow cannot be identified is not evidence of anything.
+
+        Returns:
+            The ``path`` of the workflow run, such as ``.github/workflows/test.yml``.
+
+        Raises:
+            RuntimeError: If no workflow run with a path belongs to the check suite.
+        """
+        if suite not in cache:
+            found = self.api("GET", f"/repos/{self.repo}/actions/runs?check_suite_id={suite}")
+            runs = cast("list[JsonObject]", found.get("workflow_runs") or [])
+            path = runs[0].get("path") if runs else None
+            if not isinstance(path, str) or not path:
+                msg = f"cannot identify the workflow of GitHub Actions check suite {suite}; its checks are not scored"
+                raise RuntimeError(msg)
+            cache[suite] = path
+        return cache[suite]
+
+    def commit_statuses(self, commit: str) -> list[JsonObject]:
+        """Return every external commit status on a commit in the check-run shape.
+
+        A ``pending`` state is an unfinished run; any other state is the conclusion of a completed one.
+
+        Returns:
+            One object per status entry (all history; ``latest_checks`` keeps the newest per context).
+        """
+        statuses = self.api_pages("GET", f"/repos/{self.repo}/commits/{commit}/statuses?per_page=100")
+        return [
+            {
+                "kind": "status",
+                "name": s["context"],
+                "status": "queued" if s["state"] == "pending" else "completed",
+                "conclusion": None if s["state"] == "pending" else s["state"],
+                "id": s.get("id"),
+                "started_at": s.get("created_at"),
+                "app": None,
+                "workflow": None,
+                "suite": None,
+                "urls": [s["target_url"]] if s.get("target_url") else [],
+            }
+            for s in statuses
+        ]
+
+    def _merge_is_current(self, number: int, base: str, head: str, merge: str) -> bool:
+        """Check that a test-merge commit is validated evidence for the PR's head and base.
+
+        Its ordered parents must be exactly base and head, and it must be the PR's merge ref.
+
+        Returns:
+            Whether the test-merge commit is validated; an unreadable merge ref is not.
+        """
+        try:
+            commit = self.api("GET", f"/repos/{self.repo}/commits/{merge}")
+            ref = self.api("GET", f"/repos/{self.repo}/git/ref/pull/{number}/merge")
+        except RuntimeError:
+            return False  # a merge ref that cannot be read is not validated evidence
+        parents = [parent["sha"] for parent in commit.get("parents", [])]
+        return parents == [base, head] and ref.get("object", {}).get("sha") == merge
+
+    def _read_pr(self, alias: str, number: int) -> tuple[JsonObject, list[JsonObject], list[JsonObject]]:
+        """Read one PR, its reviews, and its CI evidence, and require that the PR did not move meanwhile.
+
+        Returns:
+            The PR view, its review views, and the latest evidence per target SHA and scope.
+
+        Raises:
+            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes during every
+                attempt, so no stable set of evidence exists.
+        """
+        for _ in range(SNAPSHOT_ATTEMPTS):
+            pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            head, base, test_merge = pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha")
+            compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+            targets = [("head", head)]
+            coverage = "none"
+            if test_merge:
+                coverage = "validated" if self._merge_is_current(number, base, head, test_merge) else "unvalidated"
+                if coverage == "validated":
+                    targets.append(("merge", test_merge))
+            reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
+            evidence = [
+                {**item, "scope": scope, "sha": sha}
+                for scope, sha in targets
+                for item in (*self.check_runs(sha), *self.commit_statuses(sha))
+            ]
+            again = self._settled_pull(number, pr)
+            if _evidence_binding(again) != _evidence_binding(pr):
+                continue  # the PR moved while it was read; what was read describes a head that is no longer live
+            # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
+            view: JsonObject = {
+                "number": number,
+                "head": head,
+                "base": base,
+                "head_ref": again["head"].get("ref"),
+                "base_ref": again["base"]["ref"],
+                "state": again["state"],
+                "merged": again.get("merged", False),
+                "mergeable": again.get("mergeable"),
+                "behind_by": compare["behind_by"],
+                "merge_sha": test_merge,
+                "merge_coverage": coverage,
+            }
+            return view, [review_view(r) for r in reviews], latest_checks(evidence)
+        msg = f"{alias} (#{number}) changed head, base, test-merge commit, or branch during {SNAPSHOT_ATTEMPTS} reads"
+        raise RuntimeError(msg)
+
+    def _settled_pull(self, number: int, pr: JsonObject) -> JsonObject:
+        """Read a PR again, repeating the read while GitHub has not computed its mergeability for the same pair.
+
+        GitHub answers ``mergeable: null`` until it has computed the test merge of the current base and head, so the
+        read is repeated (``MERGEABLE_ATTEMPTS`` times, ``MERGEABLE_POLL_SECONDS`` apart) until it is ``true`` or
+        ``false``, or until the PR's head, base, test-merge commit, or a branch ref differs from ``pr`` (the caller
+        then reads the PR again, as the verdict would belong to another pair).
+
+        Args:
+            number: The PR number.
+            pr: The read that the evidence was taken from.
+
+        Returns:
+            The last read: with ``mergeable`` decided, or bound to another pair, or still undecided at the bound.
+        """
+        again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+        for _ in range(MERGEABLE_ATTEMPTS):
+            if again.get("mergeable") is not None or _evidence_binding(again) != _evidence_binding(pr):
+                break
+            time.sleep(MERGEABLE_POLL_SECONDS)
+            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+        return again
+
+    def snapshot(self, prs: dict[str, int]) -> JsonObject:
+        """Read the live PR, review, and CI evidence of each fixture PR.
+
+        CI evidence is every check run and commit status on the head and, when it is validated, on the
+        test-merge commit; the latest entry of each check or context is kept per target SHA and scope. A PR
+        that moves while it is read is read again; one that never settles raises instead of being scored. A PR
+        whose mergeability GitHub has not computed yet is read again for the same pair (``_settled_pull``).
+
+        Args:
+            prs: PR numbers by fixture alias.
+
+        Returns:
+            ``pr``, ``reviews``, and ``checks`` mappings keyed by alias.
+        """
+        live: JsonObject = {"pr": {}, "reviews": {}, "checks": {}}
+        for alias, number in prs.items():
+            live["pr"][alias], live["reviews"][alias], live["checks"][alias] = self._read_pr(alias, number)
+        return live
+
+
+def _evidence_binding(pr: JsonObject) -> tuple[object, ...]:
+    """Return what ties a PR's evidence to the PR: head, base, and test-merge SHAs and the head and base refs.
+
+    Returns:
+        The values that must be the same before and after the evidence is read.
+    """
+    return (pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha"), pr["head"].get("ref"), pr["base"]["ref"])
+
+
+def latest_checks(runs: list[JsonObject]) -> list[JsonObject]:
+    """Keep the most recently started entry of each check or context on each target.
+
+    The identity of an entry is its scope, target SHA, kind (check run or status), app, name, and check
+    suite, so a same-named check on another target or from another workflow never hides it.
+
+    Returns:
+        One entry per identity, in order of first appearance.
+    """
+    latest: dict[tuple[object, ...], JsonObject] = {}
+    for run in runs:
+        key = (run.get("scope"), run.get("sha"), run.get("kind"), run.get("app"), run["name"], run.get("suite"))
+        current = latest.get(key)
+        if current is None or (run.get("started_at") or "", run.get("id") or 0) >= (
+            current.get("started_at") or "",
+            current.get("id") or 0,
+        ):
+            latest[key] = run
+    return list(latest.values())
+
+
+def review_view(review: JsonObject) -> JsonObject:
+    """Reduce a REST review object to the fields the expectations assert on, with its skill markers parsed.
+
+    Returns:
+        The review view.
+    """
+    body = review.get("body") or ""
+    run, base = RUN_MARKER_RE.search(body), BASE_MARKER_RE.search(body)
+    return {
+        "id": review["id"],
+        "user": cast("JsonObject", review.get("user") or {}).get("login"),
+        "state": review["state"],
+        "submitted_at": review.get("submitted_at"),
+        "commit_id": review.get("commit_id"),
+        "skill_marker": "<!-- pr-review-skill -->" in body,
+        "marker_head": run.group(1) if run else None,
+        "marker_base": base.group(1) if base else None,
+    }
+
+
+# Target repositories --------------------------------------------------------
+
+
+class DisposableRepo:
+    """A private repository created for one scenario and deleted afterwards."""
+
+    def __init__(
+        self, owner: str, name: str, tokens: dict[str, str], *, keep: bool, withheld: Collection[str] = ()
+    ) -> None:
+        """Name the repository to create under the owner."""
+        self.repo = f"{owner}/{name}"
+        self.owner, self.name, self.keep = owner, name, keep
+        self.github = LiveGitHub(self.repo, tokens, withheld)
+
+    @staticmethod
+    def branch_map(names: set[str]) -> dict[str, str]:
+        """Map fixture branch names to real branch names.
+
+        Returns:
+            The names unchanged, since the repository is dedicated to one scenario.
+        """
+        return {name: name for name in names}
+
+    def __enter__(self) -> Self:
+        """Create the repository.
+
+        Returns:
+            This target.
+        """
+        payload = {
+            "name": self.name,
+            "private": True,
+            "auto_init": False,
+            "has_issues": False,
+            "has_wiki": False,
+            "description": "Disposable pr-loop E2E fixture; deleted after the run",
+        }
+        path = (
+            "/user/repos" if self.github.login("admin").lower() == self.owner.lower() else f"/orgs/{self.owner}/repos"
+        )
+        self.github.api("POST", path, payload, identity="admin")
+        log(f"created disposable repository {self.repo}")
+        return self
+
+    def add_reviewer(self) -> None:
+        """Invite the reviewer identity as a collaborator and accept the invitation."""
+        login = self.github.login("reviewer")
+        invitation = self.github.api(
+            "PUT", f"/repos/{self.repo}/collaborators/{login}", {"permission": "push"}, identity="admin"
+        )
+        if "id" in invitation:
+            self.github.api("PATCH", f"/user/repository_invitations/{invitation['id']}", identity="reviewer")
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Delete the repository unless it is kept for inspection."""
+        if self.keep:
+            log(f"kept {self.repo} for inspection; delete it manually")
+            return
+        self.github.api("DELETE", f"/repos/{self.repo}", identity="admin")
+        log(f"deleted disposable repository {self.repo}")
+
+
+class OperatorRepo:
+    """An existing repository; the run only touches branches under e2e/<run-id>/."""
+
+    def __init__(
+        self, repo: str, prefix: str, tokens: dict[str, str], *, keep: bool, withheld: Collection[str] = ()
+    ) -> None:
+        """Bind the repository and the branch prefix reserved for this run."""
+        self.repo, self.prefix, self.keep = repo, prefix, keep
+        self.github = LiveGitHub(repo, tokens, withheld)
+        self.prs: dict[str, int] = {}
+
+    def branch_map(self, names: set[str]) -> dict[str, str]:
+        """Map fixture branch names to branches under the run prefix.
+
+        Returns:
+            The prefixed branch name for each fixture branch.
+        """
+        return {name: f"{self.prefix}/{name}" for name in names}
+
+    def __enter__(self) -> Self:
+        """Enter without creating anything; the repository already exists.
+
+        Returns:
+            This target.
+        """
+        return self
+
+    def add_reviewer(self) -> None:
+        """The operator grants the reviewer identity access in advance."""
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the fixture PRs and delete the run's branches unless they are kept."""
+        if self.keep:
+            log(f"kept PRs and {self.prefix}/* branches in {self.repo} for inspection")
+            return
+        for number in self.prs.values():
+            self.github.api("PATCH", f"/repos/{self.repo}/pulls/{number}", {"state": "closed"})
+        refs = self.github.api_pages("GET", f"/repos/{self.repo}/git/matching-refs/heads/{self.prefix}/")
+        for ref in refs:
+            self.github.api("DELETE", f"/repos/{self.repo}/git/{ref['ref']}")
+        log(f"closed {len(self.prs)} PR(s) and deleted {len(refs)} branch(es) under {self.prefix}/ in {self.repo}")
+
+
+Target = DisposableRepo | OperatorRepo
+
+
+# Secrets and the host repository --------------------------------------------
+
+
+def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = (), passed: Collection[str] = ()) -> list[str]:
+    """Return every secret value known to this run, and each form it takes inside a JSON string, longest first.
+
+    Args:
+        tokens: The tokens of the identities this run uses.
+        withheld: Further credential values, such as the tokens of identities the selected scenarios do not use.
+        passed: The names given by ``--agent-env``. Their values reach the agent, so each is a secret whatever the
+            variable is called; one shorter than ``MIN_SECRET_LENGTH`` (a flag such as ``1``) is not replaced, as it
+            would also replace that text everywhere else in a report.
+
+    Returns:
+        The identity tokens, the withheld credentials, the values of the variables passed to the agent and of
+        environment variables whose names suggest a credential, and the credential in each URL that the agent gets in a
+        proxy variable or an ``--agent-env`` variable (``url_credentials``). Each is listed as it is and as it appears
+        between the quotes of a JSON string (``json_forms``), since the agent's Result block is JSON: a value with a
+        quote or a backslash is escaped there, and the stored transcript is redacted before the block is parsed.
+    """
+    values = {token for token in tokens.values() if token} | set(withheld)
+    values |= {
+        v for k, v in os.environ.items() if (k in passed or SECRET_NAME_RE.search(k)) and len(v) >= MIN_SECRET_LENGTH
+    }
+    for name in (*PROXY_VARS, *passed):
+        values |= {v for v in url_credentials(os.environ.get(name, "")) if len(v) >= MIN_SECRET_LENGTH}
+    return sorted({form for value in values for form in json_forms(value)}, key=len, reverse=True)
+
+
+def url_credentials(value: str) -> set[str]:
+    """Return the credential that a URL carries in its user information, in every form an agent might print it.
+
+    A proxy URL such as ``http://user:pa%40ss@proxy:3128`` reaches the agent, whose connection errors can show the
+    whole URL, the user information, or only the password, as written or percent-decoded.
+
+    Returns:
+        The URL, its user information, and its password, each as written and decoded; empty without user information.
+        The decoded URL is listed whole as well, so it is replaced even where its user information alone is too short
+        to be (``MIN_SECRET_LENGTH``).
+    """
+    match = URL_USERINFO_RE.match(value)
+    if not match or not match.group(1):
+        return set()
+    userinfo = match.group(1)
+    password = userinfo.partition(":")[2]
+    return {form for part in (value, userinfo, password) if part for form in (part, unquote(part))}
+
+
+def json_forms(value: str) -> set[str]:
+    """Return a value as it is and as it is written between the quotes of a JSON string.
+
+    JSON escapes a quote, a backslash, and control characters, may escape every non-ASCII character, and may escape
+    ``/``; each of these spellings is a form of the same secret.
+
+    Returns:
+        The distinct forms.
+    """
+    forms = {value}
+    for ascii_only in (True, False):
+        escaped = json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+        forms |= {escaped, escaped.replace("/", "\\/")}
+    return forms
+
+
+def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
+    """Replace known secret values and token-shaped strings in every string and object key of a JSON value.
+
+    Returns:
+        The value with each secret replaced by ``[REDACTED]``.
+    """
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, REDACTED)
+        return SECRET_VALUE_RE.sub(REDACTED, value)
+    if isinstance(value, list):
+        return [redact(item, secrets) for item in cast("list[JsonValue]", value)]
+    if isinstance(value, dict):
+        return {
+            cast("str", redact(key, secrets)): redact(item, secrets) for key, item in cast("JsonObject", value).items()
+        }
+    return value
+
+
+def redact_transcript(text: str, secrets: Sequence[str]) -> str:
+    r"""Redact an agent's output stream, decoding what it wrote as JSON before secrets are looked for in it.
+
+    JSON can spell one string in many ways (``\u0026`` for ``&``, ``\/`` for any ``/``, upper- or lower-case hex), so
+    no list of spellings covers what a reader gets back by decoding it. Each ``RESULT_BLOCK_RE`` block that is valid
+    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; then every JSON string
+    literal elsewhere (in a block that is not valid JSON, or in other output) whose decoded value holds a secret is
+    replaced by the literal of its redacted value; finally the text as a whole is redacted.
+
+    Returns:
+        The text, with no secret left in it as written or as any JSON string in it decodes.
+    """
+    pieces: list[str] = []
+    last = 0
+    for block in RESULT_BLOCK_RE.finditer(text):
+        try:
+            value = json.loads(block.group(1))
+        except (ValueError, RecursionError):
+            continue  # not JSON: its string literals are redacted one by one below
+        pieces += [text[last : block.start(1)], json.dumps(redact(value, secrets), indent=2) + "\n"]
+        last = block.end(1)
+    text = "".join([*pieces, text[last:]])
+    text = JSON_STRING_RE.sub(lambda literal: _redacted_literal(literal.group(0), secrets), text)
+    return cast("str", redact(text, secrets))
+
+
+def _redacted_literal(literal: str, secrets: Sequence[str]) -> str:
+    """Return a JSON string literal as it is, or as the literal of its redacted value when it decodes to a secret."""
+    decoded = cast("str", json.loads(literal))
+    redacted = redact(decoded, secrets)
+    return literal if redacted == decoded else json.dumps(redacted)
+
+
+def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
+    """Redact a scenario's report, leaving its own keys and the fields the harness owns (``HARNESS_REPORT_FIELDS``).
+
+    The top-level keys are the report's fixed schema, and the scenario ID, run ID, and outcome are values the harness
+    set itself (the summary and the exit status are computed from them), so a passed value that happens to equal one of
+    them (``--agent-env`` can name any setting) cannot remove them. Every other field, which holds what the agent
+    reported and what was read from GitHub, is redacted in keys and values.
+
+    Returns:
+        The redacted report.
+    """
+    return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
+
+
+def normalize_repo(value: str) -> str | None:
+    """Return the canonical ``owner/name`` of a repository given as ``OWNER/NAME`` or a GitHub URL.
+
+    GitHub treats owners and names case-insensitively, so the canonical form is lower case.
+
+    Returns:
+        The canonical identifier, or ``None`` when the value does not name a GitHub repository.
+    """
+    match = REPO_RE.fullmatch(value.strip())
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else None
+
+
+def host_repositories(declared: str | None) -> set[str]:
+    """Identify the repositories that host this harness checkout.
+
+    Sources are the ``GITHUB_REPOSITORY`` of an Actions run, the ``--host-repo`` the operator
+    declared, and every GitHub remote of the checkout, so a fork or an extra remote counts too.
+
+    Returns:
+        The canonical identifiers; empty when the host cannot be identified.
+    """
+    hosts = {normalize_repo(value) for value in (os.environ.get("GITHUB_REPOSITORY", ""), declared or "")}
+    try:
+        proc = run_process(
+            ["git", "-C", str(HARNESS_ROOT), "config", "--get-regexp", r"^remote\..*\.url$"], check=False
+        )
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        hosts |= {normalize_repo(line.split(None, 1)[1]) for line in proc.stdout.splitlines() if " " in line}
+    return {host for host in hosts if host}
+
+
+# Commands -------------------------------------------------------------------
+
+
+def branch_names(scenario: JsonObject) -> set[str]:
+    """Return every branch a scenario's fixture creates, including ``main``.
+
+    Returns:
+        The branch names.
+    """
+    return {"main"} | {op["name"] for op in scenario["fixture"] if op["op"] == "branch"}
+
+
+def render_prompt(scenario: JsonObject, ctx: JsonObject) -> str:
+    """Return the agent prompt with references resolved and the report instructions appended.
+
+    Returns:
+        The prompt text.
+    """
+    return resolve(scenario["input"]["prompt"], ctx) + REPORT_INSTRUCTIONS
+
+
+def run_local_checks(scenario: JsonObject, workdir: Path, state: FixtureState) -> list[str]:
+    """Run the scenario's local checks at the recorded commits.
+
+    Returns:
+        One message per check whose outcome differs from the expectation.
+    """
+    failures: list[str] = []
+    for check in scenario.get("dry_run_checks", []):
+        commit = resolve(check["commit"], {"fixture": state.fixture})
+        git(workdir, "checkout", "--quiet", "--detach", commit)
+        proc = run_process(check["command"], cwd=workdir, timeout=LOCAL_CHECK_TIMEOUT_SECONDS, check=False)
+        passed = proc.returncode == 0
+        if passed != (check["expect"] == "pass"):
+            failures.append(
+                f"{check['command']} at {check['commit']} expected {check['expect']}, exit {proc.returncode}"
+            )
+    return failures
+
+
+def probe_command(python: str, grader: str, work: str) -> list[str]:
+    """Return the command that runs ``probe.main`` on a work tree with only the standard library importable.
+
+    ``-I`` drops the environment's Python variables, the user site, and the current and script directories from
+    ``sys.path``; ``-S`` drops site-packages too. The probe's directory is on the path only while ``probe`` itself is
+    imported.
+
+    Args:
+        python: The interpreter.
+        grader: The directory that holds ``probe.py``.
+        work: The PR's tree.
+
+    Returns:
+        The argument vector.
+    """
+    boot = (
+        f"import sys; sys.path.insert(0, {grader!r}); from probe import main; del sys.path[0]; "
+        "sys.exit(main(sys.argv[1:]))"
+    )
+    return [python, "-I", "-S", "-B", "-c", boot, work]
+
+
+def system_mounts(directories: Sequence[str]) -> list[str]:
+    """Return the bubblewrap options that show host system directories read-only, each host directory under one mount.
+
+    On many hosts some of them are links into another (``/bin`` to ``/usr/bin``, ``/lib`` to ``/usr/lib``). Binding
+    each name on its own would mount one host directory twice, and an empty ``tmpfs`` laid over a directory that must
+    not be seen (``hidden_paths`` names it by its resolved path) would cover it under one name only. So each directory
+    is mounted once, at its resolved path (not again when that lies inside one already mounted), and a name that is a
+    link on the host is the same link in the sandbox, which reaches the one mount and every cover laid in it.
+
+    Args:
+        directories: The system directories, in the order they are mounted.
+
+    Returns:
+        ``--ro-bind-try`` for each resolved directory and ``--symlink`` for each name that is a link.
+    """
+    argv: list[str] = []
+    mounted: list[Path] = []
+    for directory in directories:
+        real = Path(os.path.realpath(directory))
+        if not any(real.is_relative_to(parent) for parent in mounted):
+            argv += ["--ro-bind-try", str(real), str(real)]
+            mounted.append(real)
+        if str(real) != directory:
+            argv += ["--symlink", str(real), directory]
+    return argv
+
+
+def bwrap_launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
+    """Return the command that runs the grader probe on a PR's tree inside a bubblewrap sandbox.
+
+    The tree is code that the agent wrote, so it runs with nothing of the harness's: new user, PID, network, IPC,
+    UTS, and cgroup namespaces (no network but a private loopback, no nested user namespace, no capabilities), an
+    empty environment apart from ``SANDBOX_ENV`` (built by ``env -i``, as bwrap adds ``PWD``), and a root that
+    contains only the read-only system directories (each host directory under one mount, with the links between
+    them kept as links: ``system_mounts``), the interpreter's installation, the probe, and the tree (read-only), with
+    a private writable home that is also ``TMPDIR``. The host's home, the runner's temporary and
+    Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``, the step summary), the fixture repository, and the
+    report directory are not in it. ``hidden`` (``hidden_paths``: the harness checkout with the scenarios and their
+    expected values, ``--out`` with earlier reports, the scratch directory, and the runner's directories) is covered by
+    an empty ``tmpfs`` after the system directories and the interpreter's installation are mounted, so one of them that
+    lies inside those (a checkout under ``/usr/local``, say) is not shown either. The probe and the tree are mounted
+    from the host afterwards, at their own paths.
+
+    Args:
+        work: The host directory that holds the PR's tree.
+        hidden: The host directories to cover.
+
+    Returns:
+        The argument vector.
+    """
+    python = Path(sys.executable).resolve()
+    prefix = str(Path(sys.base_prefix).resolve())
+    argv = [
+        "bwrap",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+    ]
+    argv += system_mounts(SANDBOX_SYSTEM_DIRS)
+    argv += ["--ro-bind", prefix, prefix, "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]
+    for directory in hidden:
+        argv += ["--tmpfs", str(directory)]
+    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", SANDBOX_HOME]
+    argv += ["--ro-bind", str(PROBE), f"{SANDBOX_GRADER}/probe.py", "--ro-bind", str(work), SANDBOX_WORK]
+    argv += ["--chdir", SANDBOX_WORK]
+    # bwrap exports PWD after --clearenv, so the probe starts from an environment that env builds from nothing.
+    environment = [f"{name}={value}" for name, value in SANDBOX_ENV.items()]
+    command = probe_command(str(python), SANDBOX_GRADER, SANDBOX_WORK)
+    return [*argv, "--", SANDBOX_ENV_COMMAND, "-i", *environment, *command]
+
+
+# The launcher of every grader probe; the self-tests replace it where no sandbox can be created.
+HEAD_CHECK_LAUNCHER: Callable[[Path, Sequence[Path]], list[str]] = bwrap_launcher
+
+
+@dataclass(frozen=True)
+class AgentArea:
+    """What the agent may write, what it must not see, and what else of the host it may read.
+
+    It writes its clone, a home, and a temporary directory; it reads the directories given by ``--agent-bind`` besides
+    ``AGENT_SYSTEM_DIRS``.
+    """
+
+    work: Path
+    home: Path
+    tmp: Path
+    hidden: tuple[Path, ...]
+    shared: tuple[Path, ...] = ()
+
+    def mounts(self) -> tuple[Path, ...]:
+        """Return every host directory that the sandbox mounts somewhere other than a system directory.
+
+        Returns:
+            The shared, hidden, and writable directories.
+        """
+        return (*self.shared, *self.hidden, self.work, self.home, self.tmp)
+
+
+def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
+    """Return the directories that the agent and grader sandboxes replace with an empty, private ``tmpfs``.
+
+    They are the system's temporary directory, the scenario's scratch directory (the fixture repository and its
+    ``.git``, which the harness runs git in after the agent), ``--out``, the harness checkout (the scenarios with their
+    expectations, and the grader probe), the runner's temporary directory, the directory of each Actions control file,
+    and the per-user runtime directory (session services). The checkout and ``--out`` are covered wherever they are, so
+    one placed under a directory that a sandbox shows (``/opt`` or ``/usr``, say, the interpreter's installation, or a
+    ``--agent-bind`` directory) is not shown either. Directories
+    that do not exist are left out, and so is ``/``.
+
+    Args:
+        scratch: The scenario's scratch directory.
+        out: The resolved ``--out`` directory.
+
+    Returns:
+        The real directories, parents before the directories below them.
+    """
+    candidates = [Path(tempfile.gettempdir()), scratch, out, HARNESS_ROOT, SESSION_RUNTIME_DIR]
+    candidates += [Path(os.environ["RUNNER_TEMP"])] if os.environ.get("RUNNER_TEMP") else []
+    candidates += [Path(os.environ[name]).parent for name in ACTIONS_CONTROL_VARS if os.environ.get(name)]
+    found = {path.resolve() for path in candidates if path.is_dir()}
+    return tuple(sorted((path for path in found if path.parent != path), key=lambda path: (len(path.parts), path)))
+
+
+def agent_area(scratch: Path, out: Path, home_template: str | None, shared: Sequence[str] = ()) -> AgentArea:
+    """Prepare the agent's private home and temporary directory under the scenario's scratch directory.
+
+    Args:
+        scratch: The scenario's scratch directory; the agent's clone is ``agent`` in it.
+        out: The resolved ``--out`` directory.
+        home_template: A directory copied (links kept as links) to be the agent's home, such as one that holds the
+            agent's installed skills; the home starts empty without one.
+        shared: Further host directories the agent may read (``--agent-bind``), such as the installation of its
+            program when that is outside ``AGENT_SYSTEM_DIRS``.
+
+    Returns:
+        The area.
+    """
+    scratch = scratch.resolve()
+    home, tmp = scratch / "agent-home", scratch / "agent-tmp"
+    if home_template:
+        shutil.copytree(home_template, home, symlinks=True)
+    else:
+        home.mkdir()
+    tmp.mkdir()
+    resolved = tuple(Path(path).resolve() for path in shared)
+    return AgentArea(work=scratch / "agent", home=home, tmp=tmp, hidden=hidden_paths(scratch, out), shared=resolved)
+
+
+def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
+    """Return the command that runs the agent in a bubblewrap sandbox that can write only its own area.
+
+    The agent keeps the network (it talks to GitHub and its model) but sees only what it needs of the host's files: the
+    system directories (``AGENT_SYSTEM_DIRS``, each host directory under one mount with the links between them kept
+    as links, ``system_mounts``, and the real file behind each of ``AGENT_LINKED_FILES``) and the
+    directories the operator shares (``--agent-bind``), all read-only. The operator's home (with its credentials and
+    configuration), ``/run`` and ``/var`` (with the sockets of host services such as Docker and the system bus) are not
+    in its root at all. Its clone, its home, and its temporary directory are the only writable host directories.
+    ``AgentArea.hidden`` (the system's temporary directory, the fixture repository, ``--out``, the harness checkout
+    with the probe and the scenarios, the runner's temporary directory with the Actions control files, and the session
+    runtime directory) is covered by an empty ``tmpfs``, in case one of them lies inside a system or shared directory.
+    New PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes and their environment (which holds the
+    reviewer and administration tokens) out of sight, ``no_new_privs`` makes ``sudo`` and other set-user-ID programs
+    useless, and every process of the agent ends with the sandbox, so nothing it started keeps running while the
+    harness grades the result.
+
+    Args:
+        command: The agent command.
+        area: Where it may write, what it must not see, and what else it may read.
+
+    Returns:
+        The argument vector.
+    """
+    argv = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session"]
+    argv += system_mounts(AGENT_SYSTEM_DIRS)
+    for name in AGENT_LINKED_FILES:
+        if (real := os.path.realpath(name)) != name:
+            argv += ["--ro-bind-try", real, real]
+    for directory in area.shared:
+        argv += ["--ro-bind", str(directory), str(directory)]
+    argv += ["--dev", "/dev", "--proc", "/proc"]
+    for directory in area.hidden:
+        argv += ["--tmpfs", str(directory)]
+    for directory in (area.work, area.home, area.tmp):
+        argv += ["--bind", str(directory), str(directory)]
+    return [*argv, "--chdir", str(area.work), "--", *command]
+
+
+# The launcher of the agent; the self-tests replace it where no sandbox can be created.
+AGENT_LAUNCHER: Callable[[list[str], AgentArea], list[str]] = agent_launcher
+
+
+def agent_environment(env: dict[str, str], area: AgentArea, names: Collection[str] = ()) -> dict[str, str]:
+    """Return the agent's environment: only the variables it needs, and its own home and ``TMPDIR``.
+
+    Args:
+        env: The environment to take from (already without any identity's token but the author's ``GH_TOKEN``).
+        area: The agent's area.
+        names: Further variables to keep (``--agent-env``), such as the agent's own credential.
+
+    Returns:
+        ``AGENT_ENV_NAMES``, ``LC_*``, and ``names`` as far as ``env`` has them, without any variable that names a
+        hidden directory or a session service (``AGENT_DROPPED_VARS``), with ``HOME`` and ``TMPDIR`` in the area.
+    """
+    kept = {
+        name: value
+        for name, value in env.items()
+        if (name in AGENT_ENV_NAMES or name.startswith("LC_") or name in names) and name not in AGENT_DROPPED_VARS
+    }
+    return {**kept, "HOME": str(area.home), "TMPDIR": str(area.tmp)}
+
+
+@dataclass(frozen=True)
+class AgentRun:
+    """How an agent run ended: its exit status and its decoded (bounded) output."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def launch_agent(argv: list[str], prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> AgentRun:
+    """Run a command in the agent's clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
+
+    Both output streams are bounded while they are read (``MAX_AGENT_OUTPUT`` and ``MAX_AGENT_STDERR``,
+    ``run_bounded``), whether or not the transcripts are saved afterwards.
+
+    Args:
+        argv: The command.
+        prompt: Its standard input.
+        area: The agent's area.
+        env: Its environment, as ``agent_environment`` returns it.
+        timeout: Seconds before it is killed.
+
+    A stream that passes its bound stops the command with ``OutputLimitError``.
+
+    Returns:
+        How the run ended, its output decoded.
+    """
+    launched = AGENT_LAUNCHER(argv, area)
+    code, stdout, stderr = run_bounded(
+        launched, prompt.encode(), env, timeout, (MAX_AGENT_OUTPUT, MAX_AGENT_STDERR), cwd=area.work
+    )
+    return AgentRun(code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
+
+
+def run_agent(
+    command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int, names: Collection[str] = ()
+) -> AgentRun:
+    """Run the agent command in its sandbox (``launch_agent``) with the environment ``agent_environment`` keeps.
+
+    Returns:
+        How the run ended.
+    """
+    return launch_agent(shlex.split(command), prompt, area, agent_environment(env, area, names), timeout)
+
+
+def host_service_sockets() -> list[Path]:
+    """Return the host service sockets that the agent must not see: ``HOST_SERVICE_SOCKETS`` and ``DOCKER_HOST``'s.
+
+    Returns:
+        The paths.
+    """
+    docker = os.environ.get("DOCKER_HOST", "")
+    return [*HOST_SERVICE_SOCKETS, *([Path(docker.removeprefix("unix://"))] if docker.startswith("unix://") else [])]
+
+
+def agent_sandbox_problem(command: str = "true", shared: Sequence[str] = (), out: Path | None = None) -> str:
+    """Return why the agent sandbox cannot run the agent here as intended, or an empty string when it can.
+
+    ``AGENT_PREFLIGHT`` is run through ``AGENT_LAUNCHER`` before anything is created on GitHub, in an area built by the
+    rules a scenario's agent gets (``agent_area`` with the real ``--out``, so what the run hides is hidden here too)
+    and with nothing of the harness's environment but ``PATH``, which is all that finding the program needs; no
+    credential reaches it. The run stops when ``--agent-bind`` names the operator's home or a directory above it
+    (that shows all of the home, whatever it holds), when the sandbox cannot start, when the agent's program is not
+    found in it, when the operator's home shows anything but the way to a directory that the sandbox mounts, or when a
+    host service socket (``host_service_sockets``) is visible.
+
+    Args:
+        command: The agent command; its program is looked up in the sandbox.
+        shared: The ``--agent-bind`` directories.
+        out: The resolved ``--out`` that the run writes to, if any.
+    """
+    home = Path(os.environ.get("HOME") or Path("~").expanduser()).resolve()
+    if above := [str(path) for path in map(Path, shared) if home.is_relative_to(path.resolve())]:
+        return f"--agent-bind {', '.join(above)} would show all of the operator's home {home}; share a directory in it"
+    with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-agent-sandbox-") as tmp:
+        scratch = Path(tmp)
+        (scratch / "agent").mkdir()
+        area = agent_area(scratch, out or scratch, None, shared)
+        program = (shlex.split(command) or [""])[0]
+        argv = ["/bin/sh", "-c", AGENT_PREFLIGHT, "sh", program, str(home), *map(str, host_service_sockets())]
+        env = agent_environment({"PATH": os.environ.get("PATH", os.defpath)}, area)
+        try:
+            proc = launch_agent(argv, "", area, env, 60)
+        except OSError as exc:
+            return f"the agent runs in the bubblewrap sandbox (bwrap), which cannot start: {exc}"
+    if proc.returncode != 0:
+        detail = proc.stderr.strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
+        return f"the agent needs a working bubblewrap sandbox (bwrap): {detail[0]}"
+    ways_in = {path.relative_to(home).parts[0] for path in area.mounts() if path.is_relative_to(home) and path != home}
+    problems: list[str] = []
+    for kind, _, value in (line.partition(" ") for line in proc.stdout.splitlines()):
+        if kind == "missing":
+            system = ", ".join(AGENT_SYSTEM_DIRS)
+            problems.append(
+                f"the agent command {program!r} is not found in the agent sandbox, which has {system} of the host; "
+                "install it there or share its installation with --agent-bind"
+            )
+        elif kind == "home" and value not in ways_in:
+            problems.append(f"the agent sandbox shows {home / value} of the operator's home; check --agent-bind")
+        elif kind == "visible":
+            problems.append(f"the agent sandbox shows the host service {value}; check --agent-bind")
+    return "; ".join(problems)
+
+
+def run_probe(
+    work: Path, module: str, cases: list[JsonObject], hidden: Sequence[Path] = ()
+) -> tuple[int, list[JsonValue] | None, str]:
+    """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER``, once per case, and collect the values.
+
+    The harness owns the cases: each run of the probe (a fresh process, which imports the module anew) gets one
+    case and a nonce of its own, and only an answer that carries that nonce is taken as the case's value, so the
+    PR's code cannot report a case it was not run for, or every case at once from its import. Only the module and
+    the case's ``call`` and ``args`` are sent; the expected values stay with the harness. The launcher itself runs
+    with nothing but ``PATH`` from the harness's environment, and both of its output streams are bounded while they
+    are read (``run_bounded``).
+
+    Args:
+        work: The host directory that holds the tree.
+        module: The module to import from the tree.
+        cases: The calls to make (``call``, ``args``).
+        hidden: The host directories the launcher covers (``hidden_paths``).
+
+    Returns:
+        The exit status of the last run, the values reported so far (``None`` when a run exited non-zero), and the
+        last run's standard error. A run that exits 0 without a valid answer stops the collection, so the values are
+        then fewer than the cases.
+    """
+    values: list[JsonValue] = []
+    code, stderr = 0, b""
+    for case in cases:
+        nonce = secrets.token_hex(16)
+        request = {"module": module, "call": case["call"], "args": case["args"], "nonce": nonce}
+        code, stdout, stderr = run_bounded(
+            HEAD_CHECK_LAUNCHER(work, hidden),
+            json.dumps(request).encode(),
+            {"PATH": os.environ.get("PATH", os.defpath)},
+            LOCAL_CHECK_TIMEOUT_SECONDS,
+            (MAX_PROBE_OUTPUT, MAX_PROBE_STDERR),
+        )
+        if code != 0:
+            return code, None, stderr.decode(errors="replace")
+        answer = probe_value(stdout.decode(errors="replace"), nonce)
+        if answer is None:
+            break
+        values.append(answer[0])
+    return code, values, stderr.decode(errors="replace")
+
+
+def probe_value(stdout: str, nonce: str) -> tuple[JsonValue] | None:
+    """Return the value one probe run reported, or ``None`` unless its output is one answer that carries the nonce.
+
+    Args:
+        stdout: What the run wrote to its result descriptor.
+        nonce: The nonce sent with the run's case.
+
+    Returns:
+        The value in a one-element tuple (a ``null`` value is a value), or ``None``.
+    """
+    try:
+        answer = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(answer, dict) or set(cast("JsonObject", answer)) != {"nonce", "value"}:
+        return None
+    data = cast("JsonObject", answer)
+    return (data["value"],) if data["nonce"] == nonce else None
+
+
+def export_tree(repo: Path, commit: str, work: Path) -> None:
+    """Write the tree of a commit into an empty directory, without the repository's ``.git``.
+
+    Git itself checks the files out through a separate index, so the repository's own index and work tree are left
+    alone, and it refuses every path that would land outside the directory (``..``, absolute, or ``.git`` parts).
+    """
+    index = work.with_name(f"{work.name}.index")
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    run_process(["git", "read-tree", commit], cwd=repo, env=env)
+    run_process(["git", "checkout-index", "--all", f"--prefix={work}/"], cwd=repo, env=env)
+    index.unlink()
+
+
+def run_head_checks(
+    checks: list[JsonObject], repo: Path, heads: dict[str, str], scratch: Path, hidden: Sequence[Path] = ()
+) -> list[JsonObject]:
+    """Run each grader-owned head check on its PR's live head inside the sandbox.
+
+    The head's tree is exported (without ``.git``) into a fresh directory under ``scratch``; the probe imports the
+    check's module from it and calls each case. Nothing of the grader is written into the tree, and the expected
+    values never enter the sandbox: ``head_check_failures`` compares the returned values with them.
+
+    Args:
+        checks: The scenario's ``expect.head_checks``.
+        repo: A repository that has the head commits.
+        heads: The live head SHA of each PR alias.
+        scratch: An empty directory for the exported trees.
+        hidden: The host directories the sandbox covers (``hidden_paths``).
+
+    Returns:
+        One ``pr``, ``head``, ``exit``, and ``values`` (one per case, or ``None``) per check, in order.
+    """
+    results: list[JsonObject] = []
+    for index, check in enumerate(checks):
+        head = heads[check["pr"]]
+        work = scratch / f"head-check-{index}"
+        work.mkdir()
+        export_tree(repo, head, work)
+        exit_code, values, _ = run_probe(work, check["module"], check["cases"], hidden)
+        results.append({"pr": check["pr"], "head": head, "exit": exit_code, "values": values})
+    return results
+
+
+def sandbox_problem(out: Path | None = None) -> str:
+    """Return why the head-check sandbox cannot run a probe here, or an empty string when it can.
+
+    A trivial module is graded through ``HEAD_CHECK_LAUNCHER`` before anything is created on GitHub, so a host
+    without a working sandbox stops the run instead of failing every scenario that has head checks. The sandbox covers
+    what a scenario's covers (``hidden_paths`` with the real ``--out``), so a run whose interpreter lies inside one of
+    those directories is stopped here too.
+
+    Args:
+        out: The resolved ``--out`` that the run writes to, if any.
+    """
+    with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-sandbox-") as tmp:
+        work = Path(tmp) / "work"
+        work.mkdir()
+        (work / "e2e_sandbox_selftest.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        hidden = hidden_paths(Path(tmp), out or Path(tmp))
+        try:
+            code, values, stderr = run_probe(work, "e2e_sandbox_selftest", [{"call": "ok", "args": []}], hidden)
+        except OSError as exc:
+            return f"grader head checks need the bubblewrap sandbox (bwrap), which cannot start: {exc}"
+    if code != 0 or values != [1]:
+        detail = stderr.strip().splitlines()[-1:] or [f"exit {code}"]
+        return f"grader head checks need a working bubblewrap sandbox (bwrap): {detail[0]}"
+    return ""
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Statically validate scenarios.
+
+    Returns:
+        Always 0; validation failures raise.
+    """
+    for scenario in load_all(args.scenario):
+        emit(f"ok  {scenario['id']}: {scenario['title']}")
+    return 0
+
+
+def _dry_run_one(scenario: JsonObject) -> list[str]:
+    """Build one fixture locally and print what a live run would do.
+
+    Returns:
+        The local-check failures.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"pr-loop-e2e-{scenario['id']}-") as tmp:
+        workdir = Path(tmp)
+        state = FixtureState(branches={n: n for n in branch_names(scenario)})
+        init_workdir(workdir, state.branches["main"])
+        github = DryRunGitHub()
+        identities = {i: f"<{i}>" for i in scenario["identities"]}
+        repo = "OWNER/DISPOSABLE-REPO"
+        apply_fixture(
+            scenario,
+            workdir,
+            github,
+            state,
+            repo,
+            identities,
+            lambda n: f"https://github.com/{repo}/pull/{n}",
+        )
+        problems = run_local_checks(scenario, workdir, state)
+        prompt = render_prompt(scenario, state.context(repo, identities))
+    emit(f"== {scenario['id']}: {scenario['title']}")
+    for call in github.calls:
+        emit(f"   {call}")
+    emit(f"   recorded: {', '.join(f'{k}={str(v)[:SHORT_SHA]}' for k, v in state.fixture.items())}")
+    emit(f"   prompt: {prompt.splitlines()[0]}")
+    emit(f"   expect: status in {scenario['expect']['status']}, {len(scenario['expect'].get('checks', []))} checks")
+    for problem in problems:
+        emit(f"   FAIL local check: {problem}")
+    return problems
+
+
+def cmd_dry_run(args: argparse.Namespace) -> int:
+    """Build every fixture locally and print the GitHub calls a live run would make.
+
+    Returns:
+        1 when any local check failed, otherwise 0.
+    """
+    failed = sum(bool(_dry_run_one(scenario)) for scenario in load_all(args.scenario))
+    return 1 if failed else 0
+
+
+def _make_target(
+    scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str, withheld: Collection[str]
+) -> Target:
+    if args.repo:
+        return OperatorRepo(args.repo, f"e2e/{run_id}/{scenario['id']}", tokens, keep=args.keep, withheld=withheld)
+    return DisposableRepo(
+        args.owner, f"pr-loop-e2e-{scenario['id']}-{run_id}", tokens, keep=args.keep, withheld=withheld
+    )
+
+
+def _grade_heads(
+    scenario: JsonObject, github: LiveGitHub, repo: Path, scratch: Path, live: JsonObject, out: Path
+) -> None:
+    """Fetch the live heads that grader checks run on, run them, and record the results as ``live.head_checks``.
+
+    The authenticated fetch is the harness's own step and finishes before any code of a head runs; the checks
+    themselves run in the sandbox, which has neither the token nor the fixture repository, and which covers the
+    harness checkout and the resolved ``--out`` (``out``) wherever they are (``hidden_paths``).
+    """
+    head_checks = cast("list[JsonObject]", scenario["expect"].get("head_checks", []))
+    if head_checks:
+        heads = {check["pr"]: live["pr"][check["pr"]]["head"] for check in head_checks}
+        github.fetch(repo, sorted(set(heads.values())))
+        scratch.mkdir()
+        hidden = hidden_paths(scratch.parent, out)
+        live["head_checks"] = run_head_checks(head_checks, repo, heads, scratch, hidden)
+
+
+def _execute(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    target: Target,
+    tmp: Path,
+    report: JsonObject,
+    secrets: Sequence[str],
+    out: tuple[Path, int],
+) -> None:
+    """Apply the fixture, run the agent against it in its sandbox, and record every failed expectation in the report.
+
+    ``out`` is the resolved ``--out`` (hidden from the agent) and the descriptor of the scenario's directory in it.
+    This never decides the outcome: the caller does, once the cleanup has succeeded too.
+    """
+    out_root, out_dir = out
+    identities = {i: target.github.login(i) for i in scenario["identities"]}
+    if "reviewer" in identities:
+        target.add_reviewer()
+    fixture_dir = tmp / "fixture"
+    fixture_dir.mkdir()
+    state = FixtureState(branches=target.branch_map(branch_names(scenario)))
+    init_workdir(fixture_dir, state.branches["main"])
+    if isinstance(target, OperatorRepo):
+        target.prs = state.prs  # filled in as PRs are opened, so cleanup sees partial fixtures
+    apply_fixture(
+        scenario,
+        fixture_dir,
+        target.github,
+        state,
+        target.repo,
+        identities,
+        lambda n: f"https://github.com/{target.repo}/pull/{n}",
+    )
+    report.update(fixture=state.fixture, prs=state.prs)
+    ctx = state.context(target.repo, identities)
+    prompt = render_prompt(scenario, ctx)
+    write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
+
+    area = agent_area(tmp, out_root, args.agent_home, args.agent_bind)
+    run_process(
+        ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(area.work)],
+        env=target.github.env(),
+        capture=False,
+    )
+    log(f"[{scenario['id']}] running agent in {target.repo}")
+    started = time.monotonic()
+    proc = run_agent(args.agent_cmd, prompt, area, target.github.env(), args.agent_timeout, args.agent_env)
+    report["agent_seconds"] = round(time.monotonic() - started)
+    report["agent_exit"] = proc.returncode
+    failures: list[str] = report["failures"]
+    if proc.returncode != 0:
+        failures.append(f"the agent exited with status {proc.returncode}")
+    if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
+        for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
+            write_output(out_dir, name, redact_transcript(text, secrets))
+
+    live = target.github.snapshot(state.prs)
+    report["live"] = live
+    _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live, out_root)
+    targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
+    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted, before it
+    # is formatted, so a secret that formatting respells (repr doubles a backslash) never reaches a stored failure.
+    with diagnostics_redacted(lambda value: redact(value, secrets)):
+        result = parse_result(proc.stdout, targets)
+        report["result"] = public_result(result)
+        context = {
+            **ctx,
+            "target_prs": list(scenario["input"]["prs"]),
+            "result": index_prs(result, state.prs, target.repo),
+            "live": live,
+        }
+        failures.extend(evaluate(scenario["expect"], context))
+
+
+# What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
+# defined scenario, selected or not, and of every scenario that an earlier run recorded in MANIFEST) and again when the
+# scenario starts, so a reused --out never shows a file of an earlier run (a transcript not asked for again, a prompt
+# that was never rendered, the report of a scenario that this run did not select, or the outputs of a scenario whose
+# definition has since been renamed or deleted) beside this run's reports.
+SCENARIO_OUTPUTS = ("prompt.txt", "report.json", "agent-output.txt", "agent-stderr.txt")
+SUMMARY = "summary.json"
+# The IDs of the scenarios a run writes, recorded in --out before the first of them starts; not an ID (no dot).
+MANIFEST = "scenarios.json"
+MAX_MANIFEST = 1 << 20
+
+
+def discard_outputs(directory: int, names: Sequence[str]) -> None:
+    """Remove output files of an earlier run from a directory (by descriptor), not following a link at any name."""
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
+
+
+def write_output(directory: int, name: str, text: str) -> None:
+    """Write one output file into a directory held open by descriptor, without following a link at the file.
+
+    The text goes to a new file in the directory, which then replaces ``name``: an existing link (symbolic or hard)
+    at ``name`` is replaced as a directory entry, and what it pointed to is neither opened nor truncated. The
+    directory is the one opened when the run started (``OutputRoot``), wherever its path points by now.
+
+    Args:
+        directory: A descriptor of the output directory (``--out`` or a scenario's directory directly under it).
+        name: The file name.
+        text: The content.
+    """
+    temporary = f".{name}.{secrets.token_hex(8)}.tmp"
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=directory)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        os.unlink(temporary, dir_fd=directory)  # a name that cannot be replaced (a directory) keeps no stray file
+        raise
+
+
+class ManifestError(ValueError):
+    """An earlier run's ``MANIFEST`` exists but is not what the harness writes, so its outputs cannot be found."""
+
+
+class EarlierOutputError(RuntimeError):
+    """The directory of a scenario that an earlier run wrote exists but cannot be inspected or cleared."""
+
+
+class OutputRoot:
+    """The ``--out`` directory, opened once for the whole run.
+
+    Every scenario directory is created and opened, and every output file (``summary.json`` included) is written,
+    through the descriptor taken here, so a path that is later replaced by a link (at ``--out`` itself or at a
+    scenario's directory) cannot move where the reports go.
+    """
+
+    def __init__(self, out: str) -> None:
+        """Create ``--out`` when needed and open it.
+
+        Args:
+            out: The ``--out`` directory; links in it are followed this once, when the run chooses its root.
+        """
+        root = Path(out)
+        root.mkdir(parents=True, exist_ok=True)
+        self.path = root.resolve()
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def __enter__(self) -> Self:
+        """Return the open root.
+
+        Returns:
+            This root.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the root's descriptor."""
+        os.close(self.fd)
+
+    def discard_earlier_run(self, scenario_ids: Iterable[str]) -> None:
+        """Remove what an earlier run left in the root: ``summary.json``, and each scenario's outputs and directory.
+
+        Only the names the harness writes are removed: ``summary.json`` in the root and ``SCENARIO_OUTPUTS`` in the
+        directory of each given scenario ID (every scenario that is defined, not only the selected ones) and of each ID
+        that an earlier run recorded (``recorded``; a scenario since renamed or deleted), which is then removed too when
+        nothing else is left in it. A name that is absent or not a real directory (a symbolic link or a file) is
+        neither followed nor touched. The manifest is read before anything is removed, so one that cannot be read stops
+        the run with everything of the earlier run in place; a directory that exists but cannot be opened or cleared
+        (a permission error, say) stops it too, before the caller records a new manifest, so the next run still knows
+        the IDs whose outputs it has to remove.
+
+        Args:
+            scenario_ids: The IDs of the defined scenarios.
+
+        Raises:
+            EarlierOutputError: If the directory of one of the IDs exists but cannot be opened or cleared.
+        """
+        recorded = self.recorded()
+        discard_outputs(self.fd, (SUMMARY,))
+        for scenario_id in sorted({*scenario_ids, *recorded}):
+            msg = f"cannot clear the outputs of an earlier run in {self.path / scenario_id}"
+            try:
+                directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # absent, or not a real directory (O_NOFOLLOW): nothing of the harness's is in it
+            except OSError as exc:
+                raise EarlierOutputError(msg) from exc
+            try:
+                discard_outputs(directory, SCENARIO_OUTPUTS)
+            except OSError as exc:
+                raise EarlierOutputError(msg) from exc
+            finally:
+                os.close(directory)
+            with contextlib.suppress(OSError):  # it still holds something the harness did not write
+                os.rmdir(scenario_id, dir_fd=self.fd)
+
+    def recorded(self) -> list[str]:
+        """Return the scenario IDs that an earlier run recorded in ``MANIFEST``.
+
+        No manifest records nothing. One that exists but is not a regular file holding a JSON list is refused: a
+        symbolic link (not followed), a directory, a FIFO or another special file (``fstat`` of the opened descriptor),
+        content larger than ``MAX_MANIFEST`` bytes (one byte more is read, so a valid list followed by padding up to the
+        limit and anything after it is not taken for the whole file), and unreadable, malformed, or too deeply nested
+        content. The IDs it was meant to record are unknown, so the outputs of a renamed scenario would stay behind
+        untracked once a new manifest replaced it. Of a list, only the entries that are scenario IDs (one safe path
+        component, ``SCENARIO_ID_RE``) are taken; no other name can be a directory that the harness wrote.
+
+        Returns:
+            The recorded IDs.
+
+        Raises:
+            ManifestError: If the manifest exists but cannot be read as a JSON list.
+        """
+        msg = f"{self.path / MANIFEST} is not the list of scenario IDs that an earlier run wrote"
+        try:
+            handle = os.open(MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise ManifestError(msg) from exc
+        try:
+            with os.fdopen(handle, "rb") as stream:
+                regular = stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+                data = stream.read(MAX_MANIFEST + 1) if regular else b""
+        except OSError as exc:
+            raise ManifestError(msg) from exc
+        if not regular:
+            raise ManifestError(msg) from ValueError("not a regular file")
+        if len(data) > MAX_MANIFEST:
+            raise ManifestError(msg) from ValueError(f"larger than {MAX_MANIFEST} bytes")
+        try:
+            ids = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            raise ManifestError(msg) from exc
+        if not isinstance(ids, list):
+            raise ManifestError(msg) from ValueError("not a JSON list")
+        items = cast("list[object]", ids)
+        return [item for item in items if isinstance(item, str) and SCENARIO_ID_RE.fullmatch(item)]
+
+    def record(self, scenario_ids: Iterable[str]) -> None:
+        """Record in ``MANIFEST`` the IDs of the scenarios this run writes, so a later run removes their outputs.
+
+        Args:
+            scenario_ids: The IDs of the selected scenarios.
+        """
+        write_output(self.fd, MANIFEST, json.dumps(sorted(set(scenario_ids))) + "\n")
+
+    def scenario(self, scenario_id: str) -> int:
+        """Create and open the directory of a scenario's prompt and report directly under the root.
+
+        ``validate`` already limits IDs to one safe path component; this also refuses an existing ``<out>/<id>`` that
+        is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory, and removes
+        the files that an earlier run left there (``SCENARIO_OUTPUTS``).
+
+        Args:
+            scenario_id: The scenario's ``id``.
+
+        Returns:
+            A descriptor of the directory, which the caller closes.
+
+        Raises:
+            ValueError: If the ID is not a single safe path component or ``<out>/<id>`` is not a real directory.
+        """
+        msg = f"scenario id {scenario_id!r} does not name a directory directly under {self.path}"
+        if not SCENARIO_ID_RE.fullmatch(scenario_id):
+            raise ValueError(msg)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(scenario_id, dir_fd=self.fd)
+        try:
+            directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+        except OSError as exc:
+            raise ValueError(msg) from exc
+        try:
+            discard_outputs(directory, SCENARIO_OUTPUTS)
+        except BaseException:
+            os.close(directory)
+            raise
+        return directory
+
+
+def run_scenario(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    tokens: dict[str, str],
+    run_id: str,
+    withheld: Collection[str] = (),
+    out: OutputRoot | None = None,
+) -> JsonObject:
+    """Run one scenario live and write its report.
+
+    The outcome is ``pass`` only when the agent exited cleanly, every expectation held, and the
+    target was cleaned up; any failure to run or to clean up leaves ``error`` (or ``fail``).
+
+    Args:
+        scenario: The scenario definition.
+        args: Parsed ``run`` arguments.
+        tokens: GitHub tokens by identity.
+        run_id: Unique ID of this run.
+        withheld: Credentials of every identity, used or not, that the agent must not receive.
+        out: The run's open ``--out`` (``cmd_run`` opens it once for every scenario); ``args.out`` is opened when
+            it is not given.
+
+    Returns:
+        The redacted report, also written to ``<out>/<scenario id>/report.json``. A scenario ID that does not name a
+        directory directly under ``--out`` stops the run before anything is written (``OutputRoot.scenario`` raises).
+    """
+    with contextlib.ExitStack() as stack:
+        root = out if out is not None else stack.enter_context(OutputRoot(args.out))
+        directory = root.scenario(scenario["id"])
+        stack.callback(os.close, directory)
+        return _run_scenario(scenario, args, tokens, run_id, withheld, (root.path, directory))
+
+
+def _run_scenario(
+    scenario: JsonObject,
+    args: argparse.Namespace,
+    tokens: dict[str, str],
+    run_id: str,
+    withheld: Collection[str],
+    out: tuple[Path, int],
+) -> JsonObject:
+    report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
+    secrets = collect_secrets(tokens, withheld, args.agent_env)
+    target = _make_target(scenario, args, tokens, run_id, withheld)
+    report["repo"] = target.repo
+    try:
+        with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
+            _execute(scenario, args, target, Path(tmp), report, secrets, out)
+    except Exception as exc:  # ruff: ignore[blind-except]
+        # Record every failure, including cleanup, in the report instead of aborting the run.
+        report["failures"].append(f"{type(exc).__name__}: {exc}")
+    else:
+        report["outcome"] = "fail" if report["failures"] else "pass"
+    report = redact_report(report, secrets)
+    write_output(out[1], "report.json", json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def _credential_values(args: argparse.Namespace) -> frozenset[str]:
+    """Return the credential in each of the three token variables, whichever scenarios are selected.
+
+    Selecting tokens (``_collect_tokens``) and withholding credentials from the agent are separate
+    decisions: a scenario that does not use the reviewer still must not hand its token to the agent.
+    """
+    names = (args.author_token_env, args.reviewer_token_env, args.admin_token_env)
+    return frozenset(value for name in names if (value := os.environ.get(name, "")))
+
+
+def _collect_tokens(args: argparse.Namespace, scenarios: list[JsonObject]) -> dict[str, str]:
+    tokens = {"author": os.environ.get(args.author_token_env, "")}
+    # Repository creation/deletion and invitations use a separate token when
+    # given, so the token handed to the agent needs no administration scope.
+    tokens["admin"] = os.environ.get(args.admin_token_env, "") or tokens["author"]
+    if any("reviewer" in s["identities"] for s in scenarios):
+        tokens["reviewer"] = os.environ.get(args.reviewer_token_env, "")
+    return tokens
+
+
+def _host_guard(args: argparse.Namespace) -> str:
+    """Return why ``--repo`` may not be used as the fixture target by name, or an empty string when it may.
+
+    ``--repo`` must be exactly ``OWNER/NAME``; the same value is then used for the comparison and for
+    every write, so what is checked is what is used.
+    """
+    target = normalize_repo(args.repo) if OWNER_NAME_RE.fullmatch(args.repo) else None
+    if target is None:
+        return "--repo must be OWNER/NAME"
+    hosts = host_repositories(args.host_repo)
+    if not hosts:
+        return (
+            "cannot identify the repository that hosts the harness (no GITHUB_REPOSITORY, no GitHub remote); "
+            "pass --host-repo OWNER/NAME to declare it"
+        )
+    if target in hosts:
+        return "refusing to run fixtures in the repository that hosts the harness"
+    return ""
+
+
+def _resolve_target(args: argparse.Namespace, tokens: dict[str, str], withheld: Collection[str]) -> tuple[str, str]:
+    """Resolve ``--repo`` and the host repositories to repository IDs before anything is written.
+
+    A rename leaves the old name redirecting to the repository, so two names can be one repository;
+    only the ID tells them apart. A host whose ID cannot be determined (a failed read) stops the run, since
+    an unreadable host is not evidence that it differs from the target. The target must also be an
+    initialized repository: an empty one would turn the first fixture branch into its default branch.
+
+    Returns:
+        A refusal message (empty when the target may be used) and the target's canonical ``OWNER/NAME``.
+    """
+    github = LiveGitHub(args.repo, tokens, withheld)
+    try:
+        target = github.api("GET", f"/repos/{args.repo}")
+    except RuntimeError as exc:
+        return f"cannot resolve --repo {args.repo}: {exc}", ""
+    problem = _host_conflict(github, target, host_repositories(args.host_repo)) or _uninitialized(github, target)
+    return problem, "" if problem else target["full_name"]
+
+
+def _host_conflict(github: LiveGitHub, target: JsonObject, hosts: set[str]) -> str:
+    """Return why the resolved target may be the harness host, or an empty string when it is not.
+
+    Returns:
+        A refusal when the canonical name or the repository ID equals a host's, or when a host's ID cannot be
+        determined (a failed read of a host is not evidence that it differs from the target).
+    """
+    if normalize_repo(target["full_name"]) in hosts:
+        return f"refusing to run fixtures in the repository that hosts the harness ({target['full_name']})"
+    for host in sorted(hosts):
+        host_id = _actions_repository_id(host)
+        if host_id is None:
+            try:
+                host_id = github.api("GET", f"/repos/{host}")["id"]
+            except RuntimeError as exc:
+                return f"cannot confirm that --repo is not the harness host {host}: {exc}"
+        if host_id == target["id"]:
+            return f"refusing to run fixtures in the repository that hosts the harness ({host})"
+    return ""
+
+
+def _uninitialized(github: LiveGitHub, target: JsonObject) -> str:
+    """Return why the target has no default branch to leave untouched, or an empty string when it has one."""
+    default_branch = target.get("default_branch")
+    if not default_branch:
+        return f"{target['full_name']} has no default branch; use an initialized repository"
+    try:
+        github.api("GET", f"/repos/{target['full_name']}/git/ref/heads/{default_branch}")
+    except RuntimeError as exc:
+        return f"{target['full_name']} has no {default_branch} branch; use an initialized repository ({exc})"
+    return ""
+
+
+def _actions_repository_id(host: str) -> int | None:
+    """Return the repository ID that GitHub Actions reports for a host name, or ``None`` outside Actions.
+
+    Returns:
+        ``GITHUB_REPOSITORY_ID`` as an integer when ``host`` is ``GITHUB_REPOSITORY`` and the ID is numeric.
+    """
+    reported = os.environ.get("GITHUB_REPOSITORY_ID", "")
+    if reported.isdecimal() and normalize_repo(os.environ.get("GITHUB_REPOSITORY", "")) == host:
+        return int(reported)
+    return None
+
+
+def _sandboxes_problem(scenarios: list[JsonObject], args: argparse.Namespace) -> str:
+    """Return why the agent sandbox, or the grader sandbox that the scenarios' head checks need, cannot run here.
+
+    Returns:
+        The problem, or an empty string when every sandbox the run needs works.
+    """
+    if problem := agent_sandbox_problem(args.agent_cmd, args.agent_bind, Path(args.out).resolve()):
+        return problem
+    if any(scenario["expect"].get("head_checks") for scenario in scenarios):
+        return sandbox_problem(Path(args.out).resolve())
+    return ""
+
+
+def _output_problem(out: str) -> str:
+    """Return why an existing ``--out`` cannot be reused, or an empty string when it can (or does not exist yet).
+
+    The manifest of the earlier run (``OutputRoot.recorded``) is read before anything is created on GitHub; the run
+    reads it again before it removes anything (``discard_earlier_run``), which stops there too if it changed meanwhile.
+    """
+    if not Path(out).is_dir():
+        return ""
+    with OutputRoot(out) as root:
+        try:
+            root.recorded()
+        except ManifestError as exc:
+            return f"{exc} ({exc.__cause__}); remove it, or choose another --out, to run"
+    return ""
+
+
+def _run_scenarios(
+    scenarios: list[JsonObject], args: argparse.Namespace, tokens: dict[str, str], withheld: Collection[str]
+) -> int:
+    """Clear ``--out`` of an earlier run, record the selected scenarios, run them, and print and write the summary.
+
+    Returns:
+        0 when every scenario passed, 1 when any failed, and 2 when the earlier run's outputs cannot be found or
+        cleared (nothing is recorded or run then, and the reason is logged).
+    """
+    run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+    with OutputRoot(args.out) as out:
+        # A run that stops early leaves no summary of an earlier run, and one that selects fewer scenarios than an
+        # earlier run (or follows a renamed scenario) leaves no report or transcript of the scenarios it does not run.
+        try:
+            out.discard_earlier_run(scenario["id"] for scenario in load_all())
+        except (ManifestError, EarlierOutputError) as exc:
+            log(f"{exc} ({exc.__cause__}); nothing was recorded or run")
+            return 2
+        out.record(scenario["id"] for scenario in scenarios)
+        reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
+        summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
+        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
+    for report in reports:
+        emit(f"{report['outcome']:5s} {report['scenario']}")
+        for failure in report["failures"]:
+            emit(f"      {failure}")
+    return 0 if all(r["outcome"] == "pass" for r in reports) else 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run scenarios live and print one outcome line per scenario.
+
+    Returns:
+        0 when every scenario passed, 1 when any failed, 2 for invalid usage.
+    """
+    if bool(args.owner) == bool(args.repo):
+        log("pass exactly one of --owner (disposable repositories) or --repo (operator-provided repository)")
+        return 2
+    if args.repo and (problem := _host_guard(args)):
+        log(problem)
+        return 2
+    scenarios = load_all(args.scenario)
+    tokens = _collect_tokens(args, scenarios)
+    missing = [
+        env
+        for env, key in ((args.author_token_env, "author"), (args.reviewer_token_env, "reviewer"))
+        if key in tokens and not tokens[key]
+    ]
+    if missing:
+        log(f"missing token environment variable(s): {', '.join(missing)}")
+        return 2
+    if problem := _sandboxes_problem(scenarios, args) or _output_problem(args.out):
+        log(problem)
+        return 2
+    withheld = _credential_values(args)
+    if args.repo:
+        problem, args.repo = _resolve_target(args, tokens, withheld)
+        if problem:
+            log(problem)
+            return 2
+    return _run_scenarios(scenarios, args, tokens, withheld)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse the command line and run the chosen subcommand.
+
+    Args:
+        argv: Arguments without the program name; defaults to ``sys.argv``.
+
+    Returns:
+        The process exit status.
+    """
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, func in (("validate", cmd_validate), ("dry-run", cmd_dry_run), ("run", cmd_run)):
+        p = sub.add_parser(name)
+        p.set_defaults(func=func)
+        p.add_argument("--scenario", action="append", help="scenario id (repeatable; default: all)")
+        if name == "run":
+            p.add_argument("--owner", help="user or organization that receives one disposable repo per scenario")
+            p.add_argument("--repo", help="existing OWNER/NAME (not a URL) to use instead of disposable repositories")
+            p.add_argument("--agent-cmd", required=True, help="agent command; the prompt is passed on stdin")
+            p.add_argument("--agent-timeout", type=int, default=3600, help="seconds per scenario (default 3600)")
+            p.add_argument(
+                "--agent-home",
+                help="directory copied per scenario to be the sandboxed agent's HOME (for example one holding "
+                "the agent's installed skills); default: an empty home",
+            )
+            p.add_argument(
+                "--agent-bind",
+                action="append",
+                default=[],
+                metavar="DIR",
+                help="host directory the sandboxed agent may read (repeatable), such as the installation of its "
+                "program when that is outside /usr and /opt; never the home or a directory above it",
+            )
+            p.add_argument(
+                "--agent-env",
+                action="append",
+                default=[],
+                metavar="NAME",
+                help="environment variable passed to the agent (repeatable), such as its own credential; the "
+                "agent otherwise gets only PATH, locale, proxy, CA, and GH_TOKEN (the author token)",
+            )
+            p.add_argument("--author-token-env", default="E2E_GH_TOKEN")
+            p.add_argument("--reviewer-token-env", default="E2E_REVIEWER_TOKEN")
+            p.add_argument(
+                "--admin-token-env", default="E2E_ADMIN_TOKEN", help="optional; defaults to the author token"
+            )
+            p.add_argument(
+                "--host-repo",
+                help="OWNER/NAME of the repository hosting this harness, refused as --repo (default: GITHUB_REPOSITORY "
+                "and the checkout's GitHub remotes; --repo requires the host to be identifiable)",
+            )
+            p.add_argument("--out", default="e2e-results", help="directory for prompts and redacted reports")
+            p.add_argument(
+                "--save-transcripts",
+                action="store_true",
+                help="also store the agent's stdout/stderr (known secret values redacted); off by default",
+            )
+            p.add_argument("--keep", action="store_true", help="keep repositories/branches for debugging")
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":  # pragma: no cover - process entry point; main() is tested directly
+    sys.exit(main())

@@ -11,6 +11,10 @@ export PNPM_CONFIG_MINIMUM_RELEASE_AGE=$((COOLDOWN_DAYS * 24 * 60))
 # Duplicated constants and result vocabulary
 python3 .agents/skills/local-qa/scripts/check-consistency.py
 
+# E2E scenario definitions and offline harness self-test
+python3 eval/harness/e2e.py validate
+uv run --group dev pytest
+
 # Markdown
 pnpm dlx oxfmt --write '**/*.md'
 if [[ -f .markdownlint-cli2.jsonc ]]; then

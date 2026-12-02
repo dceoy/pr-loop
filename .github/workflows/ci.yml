@@ -40,6 +40,51 @@ jobs:
           persist-credentials: false
       - name: Check duplicated constants and result vocabulary
         run: python3 .agents/skills/local-qa/scripts/check-consistency.py
+  e2e-harness-selftest:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.8"
+          enable-cache: false
+      - name: Install the dependencies pinned in uv.lock
+        run: uv sync --frozen
+      - name: Install bubblewrap for the grader sandbox
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 denies unprivileged user namespaces to unconfined programs; bwrap needs one.
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Validate E2E scenarios and self-test the harness offline
+        env:
+          E2E_REQUIRE_SANDBOX: '1'
+        run: |
+          uv run --frozen python eval/harness/e2e.py validate
+          uv run --frozen pytest -v
+  python-lint-and-scan:
+    permissions:
+      contents: read
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    with:
+      package-path: .
+      runs-on: ubuntu-latest
+  python-test:
+    permissions:
+      contents: read
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    with:
+      package-path: .
+      runs-on: ubuntu-latest
   dependabot-auto-merge:
     if: >
       github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
@@ -47,6 +92,9 @@ jobs:
       - github-actions-lint-and-scan
       - markdown-lint
       - docs-consistency-lint
+      - e2e-harness-selftest
+      - python-lint-and-scan
+      - python-test
     permissions:
       contents: write
       pull-requests: write

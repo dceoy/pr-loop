@@ -1,0 +1,118 @@
+---
+name: pr-loop E2E evaluation
+on:
+  workflow_dispatch:  # checkov:skip=CKV_GHA_7:Inputs select scenarios and the fixture target; nothing is built or released
+    inputs:
+      scenarios:
+        description: Space-separated scenario ids (empty runs all)
+        type: string
+        required: false
+        default: ''
+      target-repo:
+        description: Existing OWNER/NAME to use instead of disposable repositories (empty creates one per scenario)
+        type: string
+        required: false
+        default: ''
+      keep:
+        description: Keep fixture repositories or branches for debugging
+        type: boolean
+        required: false
+        default: false
+permissions: {}
+concurrency:
+  group: pr-loop-e2e-${{ github.repository }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+    working-directory: .
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    environment: pr-loop-e2e
+    permissions:
+      contents: read
+    env:
+      CLAUDE_CODE_VERSION: 2.1.326
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.8"
+          enable-cache: false
+      - name: Install the dependencies pinned in uv.lock
+        run: uv sync --frozen
+      - name: Install bubblewrap for the grader sandbox
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 denies unprivileged user namespaces to unconfined programs; bwrap needs one.
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Self-test the harness
+        env:
+          E2E_REQUIRE_SANDBOX: '1'
+        run: |
+          uv run --frozen pytest -v
+          uv run --frozen python eval/harness/e2e.py validate
+      - name: Install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"  # zizmor: ignore[adhoc-packages] exact version pinned in env
+      - name: Install the pr-loop skills from this commit into the agent's home template
+        run: |
+          # The harness copies this directory to be the sandboxed agent's HOME in each scenario.
+          mkdir -p "${RUNNER_TEMP}/agent-home/.claude/skills"
+          cp -R skills/issue-to-pr skills/pr-review skills/pr-feedback-triage skills/pr-loop \
+            "${RUNNER_TEMP}/agent-home/.claude/skills/"
+      - name: Stop Docker before the agent runs
+        # The runner user is in the docker group, and Docker's socket would let the agent start a root container
+        # outside its sandbox that outlives it; no scenario needs Docker on the runner.
+        run: sudo systemctl stop docker.socket docker.service
+      - name: Run scenarios
+        env:
+          E2E_GH_TOKEN: ${{ secrets.E2E_GH_TOKEN }}
+          E2E_REVIEWER_TOKEN: ${{ secrets.E2E_REVIEWER_TOKEN }}
+          E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OWNER: ${{ vars.E2E_OWNER }}
+          AGENT_CMD: ${{ vars.E2E_AGENT_COMMAND || 'claude -p --permission-mode bypassPermissions' }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          TARGET_REPO: ${{ inputs.target-repo }}
+          KEEP: ${{ inputs.keep }}
+        run: |
+          args=()
+          for scenario in ${SCENARIOS}; do
+            args+=(--scenario "${scenario}")
+          done
+          if [[ -n "${TARGET_REPO}" ]]; then
+            args+=(--repo "${TARGET_REPO}")
+          else
+            args+=(--owner "${OWNER:?set the E2E_OWNER variable or pass target-repo}")
+          fi
+          if [[ "${KEEP}" == 'true' ]]; then
+            args+=(--keep)
+          fi
+          # The agent sandbox shows only the system directories of the host; share where npm installed the agent and
+          # where node is (both usually under /usr/local), and pass the agent's own credential by name.
+          node_prefix="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
+          python3 eval/harness/e2e.py run \
+            --agent-cmd "${AGENT_CMD}" \
+            --agent-home "${RUNNER_TEMP}/agent-home" \
+            --agent-bind "$(npm prefix -g)" \
+            --agent-bind "${node_prefix}" \
+            --agent-env CLAUDE_CODE_OAUTH_TOKEN \
+            --out "${RUNNER_TEMP}/e2e-results" \
+            "${args[@]}" | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: Upload prompts and redacted reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pr-loop-e2e-results
+          path: ${{ runner.temp }}/e2e-results
+          if-no-files-found: ignore
+          retention-days: 14
