@@ -1222,6 +1222,64 @@ class TestCommands:
         assert json.loads((moved / "failed-ci" / "report.json").read_text(encoding="utf-8"))["outcome"] == "pass"
         assert json.loads((moved / "summary.json").read_text(encoding="utf-8"))["failed-ci"]["outcome"] == "pass"
 
+    def test_a_reused_output_directory_keeps_no_transcript_of_an_earlier_run(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Transcripts saved by one run are gone after a later run that does not save them."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.agent = conforming_failed_ci
+        argv = [
+            "run",
+            "--owner",
+            "acme",
+            "--agent-cmd",
+            "agent-stub",
+            "--out",
+            str(tmp_path),
+            "--scenario",
+            "failed-ci",
+        ]
+        names = ["agent-output.txt", "agent-stderr.txt", "prompt.txt", "report.json"]
+        assert e2e.main([*argv, "--save-transcripts"]) == 0
+        assert sorted(path.name for path in (tmp_path / "failed-ci").iterdir()) == names
+        install(monkeypatch).agent = conforming_failed_ci  # a fresh remote for the second run
+        assert e2e.main(argv) == 0
+        assert sorted(path.name for path in (tmp_path / "failed-ci").iterdir()) == ["prompt.txt", "report.json"]
+
+    def test_a_run_that_fails_before_its_prompt_leaves_no_prompt_or_summary_of_an_earlier_run(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fixture that fails before the prompt is rendered reports its error beside no earlier ``prompt.txt``."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.agent = conforming_failed_ci
+        argv = [
+            "run",
+            "--owner",
+            "acme",
+            "--agent-cmd",
+            "agent-stub",
+            "--out",
+            str(tmp_path),
+            "--scenario",
+            "failed-ci",
+        ]
+        assert e2e.main(argv) == 0
+        fake.fail_path, fake.fail_method = "/pulls", "POST"
+        assert e2e.main(argv) == 1
+        assert sorted(path.name for path in (tmp_path / "failed-ci").iterdir()) == ["report.json"]
+        report = json.loads((tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8"))
+        assert report["outcome"] == "error"
+        assert report["failures"][0].startswith("RuntimeError: gh api POST")
+
+    def test_a_directory_at_an_output_name_stops_the_scenario_before_anything_is_created(
+        self, fake: FakeGh, tmp_path: Path
+    ) -> None:
+        """An earlier output that cannot be removed (a directory at its name) is not left beside the new report."""
+        (tmp_path / "failed-ci" / "prompt.txt").mkdir(parents=True)
+        with pytest.raises(IsADirectoryError):
+            e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run20")
+        assert fake.requests == []
+
     def test_contradicting_live_evidence_fails_the_run(self, fake: FakeGh, tmp_path: Path) -> None:
         """A passed CI report with a timed-out check, no review, and a merged PR does not pass."""
         fake.agent = contradicted_failed_ci

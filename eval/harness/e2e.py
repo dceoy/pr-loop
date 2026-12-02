@@ -1052,7 +1052,18 @@ def _execute(
     failures.extend(evaluate(scenario["expect"], context))
 
 
+# What a scenario's run writes into its directory; each name is removed when the scenario starts, so a reused --out
+# never shows a file of an earlier run (a transcript not asked for again, or a prompt that was never rendered) beside
+# this run's report.
+SCENARIO_OUTPUTS = ("prompt.txt", "report.json", "agent-output.txt", "agent-stderr.txt")
 SUMMARY = "summary.json"
+
+
+def discard_outputs(directory: int, names: Sequence[str]) -> None:
+    """Remove output files of an earlier run from a directory (by descriptor), not following a link at any name."""
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
 
 
 def write_output(directory: int, name: str, text: str) -> None:
@@ -1114,7 +1125,8 @@ class OutputRoot:
         """Create and open the directory of a scenario's prompt and report directly under the root.
 
         ``validate`` already limits IDs to one safe path component; this also refuses an existing ``<out>/<id>`` that
-        is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory.
+        is a symbolic link (to a directory outside ``--out`` or to another scenario's) or not a directory, and removes
+        the files that an earlier run left there (``SCENARIO_OUTPUTS``).
 
         Args:
             scenario_id: The scenario's ``id``.
@@ -1131,9 +1143,15 @@ class OutputRoot:
         with contextlib.suppress(FileExistsError):
             os.mkdir(scenario_id, dir_fd=self.fd)
         try:
-            return os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+            directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
         except OSError as exc:
             raise ValueError(msg) from exc
+        try:
+            discard_outputs(directory, SCENARIO_OUTPUTS)
+        except BaseException:
+            os.close(directory)
+            raise
+        return directory
 
 
 def run_scenario(
@@ -1332,6 +1350,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 2
     run_id = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
     with OutputRoot(args.out) as out:
+        discard_outputs(out.fd, (SUMMARY,))  # a run that stops early leaves no summary of an earlier run
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
         write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
