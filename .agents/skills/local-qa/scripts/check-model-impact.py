@@ -877,7 +877,7 @@ def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabe
         The end of the reference link or image, or None if it is not one.
     """
     ref = REFERENCE_BRACKET_RE.match(text, close + 1) if text.startswith("[", close + 1) else None
-    name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:close]
+    name = ref.group(1) if ref and ref.group(1).strip(" \t\r\n") else text[label_start:close]
     if normalize_label(name) in labels:
         return ref.end() if ref else close + 1
     return None
@@ -948,7 +948,7 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:  # ruff: ignore
                     formed = inline
                 else:
                     ref = REFERENCE_BRACKET_RE.match(text, i + 1) if text.startswith("[", i + 1) else None
-                    name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:i]
+                    name = ref.group(1) if ref and ref.group(1).strip(" \t\r\n") else text[label_start:i]
                     if normalize_label(name) in labels:
                         dest, title = labels[normalize_label(name)]
                         formed = (ref.end() if ref else i + 1, dest, title)
@@ -2430,6 +2430,32 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         "duplicate of a declaration in a four-mark strong link label",
         "Model-Impact: updated -- step ↔ action\n\n[****Model-Impact: none -- typo****](doc)\n",
+        1,
+    ),
+    (
+        "declaration before a reference with a no-break-space label",
+        "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n",
+        1,
+    ),
+    (
+        "declaration beside a reference with a no-break-space label",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][\u00a0]\n"
+        ),
+        0,
+    ),
+    (
+        "declaration in a reference with a space label only",
+        "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][ ]\n",
+        0,
+    ),
+    (
+        "duplicate of a declaration in a reference with a space label",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo][ ]\n"
+        ),
         1,
     ),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
