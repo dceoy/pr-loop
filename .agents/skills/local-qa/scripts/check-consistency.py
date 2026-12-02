@@ -162,7 +162,7 @@ MARKERS = {
     "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
 }
 SIGNATURES = {
-    "<sub>Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR),
+    "<sub>👾 Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR),
 }
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
