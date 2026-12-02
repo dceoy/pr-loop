@@ -131,6 +131,8 @@ UNWRITABLE_RESULT = (
 # What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
 # within one token (``_spelled_across``).
 JSON_STRUCTURE = frozenset('"{}[],:')
+# A string literal in text that ``json.dumps`` wrote (``dumps_redacted``): no quote outside one is in it.
+JSON_LITERAL_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 # Writes each scalar and each chunk of a string of a redacted Result block as compactly as JSON allows (capped_json).
 # A float that is not finite (from a number too large for one, such as ``1e400``) is refused with ValueError, as
 # standard JSON has no spelling for it.
@@ -1190,6 +1192,68 @@ def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
     return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
 
 
+def report_kept(report: JsonObject) -> set[str]:
+    """Return the strings of a report that the harness owns: its keys and the values of ``HARNESS_REPORT_FIELDS``.
+
+    Returns:
+        The strings that ``dumps_redacted`` leaves as they are in ``report.json``, with ``REDACTED``.
+    """
+    owned = [report[field] for field in HARNESS_REPORT_FIELDS if isinstance(report.get(field), str)]
+    return {*report, *cast("list[str]", owned), REDACTED}
+
+
+def dumps_redacted(value: JsonValue, secrets: Sequence[str], kept: Collection[str]) -> str:
+    r"""Return ``json.dumps(value, indent=2)``, each string literal that helps spell a secret written as a redaction.
+
+    The value is redacted already (``redact``), but JSON writes each string again, escaped and between quotes, and puts
+    tokens next to each other, so its text can spell a secret that no string holds: a line feed is written as ``\n``
+    (a secret ``Demo\nSet42`` with a backslash and an ``n``), a secret may hold the quotes around a string, or run from
+    a key into its value. Every string literal (key or value) that some occurrence of a secret in the text overlaps is
+    therefore written as ``"[REDACTED]"`` instead, until none does but the strings in ``kept`` (the harness's own,
+    which stay as they are, so a secret equal to one of them cannot change the report or the summary). What is still
+    spelled is then made only of those strings, numbers, and JSON punctuation.
+
+    Args:
+        value: The redacted value to write.
+        secrets: The values to redact.
+        kept: The strings that are written as they are.
+
+    Returns:
+        The JSON text, without its final line end.
+    """
+    text = json.dumps(value, indent=2)
+    while True:
+        spans = [(start, start + len(secret)) for secret in secrets for start in _occurrences(text, secret)]
+        if not spans:
+            return text
+        hit = [
+            literal
+            for literal in JSON_LITERAL_RE.finditer(text)
+            if any(start < literal.end() and literal.start() < end for start, end in spans)
+            and json.loads(literal.group()) not in kept
+        ]
+        if not hit:
+            return text
+        pieces: list[str] = []
+        last = 0
+        for literal in hit:
+            pieces += [text[last : literal.start()], json.dumps(REDACTED)]
+            last = literal.end()
+        text = "".join([*pieces, text[last:]])
+
+
+def _occurrences(text: str, secret: str) -> Iterator[int]:
+    """Yield where each occurrence of ``secret`` in ``text`` starts, overlapping ones included.
+
+    Yields:
+        The start of each occurrence, in order.
+    """
+    start = text.find(secret)
+    while start != -1:
+        yield start
+        start = text.find(secret, start + 1)
+
+
 def normalize_repo(value: str) -> str | None:
     """Return the canonical ``owner/name`` of a repository given as ``OWNER/NAME`` or a GitHub URL.
 
@@ -2162,7 +2226,7 @@ def _run_scenario(
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
     report = redact_report(report, secrets)
-    write_output(out[1], "report.json", json.dumps(report, indent=2) + "\n")
+    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept(report)) + "\n")
     return report
 
 
@@ -2321,7 +2385,10 @@ def _run_scenarios(
         out.record(scenario["id"] for scenario in scenarios)
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
+        # Its keys and outcomes are the harness's own; each failure is a redacted report's, written again here.
+        kept = {"outcome", "failures", REDACTED, *(field for r in reports for field in (r["scenario"], r["outcome"]))}
+        known = collect_secrets(tokens, withheld, args.agent_env)
+        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, kept) + "\n")
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:

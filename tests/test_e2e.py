@@ -933,6 +933,60 @@ class TestProxyAndJsonRedaction:
         assert printed == f"error failed-ci\n      {failure}\n"
         self.assert_no_spelling_of_quoted([*stored.values(), printed])
 
+    def test_the_text_of_the_report_and_the_summary_never_spells_a_secret_that_json_escapes_rebuild(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""A redacted string that ``json.dumps`` writes as a secret is stored as ``"[REDACTED]"`` in both files.
+
+        The passed value is ``Demo\nSet42`` with a backslash and an ``n``. The agent's Result holds ``Demo``, a line
+        feed, and ``Set42`` in a free-text field, and gh fails the deletion of the repository with the same text, so a
+        failure message holds it too. Neither string holds the value, but each is written with the escape ``\n``; the
+        raw text of ``report.json`` and ``summary.json`` (saved without ``--save-transcripts``) does not hold it.
+        """
+        known = "Demo\\nSet42"
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("MODEL_AUTH", known)
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, outstanding=["Demo\nSet42", "kept"]))
+
+        fake.agent = agent
+        fake.fail_path, fake.fail_method, fake.fail_message = "/repos/acme/", "DELETE", "gh: Demo\nSet42\n"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path), "--scenario"]
+        assert e2e.main([*argv, "stale-head", "--agent-env", "MODEL_AUTH"]) == 1
+        texts = [(tmp_path / name).read_text(encoding="utf-8") for name in ("stale-head/report.json", "summary.json")]
+        report, summary = (json.loads(text) for text in texts)
+        assert report["result"]["outstanding"] == ["[REDACTED]", "kept"]
+        assert "[REDACTED]" in report["failures"]
+        assert summary == {"stale-head": {"outcome": "error", "failures": report["failures"]}}
+        assert not [text for text in texts if known in text]
+
+    @pytest.mark.parametrize(
+        ("known", "expected"),
+        [
+            ('"bravo"', {"alpha": "[REDACTED]", "n": 12345678}),
+            ('alpha": "bravo', {"[REDACTED]": "[REDACTED]", "n": 12345678}),
+            ('o",\n  "n": 1234', {"alpha": "[REDACTED]", "[REDACTED]": 12345678}),
+        ],
+        ids=["quotes", "key-and-value", "value-and-number"],
+    )
+    def test_each_literal_that_a_secret_spelled_in_the_written_json_overlaps_is_redacted(
+        self, known: str, expected: JsonObject
+    ) -> None:
+        """A secret spelled by a string's quotes or across tokens redacts every string it overlaps, not the numbers."""
+        value: JsonObject = {"alpha": "bravo", "n": 12345678}
+        assert known in json.dumps(value, indent=2)
+        text = e2e.dumps_redacted(value, [known, "12345678"], set())
+        assert json.loads(text) == expected
+        assert known not in text
+
+    def test_the_harness_strings_that_a_secret_spelled_in_the_written_json_overlaps_are_kept(self) -> None:
+        """A string in ``kept`` stays, even where a secret spelled with its quotes overlaps it."""
+        report: JsonObject = {"scenario": "stale-head", "outcome": "pass", "failures": []}
+        known = '"stale-head"'
+        assert e2e.dumps_redacted(report, [known], e2e.report_kept(report)) == json.dumps(report, indent=2)
+
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
         with result_module.diagnostics_redacted(lambda _value: "[REDACTED]"):

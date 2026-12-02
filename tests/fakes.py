@@ -86,6 +86,7 @@ class FakeGh:
         self.checks_by_sha: dict[str, list[JsonObject]] = {}
         self.behind_by = 0
         self.fail_method = ""
+        self.fail_message = "boom\n"  # gh's error for a request that ``fail_path`` fails
         self.statuses_by_sha: dict[str, list[JsonObject]] = {}
         self.merge_parents: dict[str, list[str]] = {}
         self.merge_refs: dict[int, str] = {}
@@ -196,7 +197,7 @@ class FakeGh:
         if method == "GET" and "/git/ref/heads/" in path and repo_of_ref in self.empty_repos:
             return completed(cmd, 1, "", "HTTP 409 Git Repository is empty\n")
         if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
-            return completed(cmd, 1, "", "boom\n")
+            return completed(cmd, 1, "", self.fail_message)
         if method == "DELETE" and "/git/refs/" in path:
             return self._delete_ref(cmd, path)
         body = self._route(method, path, token)
