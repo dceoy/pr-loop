@@ -817,8 +817,8 @@ def quoted_value_resume(text: str, raw: RawHtml) -> Chunk | None:
 # bogus comment up to the first ">": a processing instruction (if "?>"
 # closes it in the paragraph), a declaration, or a CDATA section. As in
 # cmark-gfm (GitHub), a declaration is "<!", uppercase ASCII letters and a
-# whitespace character; any other "<!x" (such as "<!abc") is escaped text.
-INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+\s[^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
+# ASCII whitespace character (not U+3000 and the like); any other "<!x" (such as "<!abc") is escaped text.
+INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+[ \t\n\v\f\r][^>]*>|<!\[CDATA\[[\s\S]*?\]\]>")
 
 
 def reference_definition_lines(lines: list[str]) -> tuple[int, set[str]]:
@@ -1858,6 +1858,9 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         1,
     ),
     ("valid after a declaration-like word, which is text", "Summary <!ABCx note\nModel-Impact: none -- typo\nend>\n", 0),
+    ("declaration name then ideographic space is text", "Summary <!ABC\u3000note\nModel-Impact: none -- typo\nend>\n", 0),
+    ("declaration name then no-break space is text", "Summary <!ABC\u00a0note\nModel-Impact: none -- typo\nend>\n", 0),
+    ("declaration name then tab hides", "Summary <!ABC\tnote\nModel-Impact: none -- typo\nend>\n", 1),
     ("declaration in a declaration only", "Summary <!ABC note\nModel-Impact: none -- typo\nend>\n", 1),
     ("declaration in a declaration at a line break only", "Summary <!ABC\nModel-Impact: none -- typo\nend>\n", 1),
     ("valid after a lowercase declaration line, which is text", "<!abc note\nModel-Impact: none -- typo\nend>\n", 0),
