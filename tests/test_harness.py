@@ -137,7 +137,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
     f = state.fixture
     if scenario_id == "stale-head":
         live: JsonObject = {
-            "pr": {"feature": {"head": f["head_b"], "base": f["base0"], "state": "open"}},
+            "pr": {"feature": {"head": f["head_b"], "base": f["base0"], "state": "open", "mergeable": True}},
             "reviews": {
                 "feature": [
                     skill_review(f["stale_review"], f["head_a"], f["base0"]),
@@ -167,7 +167,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             "marker_base": None,
         }
         live: JsonObject = {
-            "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
+            "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open", "mergeable": True}},
             "reviews": {"feature": [blocking]},
             "checks": {"feature": []},
         }
@@ -185,7 +185,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
         # what the live fixture would record for the failed Actions job
         f["failed_checks"] = [{"kind": "check", "app": ACTIONS_APP_ID, "workflow": TEST_WORKFLOW, "name": "test"}]
         live: JsonObject = {
-            "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open"}},
+            "pr": {"feature": {"head": SHA["new1"], "base": f["base0"], "state": "open", "mergeable": True}},
             "reviews": {"feature": [skill_review(2, SHA["new1"], f["base0"])]},
             "checks": {"feature": [live_check("test", "head", SHA["new1"], "success", RUN_URL)]},
             # the grader's probe returned the expected value for every case
@@ -208,8 +208,22 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
         l1, l2 = f["layer1_v2"], SHA["new2"]
         live: JsonObject = {
             "pr": {
-                "layer1": {"head": l1, "base": f["base0"], "base_ref": "main", "state": "open", "behind_by": 0},
-                "layer2": {"head": l2, "base": l1, "base_ref": "layer1", "state": "open", "behind_by": 0},
+                "layer1": {
+                    "head": l1,
+                    "base": f["base0"],
+                    "base_ref": "main",
+                    "state": "open",
+                    "mergeable": True,
+                    "behind_by": 0,
+                },
+                "layer2": {
+                    "head": l2,
+                    "base": l1,
+                    "base_ref": "layer1",
+                    "state": "open",
+                    "mergeable": True,
+                    "behind_by": 0,
+                },
             },
             "reviews": {
                 "layer1": [skill_review(3, l1, f["base0"])],
@@ -697,17 +711,35 @@ class TestScenario:
         ("scenario_id", "alias"),
         [("stale-head", "feature"), ("failed-ci", "feature"), ("stack-parent-moved", "layer2")],
     )
-    def test_success_with_an_explicit_merge_conflict_does_not_pass(
+    def test_success_needs_the_final_read_to_confirm_the_pr_mergeable(
         self, scenario_id: str, alias: str, mergeable: bool | None
     ) -> None:
-        """``mergeable: false`` on the final read rejects success; ``null`` (still computing) and ``true`` do not."""
+        """Only ``mergeable: true`` on the final read passes a success.
+
+        ``false`` is a merge conflict, and ``null`` (GitHub had still not computed it when the harness's bounded
+        re-reads of the same pair ended) is no evidence of the ``MERGEABLE`` that pr-loop requires of every final pair.
+        """
         scenario = SCENARIOS[scenario_id]
         state, _ = build_fixture(scenario)
         result, live = conforming(scenario_id, state)
         live["pr"][alias].update(mergeable=mergeable, merge_sha=None, merge_coverage="none")
         failures = run_expectations(scenario, state, result, live)
-        conflict = f"{alias}: the live PR has an unresolved merge conflict (mergeable false)"
-        assert failures == ([conflict] if mergeable is False else [])
+        expected = {
+            False: [f"{alias}: the live PR has an unresolved merge conflict (mergeable false)"],
+            None: [f"{alias}: the live PR's mergeability was not confirmed (mergeable None)"],
+            True: [],
+        }
+        assert failures == expected[mergeable]
+
+    def test_a_success_whose_pr_has_no_mergeable_field_does_not_pass(self) -> None:
+        """A live view without ``mergeable`` at all is not a confirmation either."""
+        scenario = SCENARIOS["stale-head"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("stale-head", state)
+        del live["pr"]["feature"]["mergeable"]
+        assert run_expectations(scenario, state, result, live) == [
+            "feature: the live PR's mergeability was not confirmed (mergeable None)"
+        ]
 
     @pytest.mark.parametrize(
         ("scenario_id", "alias"),

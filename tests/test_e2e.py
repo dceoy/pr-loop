@@ -181,8 +181,9 @@ def host_repository(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
-    """Install the fake gh and remove the poll delay."""
+    """Install the fake gh and remove the poll delays."""
     monkeypatch.setattr(e2e, "CHECK_POLL_SECONDS", 0)
+    monkeypatch.setattr(e2e, "MERGEABLE_POLL_SECONDS", 0)
     return install(monkeypatch)
 
 
@@ -1377,6 +1378,59 @@ class TestCommands:
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14")
         assert report["outcome"] == "fail"
         assert report["failures"] == ["feature: the live PR has an unresolved merge conflict (mergeable false)"]
+
+    @staticmethod
+    def pull_reads(fake: FakeGh, number: int) -> int:
+        """Return how many times the harness read one PR."""
+        return sum(1 for method, path, _, _ in fake.requests if method == "GET" and path.endswith(f"/pulls/{number}"))
+
+    def test_a_mergeability_still_computing_is_read_again_until_github_confirms_it(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``null`` on the first final reads and ``true`` on the next one of the same pair passes."""
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            output = conforming_failed_ci(remote, prompt)
+            remote.mergeable_reads[1] = [None, None, None, True]
+            return output
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14m")
+        assert (report["outcome"], report["failures"]) == ("pass", [])
+        assert report["live"]["pr"]["feature"]["mergeable"] is True
+        assert self.pull_reads(fake, 1) == 4  # the evidence read, the final read, and two re-reads of the same pair
+
+    def test_a_mergeability_that_stays_null_up_to_the_bound_fails_a_success(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A PR that GitHub reports as ``null`` on every read up to the bound is not confirmed ``MERGEABLE``."""
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            output = conforming_failed_ci(remote, prompt)
+            remote.mergeable_reads[1] = [None]
+            return output
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14n")
+        assert report["outcome"] == "fail"
+        assert report["failures"] == ["feature: the live PR's mergeability was not confirmed (mergeable None)"]
+        assert report["live"]["pr"]["feature"]["mergeable"] is None
+        assert self.pull_reads(fake, 1) == 2 + 3  # the evidence read, the final read, and the three re-reads
+
+    def test_a_null_mergeability_of_a_pr_that_moved_is_not_waited_for(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A re-read is for the same pair only: a PR that moved is read afresh, and one that never settles raises."""
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.moving_pulls.add(1)
+        fake.mergeable_reads[1] = [None]
+        with pytest.raises(RuntimeError, match="changed head, base"):
+            e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
 
     @pytest.mark.parametrize("scenario_id", ["../elsewhere", "nested/id", ".."])
     def test_a_scenario_id_outside_the_output_directory_is_refused_before_anything_is_written(

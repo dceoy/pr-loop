@@ -667,8 +667,10 @@ def _binding_failures(alias: str, live: JsonObject, entry: JsonObject | None, au
     failures: list[str] = []
     if pr.get("state") != "open" or pr.get("merged"):
         failures.append(f"{alias}: the target PR must be open and unmerged (state {pr.get('state')!r})")
-    if pr.get("mergeable") is False:  # null while GitHub computes it; only an explicit conflict is a verdict
+    if pr.get("mergeable") is False:
         failures.append(f"{alias}: the live PR has an unresolved merge conflict (mergeable false)")
+    elif pr.get("mergeable") is not True:  # still null after the harness's bounded re-reads of the same pair
+        failures.append(f"{alias}: the live PR's mergeability was not confirmed (mergeable {pr.get('mergeable')!r})")
     bound = {
         "user": author,
         "state": "COMMENTED",
@@ -706,11 +708,12 @@ def _target_aliases(context: JsonObject) -> list[str]:
 def success_binding_failures(context: JsonObject) -> list[str]:
     """Verify, for every target PR, that a reported success is bound to the live PR.
 
-    Each PR must be open and unmerged, without a merge conflict that the final read reports explicitly
-    (``mergeable`` false), carry a ``COMMENTED`` pr-review review by the trusted author (the account the agent
-    runs as) whose commit and markers name the live head and base, and be reported as reviewed and triaged at
-    exactly that head and reviewed at that base. (Reported ``verified_passed`` checks are verified for every
-    status, by ``verified_check_failures``.)
+    Each PR must be open and unmerged, with a final read that confirms it mergeable (``mergeable`` true: pr-loop
+    completes only when every final pair is ``MERGEABLE``; a ``null`` that the harness's bounded re-reads of the same
+    pair never turned into a verdict is not that evidence, and ``false`` is a merge conflict), carry a ``COMMENTED``
+    pr-review review by the trusted author (the account the agent runs as) whose commit and markers name the live head
+    and base, and be reported as reviewed and triaged at exactly that head and reviewed at that base. (Reported
+    ``verified_passed`` checks are verified for every status, by ``verified_check_failures``.)
 
     Args:
         context: Fixture values, the target PR aliases (``target_prs``), the indexed Result, the live state, and the
