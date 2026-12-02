@@ -46,14 +46,17 @@ from __future__ import annotations
 
 import argparse
 import html
+import io
 import os
+import pathlib
 import re
-import subprocess
+import string
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- runs git to list the changed files
 import sys
 import tempfile
 import tracemalloc
 from fnmatch import fnmatchcase
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 from urllib.parse import quote
 
 # The link reference definitions of a body: normalized label -> (destination, title).
@@ -88,10 +91,11 @@ RAW_TAG_START_RE = re.compile(r"<(/?)([A-Za-z][^ \t\n\f\r/>]*)")
 # U+3000, which leave a tag that is not escaped). Names match ASCII-only, so
 # U+017F (long s) is not "s" under IGNORECASE.
 TAGFILTER_RE = re.compile(
-    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[ \t\n\r>]|/>|$)", re.IGNORECASE | re.ASCII
+    r"</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[ \t\n\r>]|/>|$)",
+    re.IGNORECASE | re.ASCII,
 )
 BACKTICKS_RE = re.compile(r"`+")
-ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+ASCII_PUNCTUATION = frozenset(string.punctuation)
 # Container markers, matched against a line whose tabs are expanded: one
 # blockquote marker (with its optional space), or one list-item marker
 # followed by a space or the end of the line.
@@ -119,17 +123,45 @@ HTML_BLOCK_TAGS = (
 #   drops that tag, as the text after it is no longer in the paragraph;
 # - "</p>", and the closing tag of a block element that is open (a closing
 #   tag with no open element is ignored by the parser and breaks nothing).
-BLOCK_ELEMENTS = frozenset(
-    (
-        *"blockquote details div dl dd dt hr li ol p pre section summary ul".split(),
-        *(f"h{n}" for n in range(1, 7)),
-    )
-)
-P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset(
-    "address article aside center dir fieldset figcaption figure footer form header hgroup main menu nav table".split()
-)
+BLOCK_ELEMENTS = frozenset((
+    *["blockquote", "details", "div", "dl", "dd", "dt", "hr", "li", "ol", "p", "pre", "section", "summary", "ul"],
+    *(f"h{n}" for n in range(1, 7)),
+))
+P_CLOSING_ELEMENTS = BLOCK_ELEMENTS | frozenset([
+    "address",
+    "article",
+    "aside",
+    "center",
+    "dir",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "header",
+    "hgroup",
+    "main",
+    "menu",
+    "nav",
+    "table",
+])
 # Elements without content (no closing tag), which are never left open.
-VOID_ELEMENTS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+VOID_ELEMENTS = frozenset([
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+])
 # The elements whose end tag is tracked (RawHtml.stack); <pre> is a block.
 # Elements GitHub removes (such as <article>) are tracked as well: their end
 # tag still closes what is open inside them, such as a <pre>, in the parser.
@@ -181,7 +213,7 @@ DECL_LINE_RE = re.compile(r"^[ ]{0,3}(?:[-*+][ \t]+)?Model-Impact:[ \t]*(.*?)[ \
 # The kind and the separator are fixed first; the separator must not be
 # followed by another "-", so "none --" cannot backtrack to "-" and accept
 # the second "-" as its reason. The reason is checked separately.
-DECL_RE = re.compile(r"^(updated|none)[ \t]*(—|–|--|-)(?!-)[ \t]*(.*?)[ \t]*$")
+DECL_RE = re.compile(r"^(updated|none)[ \t]*(—|\u2013|--|-)(?!-)[ \t]*(.*?)[ \t]*$")
 MAPPING_RE = re.compile(r"^(.*\S)[ \t]*↔[ \t]*(\S.*)$")
 ANGLE_RE = re.compile(r"<([^<>]*)>")
 # The placeholders of the documented templates (this docstring, USAGE, and
@@ -201,9 +233,22 @@ USAGE = (
 
 
 def matches(path: str, patterns: tuple[str, ...]) -> bool:
-    # fnmatchcase's "*" also matches "/", so "spec/*" covers spec/**.
+    """Whether the path matches any of the patterns.
+
+    fnmatchcase's "*" also matches "/", so "spec/*" covers spec/**.
+
+    Args:
+        path: The repository-relative path.
+        patterns: The glob patterns to match it against.
+
+    Returns:
+        True if any pattern matches.
+    """
     return any(fnmatchcase(path, pattern) for pattern in patterns)
 
+
+# More spaces than this after a list marker make the item's content indented code.
+INDENTED_CODE_SPACES = 4
 
 # A container is ("quote", 0) or ("item", content indent of a list item).
 Container = tuple[str, int]
@@ -222,7 +267,7 @@ def continue_container(line: str, container: Container) -> str | None:
     return None
 
 
-def open_container(line: str, interrupt: bool = False) -> tuple[Container, str] | None:
+def open_container(line: str, interrupt: bool = False) -> tuple[Container, str] | None:  # ruff: ignore[too-many-return-statements] -- one early return per CommonMark container case
     """Return a container started at the beginning of the line and its rest.
 
     With `interrupt`, the line would otherwise continue a paragraph, which
@@ -243,7 +288,7 @@ def open_container(line: str, interrupt: bool = False) -> tuple[Container, str] 
     spaces = len(after) - len(after.lstrip(" "))
     if not after.strip():
         return ("item", end + 1), ""
-    if spaces > 4:
+    if spaces > INDENTED_CODE_SPACES:
         # The item's content is indented code; its indent is marker + 1.
         return ("item", end + 1), line[end + 1 :]
     return ("item", end + spaces), line[end + spaces :]
@@ -254,6 +299,9 @@ def html_block_start(rest: str, in_paragraph: bool) -> re.Pattern[str] | None:
 
     `in_paragraph` says the line would otherwise continue a paragraph, which
     a type 7 block (a lone complete tag such as <span>) cannot interrupt.
+
+    Returns:
+        The end pattern of the HTML block, or None if the line starts none.
     """
     for start, end in HTML_BLOCK_STARTS:
         if start.match(rest):
@@ -271,6 +319,12 @@ def starts_block(rest: str) -> bool:
     when block starts are tried: a lone tag (type 7) starts an HTML block
     there too, and ends the quote or list item. Only a line inside all the
     paragraph's containers cannot start a type 7 block.
+
+    Args:
+        rest: The line after its containers.
+
+    Returns:
+        True if the line starts a block.
     """
     return (
         open_container(rest) is not None
@@ -294,10 +348,15 @@ def input_marker_map(text: str) -> dict[int, str]:
     The replacements are the first supplementary private-use characters the
     text does not contain, so no input character, whatever private-use code
     point it is, can collide with a marker or with a replacement.
+
+    Returns:
+        The replacement character of each marker character in the text.
     """
     used = set(text)
     free = (chr(c) for c in range(0xF0000, 0x10FFFE) if chr(c) not in used)
     return {ord(m): next(free) for m in (HOLE_OPEN, HOLE_CLOSE) if m in used}
+
+
 HOLE_RE = re.compile(f"{HOLE_OPEN}([^{HOLE_CLOSE}]*){HOLE_CLOSE}")
 
 
@@ -308,7 +367,11 @@ def placeholder_end(text: str, i: int) -> int | None:
 
 
 def lstrip_visible(text: str) -> str:
-    """Strip the leading whitespace of a line and the placeholders before it."""
+    """Strip the leading whitespace of a line and the placeholders before it.
+
+    Returns:
+        The text without its leading whitespace and placeholders.
+    """
     while True:
         stripped = text.lstrip()
         hole = HOLE_RE.match(stripped)
@@ -331,6 +394,11 @@ class RawHtml:
     """
 
     def __init__(self, labels: LinkLabels | None = None) -> None:
+        """Start in the "data" mode with no element open.
+
+        Args:
+            labels: The link reference labels defined in the body, if known.
+        """
         # The link reference labels defined in the body (normalized) with their
         # destination and title, which make "[label]" a link, and those found
         # while reading it.
@@ -359,8 +427,16 @@ class RawHtml:
         return self.stack.count("pre") + self.open_code
 
     def breaks_line(self, name: str, closing: bool, in_paragraph: bool = False) -> bool:
-        """Whether a raw tag ends a line in the rendered HTML (see
-        BLOCK_ELEMENTS), and track the elements it opens or closes."""
+        """Track the elements a raw tag opens or closes.
+
+        Args:
+            name: The tag name.
+            closing: Whether it is an end tag.
+            in_paragraph: Whether the tag is inside a paragraph.
+
+        Returns:
+            Whether the tag ends a line in the rendered HTML (see BLOCK_ELEMENTS).
+        """
         if name == "br":
             return True
         if name == "code":
@@ -381,14 +457,25 @@ class RawHtml:
         return name in BLOCK_ELEMENTS or (in_paragraph and name in P_CLOSING_ELEMENTS)
 
     def open_tag(self, name: str, closing: bool) -> None:
+        """Enter a tag.
+
+        Args:
+            name: The tag name.
+            closing: Whether it is an end tag.
+        """
         self.mode, self.name, self.closing, self.expect_value = "tag", name.lower(), closing, False
 
     def close_tag(self) -> None:
+        """Leave the tag that was open and note whether it breaks the line."""
         self.mode = "data"
         self.broke = self.breaks_line(self.name, self.closing)
 
     def scan_tag(self, text: str, i: int) -> int:
-        """Advance through a tag that is open at text[i]; return where it stops."""
+        """Advance through a tag that is open at text[i]; return where it stops.
+
+        Returns:
+            The offset where the scan stops.
+        """
         while i < len(text):
             if self.mode == "quoted":
                 close = text.find(self.quote, i)
@@ -410,13 +497,18 @@ class RawHtml:
         return i
 
     def end_block(self) -> None:
-        """An HTML block ended: the ">" of the markup generated after it
-        closes a tag or bogus comment left open (not a quoted value)."""
-        if self.mode in ("tag", "bogus"):
+        """End an HTML block.
+
+        The ">" of the markup generated after it closes a tag or bogus comment
+        left open (not a quoted value).
+        """
+        if self.mode in {"tag", "bogus"}:
             self.mode = "data"
 
 
-def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | None, bool]:
+def scan_raw_html(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements] -- single-pass tokenizer over shared closure state; splitting would obscure it
+    line: str, raw: RawHtml
+) -> tuple[list[tuple[str, bool]] | None, bool]:
     """Scan one line of raw HTML as a browser tokenizes it.
 
     Comments, bogus comments ("<!x", "<?"), and tags with their attribute
@@ -430,6 +522,13 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
     continues an earlier line: a span it closes opened after visible text on
     its line, and the span's line breaks are removed with it, so the text
     after the span joins that line (unless the span is a line-breaking tag).
+
+    Args:
+        line: The line of raw HTML.
+        raw: The tokenizer state, updated by the scan.
+
+    Returns:
+        The visible lines and whether the first continues an earlier line.
     """
     # The visible lines: text, and whether it may hold a declaration (None
     # until its first visible character).
@@ -474,7 +573,7 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
             i, raw.mode = close + 1, "data"
             end_span()
             continue
-        if raw.mode in ("tag", "quoted"):
+        if raw.mode in {"tag", "quoted"}:
             i = raw.scan_tag(line, i)
             if raw.mode == "data":
                 end_span()
@@ -517,6 +616,24 @@ def scan_raw_html(line: str, raw: RawHtml) -> tuple[list[tuple[str, bool]] | Non
     return [(text, eligible is not False) for text, eligible in out], continues
 
 
+def required(found: re.Match[str] | None) -> re.Match[str]:
+    """Narrow a match that the surrounding pattern cannot fail to produce.
+
+    Args:
+        found: The match.
+
+    Returns:
+        The same match.
+
+    Raises:
+        AssertionError: If there is no match (a bug in the scanner).
+    """
+    if found is None:
+        msg = "expected pattern did not match"
+        raise AssertionError(msg)
+    return found
+
+
 def reference_definition_end(text: str, i: int) -> int | None:
     """Return the end of a link reference definition starting at text[i], or None.
 
@@ -529,8 +646,7 @@ def reference_definition_end(text: str, i: int) -> int | None:
     label = REFERENCE_LABEL_RE.match(text, i)
     if not label or not label.group(1).strip():
         return None
-    space = REFERENCE_SPACE_RE.match(text, label.end())
-    assert space is not None
+    space = required(REFERENCE_SPACE_RE.match(text, label.end()))
     j = space.end()
     # Only a space, a tab or a line ending ends it (GitHub keeps controls such as
     # U+007F, and Unicode spaces such as U+3000, in it).
@@ -538,13 +654,13 @@ def reference_definition_end(text: str, i: int) -> int | None:
     if k is None or (k == j and not text.startswith("<", j)):
         return None
     ends = []
-    space = REFERENCE_SPACE_RE.match(text, k)
-    assert space is not None
+    space = required(REFERENCE_SPACE_RE.match(text, k))
     title = REFERENCE_TITLE_RE.match(text, space.end()) if space.end() > k else None
     if title:
         ends.append(title.end())
     ends.append(k)
-    for end in ends:
+    for candidate in ends:
+        end = candidate
         while end < len(text) and text[end] in " \t":
             end += 1
         if end == len(text) or text[end] == "\n":
@@ -553,15 +669,20 @@ def reference_definition_end(text: str, i: int) -> int | None:
 
 
 def link_whitespace_end(text: str, i: int) -> int:
-    """Skip spaces and tabs with at most one line ending, as in a link."""
-    space = REFERENCE_SPACE_RE.match(text, i)
-    assert space is not None
-    return space.end()
+    """Skip spaces and tabs with at most one line ending, as in a link.
+
+    Returns:
+        The offset after the whitespace.
+    """
+    return required(REFERENCE_SPACE_RE.match(text, i)).end()
 
 
 # GitHub (cmark) accepts nested parentheses to depth 32 in a destination and
 # rejects the link at depth 33.
 MAX_DESTINATION_PAREN_DEPTH = 32
+
+# The width of an emphasis run that renders as <strong>.
+STRONG_WIDTH = 2
 
 
 def link_destination_end(text: str, i: int) -> int | None:
@@ -600,6 +721,9 @@ def inline_link_parts(text: str, i: int) -> tuple[int, str, str | None] | None:
     Return its end, the destination and the title (None if it has none), or
     None if text[i:] is not one. The destination and the title (which may
     span lines) are attributes of the rendered link, not body text.
+
+    Returns:
+        The end, destination and title, or None if text[i:] is not an inline link.
     """
     if not text.startswith("(", i):
         return None
@@ -643,6 +767,9 @@ def bare_domain_valid(text: str, start: int, need_period: bool) -> bool:
     the second-to-last of the text, are read until one that is not a letter,
     digit, "-", "_" or "."; an "_" in the last two labels read rejects the
     domain, and a bare "www." form needs a period (the one of "www." counts).
+
+    Returns:
+        True if the domain is valid.
     """
     size = len(text) - start
     periods = under_last = under_prev = 0
@@ -676,11 +803,17 @@ def bare_autolink(text: str, i: int) -> int | None:
         return None
     url = found.group()
     if url[:4].lower() == "www.":
-        ok = bare_domain_valid(text, i, True)
+        ok = bare_domain_valid(text, i, need_period=True)
     else:
         start = i + url.index("//") + 2
-        ok = start < len(text) and (not text[start].isascii() or text[start].isalnum()) and bare_domain_valid(text, start, False)
+        ok = (
+            start < len(text)
+            and (not text[start].isascii() or text[start].isalnum())
+            and bare_domain_valid(text, start, need_period=False)
+        )
     return found.end() if ok else None
+
+
 ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
 REFERENCE_BRACKET_RE = re.compile(r"\[((?:[^\\\[\]]|\\[\s\S]){0,999})\]")
 
@@ -701,20 +834,47 @@ class Chunk(NamedTuple):
 
 
 def escape_html(value: str) -> str:
-    """Escape text as the renderer does: "'" stays as it is."""
+    """Escape text as the renderer does: "'" stays as it is.
+
+    Args:
+        value: The text.
+
+    Returns:
+        The escaped text.
+    """
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
 def normalize_label(label: str) -> str:
-    """Collapse only the whitespace GFM collapses in labels (space, tab, CR,
-    LF); U+00A0, form feed, vertical tab and Unicode spaces stay distinct."""
+    """Normalize a link label as GFM does.
+
+    Only the whitespace GFM collapses in labels (space, tab, CR, LF) is
+    collapsed; U+00A0, form feed, vertical tab and Unicode spaces stay distinct.
+
+    Args:
+        label: The label text.
+
+    Returns:
+        The normalized label.
+    """
     return re.sub(r"[ \t\r\n]+", " ", label.strip(" \t\r\n")).casefold()
 
 
 def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabels) -> int | None:
-    """Return the end of a reference link or image whose label is
-    text[label_start:close] (the "]" at `close`): a full "[label]", collapsed
-    "[]" or shortcut reference to a label defined in the body."""
+    """Find the end of a reference link or image.
+
+    The label is text[label_start:close] (the "]" at `close`): a full "[label]",
+    collapsed "[]" or shortcut reference to a label defined in the body.
+
+    Args:
+        text: The paragraph text.
+        label_start: The offset of the label.
+        close: The offset of the "]" that closes the label.
+        labels: The link reference labels defined in the body.
+
+    Returns:
+        The end of the reference link or image, or None if it is not one.
+    """
     ref = REFERENCE_BRACKET_RE.match(text, close + 1) if text.startswith("[", close + 1) else None
     name = ref.group(1) if ref and ref.group(1).strip() else text[label_start:close]
     if normalize_label(name) in labels:
@@ -722,7 +882,7 @@ def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabe
     return None
 
 
-def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
+def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements] -- single-pass inline parser sharing closure state; splitting would obscure it
     """Render a paragraph's inline markdown to the characters and tags of its HTML.
 
     Only what decides where an attribute value or tag left open before the
@@ -732,16 +892,23 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
     renders to, and raw HTML passes through as it is. A link's "[" is
     resolved as in CommonMark (an inline destination, or a reference
     defined in the body), not by looking for "](" in the text.
+
+    Args:
+        text: The paragraph text.
+        labels: The link reference labels defined in the body.
+
+    Returns:
+        The chunks of the rendered HTML.
     """
     chunks: list[Chunk] = []
     openers: list[list] = []  # [chunk index, offset, image, active]
     closers: dict[int, int] = {}  # emphasis closers: offset -> run length
     n, i = len(text), 0
 
-    def put(out: str, resume: int, **extra) -> None:
+    def put(out: str, resume: int, **extra: int | tuple[int, int] | None) -> None:
         chunks.append(Chunk(out, resume, **extra))
 
-    def chars(start: int, end: int, **extra) -> None:
+    def chars(start: int, end: int, **extra: int | tuple[int, int] | None) -> None:
         for k in range(start, end):
             put(escape_html(text[k]), k + 1, **extra)
 
@@ -758,7 +925,10 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
             i += 1
         elif char == "&" and (entity := ENTITY_RE.match(text, i)):
             decoded = html.unescape(entity.group())
-            put(escape_html(decoded) if decoded != entity.group() else "&amp;", entity.end() if decoded != entity.group() else i + 1)
+            put(
+                escape_html(decoded) if decoded != entity.group() else "&amp;",
+                entity.end() if decoded != entity.group() else i + 1,
+            )
             i = entity.end() if decoded != entity.group() else i + 1
         elif char == "[" or text.startswith("![", i):
             image = char == "!"
@@ -799,9 +969,10 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
                         earlier[3] = False
             i = tail
         elif char == "`":
-            run = BACKTICKS_RE.match(text, i)
-            assert run is not None
-            closer = next((r for r in BACKTICKS_RE.finditer(text, run.end()) if len(r.group()) == len(run.group())), None)
+            run = required(BACKTICKS_RE.match(text, i))
+            closer = next(
+                (r for r in BACKTICKS_RE.finditer(text, run.end()) if len(r.group()) == len(run.group())), None
+            )
             if closer is None:
                 put(run.group(), run.end())
                 i = run.end()
@@ -834,7 +1005,7 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
             i = end
         elif char in "*_~" and (run := re.compile(re.escape(char) + "+").match(text, i)):
             width = len(run.group())
-            tag_name = "del" if char == "~" else ("strong" if width >= 2 else "em")
+            tag_name = "del" if char == "~" else ("strong" if width >= STRONG_WIDTH else "em")
             nxt = text[run.end()] if run.end() < n else " "
             prev = text[i - 1] if i else " "
             if i in closers:
@@ -843,7 +1014,9 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
                 later = next(
                     (
                         r
-                        for r in re.finditer(re.escape(char * width) + r"(?!" + re.escape(char) + ")", text[run.end() :])
+                        for r in re.finditer(
+                            re.escape(char * width) + r"(?!" + re.escape(char) + ")", text[run.end() :]
+                        )
                         if not text[run.end() + r.start() - 1].isspace()
                         and not (char == "_" and run.end() + r.end() < n and text[run.end() + r.end()].isalnum())
                     ),
@@ -857,15 +1030,14 @@ def inline_chunks(text: str, labels: LinkLabels) -> list[Chunk]:
             else:
                 put(run.group(), run.end())
             i = run.end()
+        elif (bare_end := bare_autolink(text, i)) is not None and char != "&":
+            put(f'<a href="{href(text[i:bare_end])}">', i)
+            chars(i, bare_end)
+            put("</a>", bare_end)
+            i = bare_end
         else:
-            if (bare_end := bare_autolink(text, i)) is not None and char != "&":
-                put(f'<a href="{href(text[i:bare_end])}">', i)
-                chars(i, bare_end)
-                put("</a>", bare_end)
-                i = bare_end
-            else:
-                put(escape_html(char), i + 1)
-                i += 1
+            put(escape_html(char), i + 1)
+            i += 1
     return chunks
 
 
@@ -879,6 +1051,9 @@ def quoted_value_resume(text: str, raw: RawHtml) -> Chunk | None:
     the end tag of the paragraph). Return the piece of output that closes
     the tag, which says where the text resumes, or None if the paragraph
     does not close the value (then it hides all of it).
+
+    Returns:
+        The piece of output that closes the tag, or None.
     """
     for chunk in inline_chunks(text, raw.labels):
         raw.scan_tag(chunk.out, 0)
@@ -899,18 +1074,29 @@ INLINE_BOGUS_RE = re.compile(r"<\?[\s\S]*?\?>|<![A-Z]+[ \t\n\v\f\r][^>]*>|<!\[CD
 
 
 def reference_definition_value(text: str, i: int) -> tuple[str, str | None]:
-    """Return the destination and the title (None if it has none) of the link
-    reference definition at text[i] (see reference_definition_end)."""
-    label = REFERENCE_LABEL_RE.match(text, i)
-    assert label is not None
-    space = REFERENCE_SPACE_RE.match(text, label.end())
-    assert space is not None
+    """Parse the value of a link reference definition.
+
+    The definition is the one at text[i] (see reference_definition_end).
+
+    Args:
+        text: The paragraph text.
+        i: The offset of the definition.
+
+    Returns:
+        The destination and the title (None if it has none).
+
+    Raises:
+        AssertionError: If the definition is malformed (a bug in the scanner).
+    """
+    label = required(REFERENCE_LABEL_RE.match(text, i))
+    space = required(REFERENCE_SPACE_RE.match(text, label.end()))
     j = space.end()
     k = link_destination_end(text, j)
-    assert k is not None
+    if k is None:
+        msg = "link destination expected in a reference definition"
+        raise AssertionError(msg)
     dest = text[j:k].strip("<>")
-    space = REFERENCE_SPACE_RE.match(text, k)
-    assert space is not None
+    space = required(REFERENCE_SPACE_RE.match(text, k))
     title = REFERENCE_TITLE_RE.match(text, space.end()) if space.end() > k else None
     if title:
         rest = title.end()
@@ -922,21 +1108,28 @@ def reference_definition_value(text: str, i: int) -> tuple[str, str | None]:
 
 
 def reference_definition_lines(lines: list[str]) -> tuple[int, LinkLabels]:
-    """Return how many of a paragraph's first lines are link reference
-    definitions, which render nothing, titles included, and their labels
-    (normalized) with their destinations and titles (the first definition
-    of a label wins)."""
+    """Read the link reference definitions at the start of a paragraph.
+
+    Definitions render nothing, titles included. The first definition of a
+    label wins.
+
+    Args:
+        lines: The paragraph's lines.
+
+    Returns:
+        How many of the first lines are definitions, and their labels
+        (normalized) with their destinations and titles.
+    """
     text = "\n".join(line.lstrip(" \t") for line in lines)
     i, labels = 0, {}
     while i < len(text) and (end := reference_definition_end(text, i)) is not None:
-        label = REFERENCE_LABEL_RE.match(text, i)
-        assert label is not None
+        label = required(REFERENCE_LABEL_RE.match(text, i))
         labels.setdefault(normalize_label(label.group(1)), reference_definition_value(text, i))
         i = end
     return (len(lines) if i >= len(text) else text.count("\n", 0, i)), labels
 
 
-def paragraph_lines(
+def paragraph_lines(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements] -- single-pass paragraph scanner; splitting would obscure the state machine
     parts: list[tuple[str, bool]], raw: RawHtml, heading: bool = False
 ) -> tuple[str | None, list[tuple[str, bool]]]:
     """Resolve the inline comments, raw tags and code spans of one paragraph.
@@ -975,6 +1168,12 @@ def paragraph_lines(
     lines (split at the line breaks outside hidden spans), each with whether
     it may hold a declaration: it starts on an eligible line and its first
     visible character is not in a code span or a raw <pre> or <code>.
+
+    Returns:
+        The line to join to the previous one (None if there is none), and the visible lines.
+
+    Raises:
+        AssertionError: If an image opener has no saved state (a bug in the scanner).
     """
     if not heading:
         count, labels = reference_definition_lines([line for line, _ in parts])
@@ -1063,7 +1262,9 @@ def paragraph_lines(
                 continue
             start, image, _, saved = opener
             if image:
-                assert saved is not None
+                if saved is None:
+                    msg = "image opener without saved state"
+                    raise AssertionError(msg)
                 raw.stack[:] = saved[0]
                 raw.open_code = saved[1]
                 code_start = saved[2]
@@ -1081,7 +1282,7 @@ def paragraph_lines(
                     holes.pop(k, None)
             else:
                 hidden[start] = 1
-                skip = bytearray(a | b for a, b in zip(hidden, in_code))
+                skip = bytearray(a | b for a, b in zip(hidden, in_code, strict=False))
                 label_hide, label_subs = label_display(text, start + 1, i, skip)
                 for k in label_hide:
                     hidden[k] = 1
@@ -1091,7 +1292,7 @@ def paragraph_lines(
                     if not earlier[1]:
                         earlier[2] = False
             i = tail
-        elif not comment and (bogus := INLINE_BOGUS_RE.match(text, i)):
+        elif not comment and INLINE_BOGUS_RE.match(text, i):
             # Hidden up to its first ">", where a browser ends it.
             end = text.index(">", i) + 1
             hidden[i:end] = b"\1" * (end - i)
@@ -1134,8 +1335,7 @@ def paragraph_lines(
                     code_start = None
             i = tag.end()
         elif text[i] == "`":
-            run = BACKTICKS_RE.match(text, i)
-            assert run is not None
+            run = required(BACKTICKS_RE.match(text, i))
             closer = next(
                 (r for r in BACKTICKS_RE.finditer(text, run.end()) if len(r.group()) == len(run.group())),
                 None,
@@ -1181,13 +1381,22 @@ def paragraph_lines(
     return continuation, visible
 
 
-def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set[int], dict[int, str]]:
-    """The markup inside a link label text[start:end] that is not displayed.
+def label_display(  # ruff: ignore[complex-structure] -- one branch per kind of label markup
+    text: str, start: int, end: int, skip: bytearray
+) -> tuple[set[int], dict[int, str]]:
+    r"""Find the markup inside a link label text[start:end] that is not displayed.
 
-    Returns the offsets to hide (the "\\" of an escape, an emphasis mark, the
-    rest of a character reference) and the displayed text of each character
-    reference by its first offset. `skip` marks the offsets (a code span, a
-    tag) that stay as they are."""
+    Args:
+        text: The paragraph text.
+        start: The offset where the label starts.
+        end: The offset where the label ends.
+        skip: The offsets (a code span, a tag) that stay as they are.
+
+    Returns:
+        The offsets to hide (the "\" of an escape, an emphasis mark, the
+        rest of a character reference) and the displayed text of each
+        character reference by its first offset.
+    """
     hide: set[int] = set()
     subs: dict[int, str] = {}
     runs: list[tuple[int, str, int]] = []  # emphasis marks: (offset, mark, run length)
@@ -1218,7 +1427,7 @@ def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set
     for index, (offset, mark, width) in enumerate(runs):
         if offset in hide or width > (2 if mark == "~" else 3):
             continue
-        for later, (other, other_mark, other_width) in enumerate(runs[index + 1 :], index + 1):
+        for other, other_mark, other_width in runs[index + 1 :]:
             if other_mark == mark and other_width == width and other not in hide:
                 hide.update(range(offset, offset + width))
                 hide.update(range(other, other + width))
@@ -1227,9 +1436,18 @@ def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set
 
 
 def prose_lines(body: str) -> list[str]:
-    """Return the body lines that are not HTML comments or code examples (see
-    read_prose_lines), with the link reference labels defined anywhere in the
-    body, which decide what a paragraph renders to, found by reading it again."""
+    """Find the body lines that are not HTML comments or code examples.
+
+    See read_prose_lines. The link reference labels defined anywhere in the
+    body decide what a paragraph renders to, so they are found by reading it
+    again.
+
+    Args:
+        body: The PR description.
+
+    Returns:
+        The prose lines.
+    """
     labels: LinkLabels = {}
     for _ in range(4):
         lines, found = read_prose_lines(body, labels)
@@ -1239,7 +1457,7 @@ def prose_lines(body: str) -> list[str]:
     return lines
 
 
-def read_prose_lines(
+def read_prose_lines(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements] -- single-pass block scanner; splitting would obscure the container state
     body: str, labels: LinkLabels
 ) -> tuple[list[str], LinkLabels]:
     """Return the body lines that are not HTML comments or code examples.
@@ -1424,6 +1642,9 @@ def declarations(body: str) -> list[str]:
     A line is matched as rendered, without the placeholders the HTML drops;
     the placeholders in the value are put back, so validate() still finds an
     unfilled template in the reason. One before the key is not in the value.
+
+    Returns:
+        The declaration values.
     """
     values = []
     for line in prose_lines(body):
@@ -1444,12 +1665,29 @@ def declarations(body: str) -> list[str]:
 
 
 def normalize_placeholder(inner: str) -> str:
+    """Normalize the text of a template placeholder.
+
+    Args:
+        inner: The text between the angle brackets.
+
+    Returns:
+        The text lowercased, with whitespace collapsed.
+    """
     return re.sub(r"\s*/\s*", "/", re.sub(r"\s+", " ", inner.strip().lower()))
 
 
 def has_explanation(reason: str) -> bool:
-    # At least one letter or digit in any script. Not \w, which also matches
-    # "_": punctuation alone ("-", "___") is not an explanation.
+    r"""Whether the reason holds at least one letter or digit in any script.
+
+    Not \w, which also matches "_": punctuation alone ("-", "___") is not an
+    explanation.
+
+    Args:
+        reason: The reason of a declaration.
+
+    Returns:
+        True if the reason explains something.
+    """
     return any(char.isalnum() for char in reason)
 
 
@@ -1468,10 +1706,20 @@ def validate(value: str) -> str | None:
 
 
 def changed_from_git(base: str, head: str, cwd: str | None = None) -> list[str]:
+    """List the paths changed between two revisions.
+
+    Args:
+        base: The base revision.
+        head: The head revision.
+        cwd: The repository directory (the current one if None).
+
+    Returns:
+        The changed paths.
+    """
     # -z prints real paths, NUL-separated: without it Git C-quotes non-ASCII
     # names (core.quotePath) and they would not match the watched patterns.
-    out = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],
+    out = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed git arguments; revisions are passed as one argv item
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],  # ruff: ignore[start-process-with-partial-path] -- git on PATH
         check=True,
         capture_output=True,
         cwd=cwd,
@@ -1480,13 +1728,31 @@ def changed_from_git(base: str, head: str, cwd: str | None = None) -> list[str]:
 
 
 def read_text(path: str) -> str:
+    """Read a text file, or standard input for "-".
+
+    Args:
+        path: The file path, or "-".
+
+    Returns:
+        The text.
+    """
     if path == "-":
         return sys.stdin.read()
-    with open(path, encoding="utf-8") as handle:
-        return handle.read()
+    return pathlib.Path(path).read_text(encoding="utf-8")
 
 
-def check(changed: list[str], body: str, out=sys.stdout, err=sys.stderr) -> int:
+def check(changed: list[str], body: str, out: TextIO = sys.stdout, err: TextIO = sys.stderr) -> int:
+    """Check the PR description against the changed paths.
+
+    Args:
+        changed: The changed paths.
+        body: The PR description.
+        out: Where the success message goes.
+        err: Where the failure messages go.
+
+    Returns:
+        The exit status.
+    """
     prose = sorted(p for p in changed if matches(p, PROSE_PATTERNS))
     model = sorted(p for p in changed if matches(p, MODEL_PATTERNS))
     if not prose and not model:
@@ -1657,8 +1923,12 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "<details>\nModel-Impact: none -- <concrete reason the other side is unaffected> (TODO)\n</details>\n",
         1,
     ),
-    ("valid with a non-placeholder tag in the reason", "Model-Impact: none -- typo <span class=\"x\">only</span>\n", 0),
-    ("valid with a non-placeholder tag in an HTML block", "<details>\nModel-Impact: none -- typo <kbd>only</kbd>\n</details>\n", 0),
+    ("valid with a non-placeholder tag in the reason", 'Model-Impact: none -- typo <span class="x">only</span>\n', 0),
+    (
+        "valid with a non-placeholder tag in an HTML block",
+        "<details>\nModel-Impact: none -- typo <kbd>only</kbd>\n</details>\n",
+        0,
+    ),
     ("HTML comment only", f"<!-- {VALID_NONE} -->", 1),
     ("fenced block only", f"```\n{VALID_NONE}\n```", 1),
     ("tilde fence only", f"~~~~\n{VALID_NONE}\n~~~~", 1),
@@ -1848,7 +2118,11 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     # Raw HTML is tokenized as a browser does: attribute values, tags and
     # <pre>/<code> content are not body text, in HTML blocks and paragraphs.
-    ("valid after a comment opener in an attribute", '<div title="<!--">Summary</div>\n\nModel-Impact: none -- typo\n', 0),
+    (
+        "valid after a comment opener in an attribute",
+        '<div title="<!--">Summary</div>\n\nModel-Impact: none -- typo\n',
+        0,
+    ),
     (
         "duplicate around a comment opener in an attribute",
         'Model-Impact: updated -- a ↔ b\n\n<div title="<!--">Summary</div>\n\nModel-Impact: none -- typo\n',
@@ -1861,7 +2135,10 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     (
         "valid beside a raw pre/code example",
-        "<details>\n<pre><code>\n    Model-Impact: none -- typo\n</code></pre>\n</details>\n\nModel-Impact: none -- typo\n",
+        (
+            "<details>\n<pre><code>\n    Model-Impact: none -- typo\n"
+            "</code></pre>\n</details>\n\nModel-Impact: none -- typo\n"
+        ),
         0,
     ),
     (
@@ -1874,7 +2151,11 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'Model-Impact: updated -- a ↔ b\n\n<div title="a>b <!--">Summary</div>\n\nModel-Impact: none -- typo\n',
         1,
     ),
-    ("duplicate after an empty inline element", "Model-Impact: none -- typo\n\n<span></span>Model-Impact: updated -- a ↔ b\n", 1),
+    (
+        "duplicate after an empty inline element",
+        "Model-Impact: none -- typo\n\n<span></span>Model-Impact: updated -- a ↔ b\n",
+        1,
+    ),
     ("valid after an empty inline element", "<span></span>Model-Impact: none -- typo\n", 0),
     ("text before an inline element is not a line start only", "Summary <span></span>Model-Impact: none -- typo\n", 1),
     ("declaration in a multi-line attribute value only", '<div title="\nModel-Impact: none -- typo\n">x</div>\n', 1),
@@ -1895,7 +2176,10 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     (
         "duplicate beside an image alt that is a placeholder",
-        "Model-Impact: updated -- step \u2194 action\n\nModel-Impact: none -- typo ![<concrete reason the other side is unaffected>](diagram.png)\n",
+        (
+            "Model-Impact: updated -- step \u2194 action\n\n"
+            "Model-Impact: none -- typo ![<concrete reason the other side is unaffected>](diagram.png)\n"
+        ),
         1,
     ),
     ("inline raw code in a paragraph only", "<code>Model-Impact: none -- typo</code>\n", 1),
@@ -1904,8 +2188,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     # at the start of a line.
     ("declaration after a filtered closing tag only", "<script>x\n</script>Model-Impact: none -- typo\n", 1),
     ("valid after a filtered closing tag on its own line", "<script>x\n</script>\nModel-Impact: none -- typo\n", 0),
-    ("declaration after a filtered closing tag in a details block only", "<details>\n</textarea>Model-Impact: none -- typo\n</details>\n", 1),
-    ("valid after an unclosed filtered closing tag", "<details>\n</script\nModel-Impact: none -- typo\n</details>\n", 0),
+    (
+        "declaration after a filtered closing tag in a details block only",
+        "<details>\n</textarea>Model-Impact: none -- typo\n</details>\n",
+        1,
+    ),
+    (
+        "valid after an unclosed filtered closing tag",
+        "<details>\n</script\nModel-Impact: none -- typo\n</details>\n",
+        0,
+    ),
     ("valid after a filtered tag, which is text", "<script>x</script>\n\nModel-Impact: none -- typo\n", 0),
     # A comment or tag spanning lines is removed with its line breaks: the
     # text after it joins the line it opened on, kept whole.
@@ -1929,13 +2221,33 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     # ignored, and <address> closes a paragraph but is dropped in a <div>.
     ("declaration joined to text by a dropped tag only", "Summary<link>Model-Impact: none -- typo\n", 1),
     ("valid declaration split by a dropped tag", "Model-<link>Impact: none -- typo\n", 0),
-    ("valid beside a declaration joined by a dropped tag", "Model-Impact: updated -- step ↔ action\n\nSummary<link>Model-Impact: none -- typo\n", 0),
-    ("declaration joined by a dropped tag in an HTML block only", "<div>Summary<link>Model-Impact: none -- typo</div>\n", 1),
+    (
+        "valid beside a declaration joined by a dropped tag",
+        "Model-Impact: updated -- step ↔ action\n\nSummary<link>Model-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "declaration joined by a dropped tag in an HTML block only",
+        "<div>Summary<link>Model-Impact: none -- typo</div>\n",
+        1,
+    ),
     ("declaration after a closing tag with no open element only", "Summary</li>Model-Impact: none -- typo\n", 1),
     ("valid after a tag that closes the paragraph", "Summary<address>Model-Impact: none -- typo\n", 0),
-    ("declaration after two tags that close the paragraph only", "Summary<address>x<address>Model-Impact: none -- typo\n", 1),
-    ("valid declaration split by a second tag that closes the paragraph", "Summary<address>Model-<address>Impact: none -- typo\n", 0),
-    ("declaration after a dropped tag in an HTML block only", "<div>Summary<address>Model-Impact: none -- typo</div>\n", 1),
+    (
+        "declaration after two tags that close the paragraph only",
+        "Summary<address>x<address>Model-Impact: none -- typo\n",
+        1,
+    ),
+    (
+        "valid declaration split by a second tag that closes the paragraph",
+        "Summary<address>Model-<address>Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "declaration after a dropped tag in an HTML block only",
+        "<div>Summary<address>Model-Impact: none -- typo</div>\n",
+        1,
+    ),
     ("valid after the closing tag of an open block", "<div>\n\nSummary</div>Model-Impact: none -- typo\n", 0),
     ("valid after a br tag in an HTML block", "<div>Summary<br>Model-Impact: none -- typo</div>\n", 0),
     ("declaration split by a br tag in an HTML block only", "<div>Model-<br>Impact: none -- typo</div>\n", 1),
@@ -1971,7 +2283,11 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     # A closing tag closes only an open element of its name: "</pre>" leaves
     # a <code> open.
-    ("declaration in raw code after an unmatched closing tag only", "<code>\n</pre>\nModel-Impact: none -- typo\n</code>\n", 1),
+    (
+        "declaration in raw code after an unmatched closing tag only",
+        "<code>\n</pre>\nModel-Impact: none -- typo\n</code>\n",
+        1,
+    ),
     (
         "valid beside raw code after an unmatched closing tag",
         "<code>\n</pre>\nModel-Impact: none -- typo\n</code>\n\nModel-Impact: updated -- a ↔ b\n",
@@ -1980,10 +2296,17 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("inline raw code after an unmatched closing tag only", "<code>x</pre>\nModel-Impact: none -- typo</code>\n", 1),
     # The '"' of a generated link closes an attribute value left open in raw
     # HTML: the link text and the lines after it are shown.
-    ("valid after a link closes an open attribute", '<div title="unfinished\n\n[guide](url)\nModel-Impact: updated -- step ↔ action\n', 0),
+    (
+        "valid after a link closes an open attribute",
+        '<div title="unfinished\n\n[guide](url)\nModel-Impact: updated -- step ↔ action\n',
+        0,
+    ),
     (
         "duplicate after a link closes an open attribute",
-        'Model-Impact: none -- typo\n\n<div title="unfinished\n\n[guide](url)\nModel-Impact: updated -- step ↔ action\n',
+        (
+            'Model-Impact: none -- typo\n\n<div title="unfinished\n'
+            "\n[guide](url)\nModel-Impact: updated -- step ↔ action\n"
+        ),
         1,
     ),
     (
@@ -2003,17 +2326,29 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         'Model-Impact: none -- typo\n\nSummary [guide](guide "<code>")\nModel-Impact: updated -- step ↔ action\n',
         1,
     ),
-    ("declaration in a multi-line link title only", 'Summary [guide](guide "notes\nModel-Impact: none -- typo\n")\n', 1),
+    (
+        "declaration in a multi-line link title only",
+        'Summary [guide](guide "notes\nModel-Impact: none -- typo\n")\n',
+        1,
+    ),
     (
         "valid beside a declaration in a multi-line link title",
         'Model-Impact: updated -- a ↔ b\n\nSummary [guide](guide "notes\nModel-Impact: none -- typo\n")\n',
         0,
     ),
-    ("valid after a link title left open, which is text", 'Summary [guide](guide "notes\nModel-Impact: none -- typo\n', 0),
+    (
+        "valid after a link title left open, which is text",
+        'Summary [guide](guide "notes\nModel-Impact: none -- typo\n',
+        0,
+    ),
     # A link cannot contain a link: once "[guide](g)" forms, the outer "["
     # is text and so is the "(...)" after it. An image's label is its alt
     # attribute, not text.
-    ('valid after a link nested in brackets', 'Summary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n', 0),
+    (
+        "valid after a link nested in brackets",
+        'Summary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n',
+        0,
+    ),
     # A link label shows its text without emphasis marks, escapes or
     # character references: the declaration inside it is displayed.
     ("declaration in a bold inline link label only", "[**Model-Impact: none -- typo**](doc)\n", 0),
@@ -2034,15 +2369,25 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "Model-Impact: updated -- step ↔ action\n\n[Model&#45;Impact: none -- typo](doc)\n",
         1,
     ),
-    ("declaration in a bold reference link label only", "[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n", 0),
+    (
+        "declaration in a bold reference link label only",
+        "[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n",
+        0,
+    ),
     (
         "duplicate of a declaration in a bold reference link label",
-        "Model-Impact: updated -- step ↔ action\n\n[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            "[**Model-Impact: none -- typo**]: doc\n\n[**Model-Impact: none -- typo**]\n"
+        ),
         1,
     ),
     (
         "duplicate after a link nested in brackets",
-        'Model-Impact: updated -- step ↔ action\n\nSummary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n',
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            'Summary [outer [guide](g)](x "note\nModel-Impact: none -- typo\n")\n'
+        ),
         1,
     ),
     ("declaration in an image's alt text only", "Summary ![a<br>Model-Impact: none -- typo](diagram.png)\n", 1),
@@ -2055,20 +2400,32 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("valid after an image", "Summary ![a](d.png)<br>Model-Impact: none -- typo\n", 0),
     # An image's alt text is an attribute: a paragraph-closing tag in it does
     # not close the implicit paragraph, so the body tag still does.
-    ("declaration after a body tag that follows an image alt tag", "Summary ![x<address>](img)<address>Model-Impact: none -- typo\n", 0),
+    (
+        "declaration after a body tag that follows an image alt tag",
+        "Summary ![x<address>](img)<address>Model-Impact: none -- typo\n",
+        0,
+    ),
     (
         "duplicate after a body tag that follows an image alt tag",
         "Model-Impact: updated -- step ↔ action\n\nSummary ![x<address>](img)<address>Model-Impact: none -- typo\n",
         1,
     ),
-    ("declaration in the title of a link around an image only", 'Summary [![logo](a.png)](https://x.org "t\nModel-Impact: none -- typo\n")\n', 1),
+    (
+        "declaration in the title of a link around an image only",
+        'Summary [![logo](a.png)](https://x.org "t\nModel-Impact: none -- typo\n")\n',
+        1,
+    ),
     ("declaration in a processing instruction only", "Summary <?example\nModel-Impact: none -- typo\n?>\n", 1),
     (
         "valid beside a declaration in a processing instruction",
         "Model-Impact: updated -- a ↔ b\n\nSummary <?example\nModel-Impact: none -- typo\n?>\n",
         0,
     ),
-    ("valid after an unclosed processing instruction, which is text", "Summary <?example\nModel-Impact: none -- typo\n", 0),
+    (
+        "valid after an unclosed processing instruction, which is text",
+        "Summary <?example\nModel-Impact: none -- typo\n",
+        0,
+    ),
     # Only "<!" with uppercase letters and a space is a declaration in GFM:
     # "<!abc" is escaped text, in a paragraph or at a block's start.
     ("valid after a lowercase declaration, which is text", "Summary <!abc note\nModel-Impact: none -- typo\nend>\n", 0),
@@ -2077,8 +2434,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         "Model-Impact: updated -- step ↔ action\n\nSummary <!abc note\nModel-Impact: none -- typo\nend>\n",
         1,
     ),
-    ("valid after a declaration-like word, which is text", "Summary <!ABCx note\nModel-Impact: none -- typo\nend>\n", 0),
-    ("declaration name then ideographic space is text", "Summary <!ABC\u3000note\nModel-Impact: none -- typo\nend>\n", 0),
+    (
+        "valid after a declaration-like word, which is text",
+        "Summary <!ABCx note\nModel-Impact: none -- typo\nend>\n",
+        0,
+    ),
+    (
+        "declaration name then ideographic space is text",
+        "Summary <!ABC\u3000note\nModel-Impact: none -- typo\nend>\n",
+        0,
+    ),
     ("declaration name then no-break space is text", "Summary <!ABC\u00a0note\nModel-Impact: none -- typo\nend>\n", 0),
     ("declaration name then tab hides", "Summary <!ABC\tnote\nModel-Impact: none -- typo\nend>\n", 1),
     ("declaration in a declaration only", "Summary <!ABC note\nModel-Impact: none -- typo\nend>\n", 1),
@@ -2101,46 +2466,69 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     # so a decoded quote closes an open attribute (as on GitHub).
     (
         "valid after a decoded quote in a reference title closes an attribute",
-        "[g]: doc \"it&apos;s\"\n\n<div title='unfinished\n\n[g]\nModel-Impact: none -- typo\n",
+        '[g]: doc "it&apos;s"\n\n<div title=\'unfinished\n\n[g]\nModel-Impact: none -- typo\n',
         0,
     ),
     (
         "duplicate after a decoded quote in a reference title closes an attribute",
-        "Model-Impact: updated -- step ↔ action\n\n[g]: doc \"it&apos;s\"\n\n<div title='unfinished\n\n[g]\nModel-Impact: none -- typo\n",
+        (
+            'Model-Impact: updated -- step ↔ action\n\n[g]: doc "it&apos;s"\n'
+            "\n<div title='unfinished\n\n[g]\nModel-Impact: none -- typo\n"
+        ),
         1,
     ),
-    ("valid after a reference with a one-line title", '[guide]: https://example.org "title"\nModel-Impact: none -- typo\n', 0),
+    (
+        "valid after a reference with a one-line title",
+        '[guide]: https://example.org "title"\nModel-Impact: none -- typo\n',
+        0,
+    ),
     ("valid after a reference without a title", "[guide]: https://example.org\nModel-Impact: none -- typo\n", 0),
-    ("valid after a reference and a blank line", "[guide]: <https://example.org> 'title'\n\nModel-Impact: none -- typo\n", 0),
-    ("valid after an unclosed reference title, which is text", '[guide]: https://example.org "x\nModel-Impact: none -- typo\n', 0),
+    (
+        "valid after a reference and a blank line",
+        "[guide]: <https://example.org> 'title'\n\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "valid after an unclosed reference title, which is text",
+        '[guide]: https://example.org "x\nModel-Impact: none -- typo\n',
+        0,
+    ),
     # A destination ends only at an ASCII space or control character, so a
     # Unicode space (U+3000 here) is part of it and the title after it counts.
     (
         "declaration in a reference title after a non-ASCII path only",
-        "[guide]: docs/日本語　版 \"notes\nModel-Impact: none -- typo\n\"\n",
+        '[guide]: docs/日本語　版 "notes\nModel-Impact: none -- typo\n"\n',
         1,
     ),
     (
         "valid beside a reference title after a non-ASCII path",
-        "Model-Impact: updated -- a ↔ b\n\n[guide]: docs/日本語　版 \"notes\nModel-Impact: none -- typo\n\"\n",
+        'Model-Impact: updated -- a ↔ b\n\n[guide]: docs/日本語　版 "notes\nModel-Impact: none -- typo\n"\n',
         0,
     ),
-    ("valid after a reference with a non-ASCII path", "[guide]: docs/日本語　版 \"notes\"\nModel-Impact: none -- typo\n", 0),
+    (
+        "valid after a reference with a non-ASCII path",
+        '[guide]: docs/日本語　版 "notes"\nModel-Impact: none -- typo\n',
+        0,
+    ),
     # A destination nests parentheses at most 32 deep, as on GitHub: at 33 the
     # reference (or inline link) is not one and the declaration is visible.
     (
         "declaration visible after a reference destination nested 33 deep",
-        '[guide]: a' + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        "[guide]: a" + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n"\n',
         0,
     ),
     (
         "declaration hidden in a reference title after a destination nested 32 deep",
-        '[guide]: a' + "(" * 32 + "b" + ")" * 32 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        "[guide]: a" + "(" * 32 + "b" + ")" * 32 + ' "notes\nModel-Impact: none -- typo\n"\n',
         1,
     ),
     (
         "declaration visible beside a valid one after a destination nested 33 deep",
-        'Model-Impact: updated -- step ↔ action\n\n[guide]: a' + "(" * 33 + "b" + ")" * 33 + ' "notes\nModel-Impact: none -- typo\n"\n',
+        "Model-Impact: updated -- step ↔ action\n\n[guide]: a"
+        + "(" * 33
+        + "b"
+        + ")" * 33
+        + ' "notes\nModel-Impact: none -- typo\n"\n',
         1,
     ),
     (
@@ -2154,25 +2542,51 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         1,
     ),
     ("valid after a label that is not a reference", "[note]:\nModel-Impact: none -- typo\n", 0),
-    ("declaration only in a reference image alt", "[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 1),
-    ("declaration in a reference image alt beside a valid one", "Model-Impact: updated -- step ↔ action\n\n[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n", 0),
-    ("declaration in a label with a reference link inside", '[guide]: g\n\nSummary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n', 0),
-    ("declaration beside a valid one in a label with a reference link inside", 'Model-Impact: updated -- step ↔ action\n\n[guide]: g\n\nSummary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n', 1),
+    (
+        "declaration only in a reference image alt",
+        "[fig]: diagram.png\n\nSummary ![a<br>Model-Impact: none -- typo][fig]\n",
+        1,
+    ),
+    (
+        "declaration in a reference image alt beside a valid one",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n[fig]: diagram.png\n"
+            "\nSummary ![a<br>Model-Impact: none -- typo][fig]\n"
+        ),
+        0,
+    ),
+    (
+        "declaration in a label with a reference link inside",
+        '[guide]: g\n\nSummary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n',
+        0,
+    ),
+    (
+        "declaration beside a valid one in a label with a reference link inside",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n[guide]: g\n\n"
+            'Summary [outer [guide]](x "note\nModel-Impact: none -- typo\n")\n'
+        ),
+        1,
+    ),
     ("declaration as ordinary link text", "[Model-Impact: none -- typo](doc)\n", 0),
-    ("declaration as link text beside a valid one", "Model-Impact: updated -- step ↔ action\n\n[Model-Impact: none -- typo](doc)\n", 1),
+    (
+        "declaration as link text beside a valid one",
+        "Model-Impact: updated -- step ↔ action\n\n[Model-Impact: none -- typo](doc)\n",
+        1,
+    ),
     ("declaration as reference link text", "[guide]: g\n\n[Model-Impact: none -- typo][guide]\n", 0),
     (
-        'open double-quoted value not closed by a link example in a code span',
+        "open double-quoted value not closed by a link example in a code span",
         '<div title="unfinished\n\n`[guide](url)`\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open double-quoted value closed by a real inline link',
+        "open double-quoted value closed by a real inline link",
         '<div title="unfinished\n\n[guide](url)\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open double-quoted value closed by a real reference link',
+        "open double-quoted value closed by a real reference link",
         '[guide]: doc\n\n<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
         0,
     ),
@@ -2193,7 +2607,10 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     (
         "unfinished inline link falls back to a shortcut reference declaration with another declaration",
-        "Model-Impact: updated -- step ↔ action\n\n[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo](unfinished",
+        (
+            "Model-Impact: updated -- step ↔ action\n\n"
+            "[Model-Impact: none -- typo]: doc\n\n[Model-Impact: none -- typo](unfinished"
+        ),
         1,
     ),
     (
@@ -2203,96 +2620,105 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ),
     (
         "open double-quoted value closed by a shortcut reference with an unfinished inline link, another declaration",
-        'Model-Impact: updated -- step ↔ action\n\n[guide]: doc\n\n<div title="unfinished\n\n[guide](x\nModel-Impact: none -- typo\n',
+        (
+            "Model-Impact: updated -- step ↔ action\n\n[guide]: doc\n\n"
+            '<div title="unfinished\n\n[guide](x\nModel-Impact: none -- typo\n'
+        ),
         1,
     ),
     (
-        'open double-quoted value not closed by an undefined reference',
+        "open double-quoted value not closed by an undefined reference",
         '<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open double-quoted value not closed by a reference example in a code span',
+        "open double-quoted value not closed by a reference example in a code span",
         '[guide]: doc\n\n<div title="unfinished\n\n`[guide]`\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open single-quoted value closed by an apostrophe in the text',
+        "open single-quoted value closed by an apostrophe in the text",
         "<div title='unfinished\n\nit's fine\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'open single-quoted value with no apostrophe stays open',
+        "open single-quoted value with no apostrophe stays open",
         "<div title='unfinished\n\nit is fine\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'open single-quoted value closed by an apostrophe in a code span',
+        "open single-quoted value closed by an apostrophe in a code span",
         "<div title='unfinished\n\n`it's`\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'open value not closed by a bare URL without a domain',
+        "open value not closed by a bare URL without a domain",
         '<div title="unfinished\n\nhttps://.\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open value closed by a bare URL with a domain',
+        "open value closed by a bare URL with a domain",
         '<div title="unfinished\n\nhttps://a.b\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value not closed by a bare URL whose domain has an underscore',
+        "open value not closed by a bare URL whose domain has an underscore",
         '<div title="unfinished\n\nhttps://a_b.c x\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open value closed by an uppercase-scheme URL',
+        "open value closed by an uppercase-scheme URL",
         '<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value closed by an uppercase-scheme URL, U-prefixed',
-        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n',
+        "open value closed by an uppercase-scheme URL, U-prefixed",
+        (
+            'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n'
+            "\nHTTP://example.com\nModel-Impact: none -- typo\n"
+        ),
         1,
     ),
     (
-        'open value closed by an ftp URL',
+        "open value closed by an ftp URL",
         '<div title="unfinished\n\nftp://example.com\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value closed by an ftp URL, U-prefixed',
-        'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\nftp://example.com\nModel-Impact: none -- typo\n',
+        "open value closed by an ftp URL, U-prefixed",
+        (
+            'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n'
+            "\nftp://example.com\nModel-Impact: none -- typo\n"
+        ),
         1,
     ),
     (
-        'open value not closed by an email ending in a digit',
+        "open value not closed by an email ending in a digit",
         '<div title="unfinished\n\na@b.c1\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open value not closed by an email ending in a digit, U-prefixed',
+        "open value not closed by an email ending in a digit, U-prefixed",
         'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b.c1\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value closed by an email with a digit inside the last label',
+        "open value closed by an email with a digit inside the last label",
         '<div title="unfinished\n\na@b.c1d\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value closed by an email with a digit inside the last label, U-prefixed',
+        "open value closed by an email with a digit inside the last label, U-prefixed",
         'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b.c1d\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'open value closed by an email with an underscore in the domain',
+        "open value closed by an email with an underscore in the domain",
         '<div title="unfinished\n\na@b_c.d\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open value closed by an email with an underscore in the domain, U-prefixed',
+        "open value closed by an email with an underscore in the domain, U-prefixed",
         'Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\na@b_c.d\nModel-Impact: none -- typo\n',
         1,
     ),
@@ -2307,279 +2733,303 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
         0,
     ),
     (
-        'open single-quoted value closed by an apostrophe in a reference link title',
-        '[guide]: doc "it\'s fine"\n\n<div title=\'unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
+        "open single-quoted value closed by an apostrophe in a reference link title",
+        "[guide]: doc \"it's fine\"\n\n<div title='unfinished\n\n[guide]\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'open double-quoted value closed by a double quote in a reference link title',
-        "[guide]: doc 'say \"hi\"'\n\n<div title=\"unfinished\n\n[guide]\nModel-Impact: none -- typo\n",
+        "open double-quoted value closed by a double quote in a reference link title",
+        '[guide]: doc \'say "hi"\'\n\n<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
         0,
     ),
     (
-        'open single-quoted value stays open over a reference link with a plain title',
-        "[guide]: doc \"fine\"\n\n<div title='unfinished\n\n[guide]\nModel-Impact: none -- typo\n",
+        "open single-quoted value stays open over a reference link with a plain title",
+        '[guide]: doc "fine"\n\n<div title=\'unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
         1,
     ),
     (
-        'pre closed by the end tag of its ancestor, declaration after it',
-        '<div><pre>example</div>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of its ancestor, declaration after it",
+        "<div><pre>example</div>\n\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'pre closed by the end tag of its ancestor, duplicate declaration',
-        'Model-Impact: updated -- a ↔ b\n\n<div><pre>example</div>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of its ancestor, duplicate declaration",
+        "Model-Impact: updated -- a ↔ b\n\n<div><pre>example</div>\n\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'pre closed by the end tag of a removed ancestor, declaration after it',
-        '<article><pre>example</article>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of a removed ancestor, declaration after it",
+        "<article><pre>example</article>\n\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'pre closed by the end tag of a removed ancestor, duplicate declaration',
-        'Model-Impact: updated -- a ↔ b\n\n<article><pre>example</article>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of a removed ancestor, duplicate declaration",
+        "Model-Impact: updated -- a ↔ b\n\n<article><pre>example</article>\n\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'pre closed by the end tag of a removed hgroup ancestor, declaration after it',
-        '<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of a removed hgroup ancestor, declaration after it",
+        "<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'pre closed by the end tag of a removed hgroup ancestor, duplicate declaration',
-        'Model-Impact: updated -- step \u2194 action\n\n<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of a removed hgroup ancestor, duplicate declaration",
+        "Model-Impact: updated -- step \u2194 action\n\n<hgroup><pre>example</hgroup>\n\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'declarations inside a pre that an unrelated end tag does not close',
-        '<article><pre>\nModel-Impact: none -- typo\n</section>\n\nModel-Impact: updated -- a ↔ b\n',
+        "declarations inside a pre that an unrelated end tag does not close",
+        "<article><pre>\nModel-Impact: none -- typo\n</section>\n\nModel-Impact: updated -- a ↔ b\n",
         1,
     ),
     (
-        'pre closed by its own end tag, declaration after it',
-        '<div><pre>example</pre></div>\n\nModel-Impact: none -- typo\n',
+        "pre closed by its own end tag, declaration after it",
+        "<div><pre>example</pre></div>\n\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'declaration inside a pre that an ancestor end tag does not close',
-        '<div><pre>\nModel-Impact: none -- typo\n</div>\n\nModel-Impact: updated -- a ↔ b\n',
+        "declaration inside a pre that an ancestor end tag does not close",
+        "<div><pre>\nModel-Impact: none -- typo\n</div>\n\nModel-Impact: updated -- a ↔ b\n",
         0,
     ),
     (
-        'pre closed by the end tag of the p that its start tag closed',
-        '<div><p><pre>x</p>\nModel-Impact: none -- typo\n',
+        "pre closed by the end tag of the p that its start tag closed",
+        "<div><p><pre>x</p>\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'code reopened after the end tag of its ancestor stays code',
-        '<p><code>x</p>\nModel-Impact: none -- typo\n',
+        "code reopened after the end tag of its ancestor stays code",
+        "<p><code>x</p>\nModel-Impact: none -- typo\n",
         1,
     ),
     (
-        'code closed by its own end tag after an ancestor end tag',
-        '<div><code>x</div></code>\nModel-Impact: none -- typo\n',
+        "code closed by its own end tag after an ancestor end tag",
+        "<div><code>x</div></code>\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'closing tag name with U+017F is not a filtered tag, so the declaration shows',
-        '<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n',
+        "closing tag name with U+017F is not a filtered tag, so the declaration shows",
+        "<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n",
         0,
     ),
     (
-        'closing tag name with U+017F, duplicate declaration',
-        'Model-Impact: updated -- a ↔ b\n\n<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n',
+        "closing tag name with U+017F, duplicate declaration",
+        "Model-Impact: updated -- a ↔ b\n\n<details>\n</\u017fcript>Model-Impact: none -- typo\n</details>\n",
         1,
     ),
     (
-        'U+017F in a type 1 start tag is not an HTML block, so the fenced declaration shows',
-        '<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n',
+        "U+017F in a type 1 start tag is not an HTML block, so the fenced declaration shows",
+        "<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n",
         1,
     ),
     (
-        'U+017F in a type 1 start tag, duplicate declaration',
-        'Model-Impact: updated -- step ↔ action\n\n<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n',
+        "U+017F in a type 1 start tag, duplicate declaration",
+        "Model-Impact: updated -- step ↔ action\n\n<\u017fcript>\n```\nModel-Impact: none -- typo\n```\n",
         0,
     ),
     (
-        'U+212A in a type 6 start tag is not an HTML block, so the fenced declaration shows',
-        '<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n',
+        "U+212A in a type 6 start tag is not an HTML block, so the fenced declaration shows",
+        "<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n",
         1,
     ),
     (
-        'U+212A in a type 6 start tag, duplicate declaration',
-        'Model-Impact: updated -- step ↔ action\n\n<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n',
+        "U+212A in a type 6 start tag, duplicate declaration",
+        "Model-Impact: updated -- step ↔ action\n\n<bloc\u212aquote>\n```\nModel-Impact: none -- typo\n```\n",
         0,
     ),
     (
-        'closing script tag with a Unicode space is not escaped, so the declaration shows',
-        '<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n',
+        "closing script tag with a Unicode space is not escaped, so the declaration shows",
+        "<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n",
         0,
     ),
     (
-        'closing script tag with a Unicode space, duplicate declaration',
-        'Model-Impact: updated -- a ↔ b\n\n<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n',
+        "closing script tag with a Unicode space, duplicate declaration",
+        "Model-Impact: updated -- a ↔ b\n\n<details>\n</script\u3000>Model-Impact: none -- typo\n</details>\n",
         1,
     ),
     (
-        'closing script tag with an ASCII space is escaped, so the declaration is hidden',
-        '<details>\n</script >Model-Impact: none -- typo\n</details>\n',
+        "closing script tag with an ASCII space is escaped, so the declaration is hidden",
+        "<details>\n</script >Model-Impact: none -- typo\n</details>\n",
         1,
     ),
     (
-        'closing script tag with an ASCII space is escaped, a declaration beside it counts once',
-        'Model-Impact: updated -- a ↔ b\n\n<details>\n</script >Model-Impact: none -- typo\n</details>\n',
+        "closing script tag with an ASCII space is escaped, a declaration beside it counts once",
+        "Model-Impact: updated -- a ↔ b\n\n<details>\n</script >Model-Impact: none -- typo\n</details>\n",
         0,
     ),
     (
-        'closing script tag with a form feed is not escaped',
-        '<details>\n</script\x0c>Model-Impact: none -- typo\n</details>\n',
+        "closing script tag with a form feed is not escaped",
+        "<details>\n</script\x0c>Model-Impact: none -- typo\n</details>\n",
         0,
     ),
     (
-        'self-closing script tag is escaped',
-        '<details>\n<script/>Model-Impact: none -- typo\n</details>\n',
+        "self-closing script tag is escaped",
+        "<details>\n<script/>Model-Impact: none -- typo\n</details>\n",
         1,
     ),
     (
-        'a tag whose name is followed by a slash and more is not escaped',
-        '<details>\n<textarea/x>Model-Impact: none -- typo\n</details>\n',
+        "a tag whose name is followed by a slash and more is not escaped",
+        "<details>\n<textarea/x>Model-Impact: none -- typo\n</details>\n",
         0,
     ),
     (
-        'a tag name runs past a Unicode space, so it does not break the line',
-        '<details>\nIntro <div\u3000x>Model-Impact: none -- typo\n</details>\n',
+        "a tag name runs past a Unicode space, so it does not break the line",
+        "<details>\nIntro <div\u3000x>Model-Impact: none -- typo\n</details>\n",
         1,
     ),
     (
-        'marker character inside the key is kept and breaks the declaration',
-        'Model-\ue000Impact: none -- typo\n',
+        "marker character inside the key is kept and breaks the declaration",
+        "Model-\ue000Impact: none -- typo\n",
         1,
     ),
     (
-        'marker character inside the key does not fabricate a second declaration',
-        'Model-Impact: updated -- a ↔ b\n\nModel-\ue000Impact: none -- typo\n',
+        "marker character inside the key does not fabricate a second declaration",
+        "Model-Impact: updated -- a ↔ b\n\nModel-\ue000Impact: none -- typo\n",
         0,
     ),
     (
-        'reference label with U+E002 does not match a use label with U+E000',
-        '[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        "reference label with U+E002 does not match a use label with U+E000",
+        "[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n",
         1,
     ),
     (
-        'reference label with U+E002 does not match a use label with U+E000, U-prefixed',
-        'Model-Impact: updated -- step ↔ action\n\n[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        "reference label with U+E002 does not match a use label with U+E000, U-prefixed",
+        "Model-Impact: updated -- step ↔ action\n\n[\ue002]: g\n\n[Model-Impact: none -- typo][\ue000]\n",
         0,
     ),
     (
-        'reference label with U+E003 does not match a use label with U+E001',
-        '[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n',
+        "reference label with U+E003 does not match a use label with U+E001",
+        "[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n",
         1,
     ),
     (
-        'reference label with U+E003 does not match a use label with U+E001, U-prefixed',
-        'Model-Impact: updated -- step ↔ action\n\n[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n',
+        "reference label with U+E003 does not match a use label with U+E001, U-prefixed",
+        "Model-Impact: updated -- step ↔ action\n\n[\ue003]: g\n\n[Model-Impact: none -- typo][\ue001]\n",
         0,
     ),
     (
-        'reference label with U+E000 matches a use label with U+E000',
-        '[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        "reference label with U+E000 matches a use label with U+E000",
+        "[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n",
         0,
     ),
     (
-        'reference label with U+E000 matches a use label with U+E000, U-prefixed',
-        'Model-Impact: updated -- step ↔ action\n\n[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n',
+        "reference label with U+E000 matches a use label with U+E000, U-prefixed",
+        "Model-Impact: updated -- step ↔ action\n\n[\ue000]: g\n\n[Model-Impact: none -- typo][\ue000]\n",
         1,
     ),
     (
-        'closing marker character inside the key is kept and breaks the declaration',
-        'Model-\ue001Impact: none -- typo\n',
+        "closing marker character inside the key is kept and breaks the declaration",
+        "Model-\ue001Impact: none -- typo\n",
         1,
     ),
     (
-        'placeholder glued before a second declaration does not hide it',
-        'Model-Impact: updated -- a ↔ b\n\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n',
+        "placeholder glued before a second declaration does not hide it",
+        "Model-Impact: updated -- a ↔ b\n\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n",
         1,
     ),
     (
-        'placeholder glued before a second declaration in an HTML block does not hide it',
-        '<div>\nModel-Impact: updated -- a ↔ b\n\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n',
+        "placeholder glued before a second declaration in an HTML block does not hide it",
+        (
+            "<div>\nModel-Impact: updated -- a ↔ b\n\n"
+            "<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n"
+        ),
         1,
     ),
     (
-        'placeholder before the only declaration in an HTML block is not part of it',
-        '<div>\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n',
+        "placeholder before the only declaration in an HTML block is not part of it",
+        "<div>\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n</div>\n",
         0,
     ),
     (
-        'placeholder before the only declaration in a paragraph is not part of it',
-        '<concrete reason the other side is unaffected>Model-Impact: none -- typo\n',
+        "placeholder before the only declaration in a paragraph is not part of it",
+        "<concrete reason the other side is unaffected>Model-Impact: none -- typo\n",
         0,
     ),
     (
-        'known placeholder inside the reason is rejected',
-        'Model-Impact: none -- <concrete reason the other side is unaffected> typo\n',
+        "known placeholder inside the reason is rejected",
+        "Model-Impact: none -- <concrete reason the other side is unaffected> typo\n",
         1,
     ),
     (
-        'known placeholder inside the reason of a declaration in an HTML block is rejected',
-        '<div>\nModel-Impact: none -- <concrete reason the other side is unaffected> typo\n</div>\n',
+        "known placeholder inside the reason of a declaration in an HTML block is rejected",
+        "<div>\nModel-Impact: none -- <concrete reason the other side is unaffected> typo\n</div>\n",
         1,
     ),
     (
-        'placeholder glued before a declaration in code is not counted',
-        'Model-Impact: updated -- a ↔ b\n\n```\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n```\n',
+        "placeholder glued before a declaration in code is not counted",
+        (
+            "Model-Impact: updated -- a ↔ b\n\n```\n"
+            "<concrete reason the other side is unaffected>Model-Impact: none -- typo\n```\n"
+        ),
         0,
     ),
     (
-        'placeholder glued before a declaration in a comment is not counted',
-        'Model-Impact: updated -- a ↔ b\n\n<!--\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n-->\n',
+        "placeholder glued before a declaration in a comment is not counted",
+        (
+            "Model-Impact: updated -- a ↔ b\n\n<!--\n"
+            "<concrete reason the other side is unaffected>Model-Impact: none -- typo\n-->\n"
+        ),
         0,
     ),
     (
-        'placeholder glued before a declaration in a reference title is not counted',
-        'Model-Impact: updated -- a ↔ b\n\n[g]: d "t\n<concrete reason the other side is unaffected>Model-Impact: none -- typo\n"\n',
+        "placeholder glued before a declaration in a reference title is not counted",
+        (
+            'Model-Impact: updated -- a ↔ b\n\n[g]: d "t\n'
+            '<concrete reason the other side is unaffected>Model-Impact: none -- typo\n"\n'
+        ),
         0,
     ),
     (
-        'declaration in a reference title after a path with DEL only',
+        "declaration in a reference title after a path with DEL only",
         '[guide]: docs/a\x7fb "notes\nModel-Impact: none -- typo\n"\n',
         1,
     ),
     (
-        'valid beside a reference title after a path with DEL',
+        "valid beside a reference title after a path with DEL",
         'Model-Impact: updated -- a ↔ b\n\n[guide]: docs/a\x7fb "notes\nModel-Impact: none -- typo\n"\n',
         0,
     ),
     (
-        'valid after a reference with a path with DEL',
-        '[guide]: docs/a\x7fb\nModel-Impact: none -- typo\n',
+        "valid after a reference with a path with DEL",
+        "[guide]: docs/a\x7fb\nModel-Impact: none -- typo\n",
         0,
     ),
     (
-        'declaration in an inline link title after a path with DEL only',
+        "declaration in an inline link title after a path with DEL only",
         '[guide](docs/a\x7fb "notes\nModel-Impact: none -- typo\n")\n',
         1,
     ),
     (
-        'valid beside an inline link title after a path with DEL',
+        "valid beside an inline link title after a path with DEL",
         'Model-Impact: updated -- a ↔ b\n\n[guide](docs/a\x7fb "notes\nModel-Impact: none -- typo\n")\n',
         0,
     ),
     (
-        'declaration in a reference title after a path with a control character only',
+        "declaration in a reference title after a path with a control character only",
         '[guide]: docs/a\x01b "notes\nModel-Impact: none -- typo\n"\n',
         1,
     ),
     (
-        'valid after a reference whose path ends at a tab',
+        "valid after a reference whose path ends at a tab",
         '[guide]: docs/a\t"notes"\nModel-Impact: none -- typo\n',
         0,
     ),
     ("valid after many unclosed image openers", "Summary " + "![" * 50 + "\nModel-Impact: none -- typo\n", 0),
-    ("declaration after many unclosed U-prefixed image openers", "Summary " + "U![" * 50 + "\nModel-Impact: none -- typo\n", 0),
-    ("declaration in an alt text after many unclosed image openers", "Summary " + "![" * 50 + " ![a](d.png)\nModel-Impact: none -- typo\n", 0),
-    ("declaration only in an alt text after unclosed image openers", "Summary " + "![" * 20 + "![a<br>Model-Impact: none -- typo](d.png)\n", 1),
+    (
+        "declaration after many unclosed U-prefixed image openers",
+        "Summary " + "U![" * 50 + "\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "declaration in an alt text after many unclosed image openers",
+        "Summary " + "![" * 50 + " ![a](d.png)\nModel-Impact: none -- typo\n",
+        0,
+    ),
+    (
+        "declaration only in an alt text after unclosed image openers",
+        "Summary " + "![" * 20 + "![a<br>Model-Impact: none -- typo](d.png)\n",
+        1,
+    ),
 )
 WATCHED_PATHS = (
     "README.md",
@@ -2590,12 +3040,19 @@ WATCHED_PATHS = (
     "spec/日本語.md",
     "spec/with space.md",
 )
+# The most memory the unclosed-image-opener check may peak at.
+IMAGE_OPENER_PEAK_BYTES = 180_000
 UNWATCHED_PATHS = ("skills/issue-to-pr/SKILL.md", "spec.md", "docs/README.md")
 
 
-def self_test() -> int:
+def self_test() -> int:  # ruff: ignore[complex-structure] -- a flat sequence of independent checks
+    """Run the fixtures and the git and memory checks.
+
+    Returns:
+        The exit status: 0 when every case passes.
+    """
     failures: list[str] = []
-    sink = open(os.devnull, "w", encoding="utf-8")
+    sink = io.StringIO()
 
     def expect(name: str, changed: list[str], body: str, expected: int) -> None:
         got = check(changed, body, out=sink, err=sink)
@@ -2616,8 +3073,8 @@ def self_test() -> int:
     prose_lines("![" * 400)
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
-    if peak > 180_000:
-        failures.append(f"unclosed image openers: peak {peak} bytes, expected under 180000")
+    if peak > IMAGE_OPENER_PEAK_BYTES:
+        failures.append(f"unclosed image openers: peak {peak} bytes, expected under {IMAGE_OPENER_PEAK_BYTES}")
 
     # Real git output: non-ASCII and space-containing paths must not be
     # C-quoted, and a rename must report its watched source path.
@@ -2625,42 +3082,45 @@ def self_test() -> int:
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
         def run(*args: str) -> str:
-            return subprocess.run(
-                [*git, *args], cwd=repo, check=True, capture_output=True, text=True
-            ).stdout.strip()
+            return subprocess.run([*git, *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed git arguments
 
         run("init", "-q")
-        os.makedirs(os.path.join(repo, "spec"))
-        os.makedirs(os.path.join(repo, "docs"))
-        with open(os.path.join(repo, "spec", "old.md"), "w", encoding="utf-8") as handle:
-            handle.write("model notes\n" * 20)
+        (pathlib.Path(repo) / "spec").mkdir(parents=True)
+        (pathlib.Path(repo) / "docs").mkdir(parents=True)
+        (pathlib.Path(repo) / "spec" / "old.md").write_text("model notes\n" * 20, encoding="utf-8")
         run("add", "-A")
         run("commit", "-q", "-m", "base")
         base = run("rev-parse", "HEAD")
         for name in ("日本語.md", "with space.md"):
-            with open(os.path.join(repo, "spec", name), "w", encoding="utf-8") as handle:
-                handle.write("x\n")
+            (pathlib.Path(repo) / "spec" / name).write_text("x\n", encoding="utf-8")
         run("mv", "spec/old.md", "docs/old.md")
         run("add", "-A")
         run("commit", "-q", "-m", "head")
         head = run("rev-parse", "HEAD")
         changed = changed_from_git(base, head, cwd=repo)
-        for path in ("spec/日本語.md", "spec/with space.md", "spec/old.md"):
-            if path not in changed:
-                failures.append(f"git diff: {path!r} missing from {changed!r}")
+        failures.extend(
+            f"git diff: {path!r} missing from {changed!r}"
+            for path in ("spec/日本語.md", "spec/with space.md", "spec/old.md")
+            if path not in changed
+        )
         expect("git paths need a declaration", changed, "", 1)
 
     sink.close()
     for failure in failures:
-        print(f"model-impact self-test: FAIL {failure}", file=sys.stderr)
+        sys.stderr.write(f"model-impact self-test: FAIL {failure}\n")
     if failures:
         return 1
     total = len(FIXTURES) + len(WATCHED_PATHS) + len(UNWATCHED_PATHS) + 1
-    print(f"model-impact self-test: OK ({total} cases)")
+    sys.stdout.write(f"model-impact self-test: OK ({total} cases)\n")
     return 0
 
 
 def main() -> int:
+    """Run the check or the self-test from the command line.
+
+    Returns:
+        The exit status.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--base")
     parser.add_argument("--head")

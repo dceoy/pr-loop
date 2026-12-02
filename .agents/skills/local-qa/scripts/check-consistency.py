@@ -134,7 +134,7 @@ MODEL_CONSTANTS = {
     "MaxPasses": "pr-loop multi-PR graph passes",
 }
 MODEL_ONLY_CONSTANTS = {"MaxEnvEvents"}
-CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.M)
+CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.MULTILINE)
 # The whole right-hand side of the Terminal definition: everything up to the
 # next definition, a module separator, or a section keyword at column 0.
 # Blank lines do not end a TLA+ definition, so they stay in the match, as
@@ -145,7 +145,7 @@ TLA_TERMINAL_RE = re.compile(
     r"^Terminal[ \t]*==(.*?)"
     r"(?=\n(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?[ \t]*==|-{4,}|={4,}"
     r"|(?:CONSTANTS?|VARIABLES?|ASSUME|THEOREM|LOCAL|INSTANCE)\b)|\Z)",
-    re.M | re.S,
+    re.MULTILINE | re.DOTALL,
 )
 # The right-hand side must be exactly one set literal of
 # plain strings. Any other expression, such as a union, a defined name, or a
@@ -210,11 +210,17 @@ TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
 def blank_tla_comments(tla: str) -> str:
-    """Replace every TLA+ comment with spaces, keeping newlines and offsets.
+    r"""Replace every TLA+ comment with spaces, keeping newlines and offsets.
 
-    A lexical pass: block comments "(* ... *)" nest, "\\*" comments run to
+    A lexical pass: block comments "(* ... *)" nest, "\*" comments run to
     the end of the line, and comment delimiters inside a string literal are
     string content. An unterminated block comment blanks the rest.
+
+    Args:
+        tla: The TLA+ source text.
+
+    Returns:
+        The source with every comment replaced by spaces.
     """
     out = list(tla)
     i, n, depth = 0, len(tla), 0
@@ -273,7 +279,7 @@ def terminal_error(tla: str, canonical: tuple[str, ...]) -> tuple[int, str | Non
     if not literal:
         return line, (
             f"cannot interpret 'Terminal == {' '.join(match.group(1).split())}'; "
-            "it must be a single set literal of strings such as {\"success\", \"stopped\"}"
+            'it must be a single set literal of strings such as {"success", "stopped"}'
         )
     terminal = TLA_STRING_RE.findall(literal.group(1) or "")
     if set(terminal) != set(canonical) or len(terminal) != len(canonical):
@@ -332,16 +338,21 @@ TERMINAL_FIXTURES: tuple[tuple[str, str, bool], ...] = (
 
 
 def self_test() -> int:
+    """Run the terminal-literal fixtures.
+
+    Returns:
+        The exit status: 0 when every fixture behaves as expected.
+    """
     failures = []
     for name, tla, ok in TERMINAL_FIXTURES:
         _, error = terminal_error(tla, STATUSES["pr-loop"])
         if (error is None) != ok:
             failures.append(f"{name}: {'passed' if error is None else error}, expected {'pass' if ok else 'fail'}")
     for failure in failures:
-        print(f"consistency self-test: FAIL {failure}", file=sys.stderr)
+        sys.stderr.write(f"consistency self-test: FAIL {failure}\n")
     if failures:
         return 1
-    print(f"consistency self-test: OK ({len(TERMINAL_FIXTURES)} cases)")
+    sys.stdout.write(f"consistency self-test: OK ({len(TERMINAL_FIXTURES)} cases)\n")
     return 0
 
 
@@ -602,8 +613,9 @@ class Checker:
     # TLA+ model -----------------------------------------------------------
 
     def check_model(self) -> None:
+        """Check the TLA+ model's config constants against the docs."""
         cfg = self.text(SPEC_CFG)
-        section = re.search(r"^CONSTANTS\b(.*?)(?=^[A-Z]+\b|\Z)", cfg, re.M | re.S)
+        section = re.search(r"^CONSTANTS\b(.*?)(?=^[A-Z]+\b|\Z)", cfg, re.MULTILINE | re.DOTALL)
         found = {
             m.group(1): (int(m.group(2)), self.line_of(cfg, section.start(1) + m.start()))
             for m in CFG_CONSTANT_RE.finditer(section.group(1) if section else "")
@@ -668,7 +680,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
     if sys.argv[1:]:
-        print("usage: check-consistency.py [--self-test]", file=sys.stderr)
+        sys.stderr.write("usage: check-consistency.py [--self-test]\n")
         return 2
     # .agents/skills/local-qa/scripts/check-consistency.py sits four levels below the repository root.
     return Checker(Path(__file__).resolve().parents[4]).run()
