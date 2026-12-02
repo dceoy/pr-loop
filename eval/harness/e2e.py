@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from result import (
     IDENTITY_FIELDS,
     REPORT_INSTRUCTIONS,
+    RESULT_BLOCK_RE,
     JsonObject,
     JsonValue,
     diagnostics_redacted,
@@ -76,6 +77,8 @@ REPO_RE = re.compile(
 SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGNORECASE)
 SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
 MIN_SECRET_LENGTH = 8
+# One JSON string literal: no raw quote, backslash, or control character, and only the escapes that JSON defines.
+JSON_STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
 REDACTED = "[REDACTED]"
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -801,6 +804,39 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     return value
 
 
+def redact_transcript(text: str, secrets: Sequence[str]) -> str:
+    r"""Redact an agent's output stream, decoding what it wrote as JSON before secrets are looked for in it.
+
+    JSON can spell one string in many ways (``\u0026`` for ``&``, ``\/`` for any ``/``, upper- or lower-case hex), so
+    no list of spellings covers what a reader gets back by decoding it. Each ``RESULT_BLOCK_RE`` block that is valid
+    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; then every JSON string
+    literal elsewhere (in a block that is not valid JSON, or in other output) whose decoded value holds a secret is
+    replaced by the literal of its redacted value; finally the text as a whole is redacted.
+
+    Returns:
+        The text, with no secret left in it as written or as any JSON string in it decodes.
+    """
+    pieces: list[str] = []
+    last = 0
+    for block in RESULT_BLOCK_RE.finditer(text):
+        try:
+            value = json.loads(block.group(1))
+        except (ValueError, RecursionError):
+            continue  # not JSON: its string literals are redacted one by one below
+        pieces += [text[last : block.start(1)], json.dumps(redact(value, secrets), indent=2) + "\n"]
+        last = block.end(1)
+    text = "".join([*pieces, text[last:]])
+    text = JSON_STRING_RE.sub(lambda literal: _redacted_literal(literal.group(0), secrets), text)
+    return cast("str", redact(text, secrets))
+
+
+def _redacted_literal(literal: str, secrets: Sequence[str]) -> str:
+    """Return a JSON string literal as it is, or as the literal of its redacted value when it decodes to a secret."""
+    decoded = cast("str", json.loads(literal))
+    redacted = redact(decoded, secrets)
+    return literal if redacted == decoded else json.dumps(redacted)
+
+
 def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
     """Redact a scenario's report, leaving its own keys and the fields the harness owns (``HARNESS_REPORT_FIELDS``).
 
@@ -1474,7 +1510,7 @@ def _execute(
         failures.append(f"the agent exited with status {proc.returncode}")
     if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
         for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
-            write_output(out_dir, name, cast("str", redact(text, secrets)))
+            write_output(out_dir, name, redact_transcript(text, secrets))
 
     live = target.github.snapshot(state.prs)
     report["live"] = live

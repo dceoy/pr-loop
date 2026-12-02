@@ -96,7 +96,7 @@ account: no workflow or bot publishes pr-review reviews here, so do not treat a
 review from any other account as reusable provenance.
 """
 
-_FENCE_RE = re.compile(r"^```" + re.escape(RESULT_INFO_STRING) + r"[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+RESULT_BLOCK_RE = re.compile(r"^```" + re.escape(RESULT_INFO_STRING) + r"[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 _REF_RE = re.compile(r"\$\{([^}]+)\}")
 _PR_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -156,7 +156,7 @@ def parse_result(transcript: str, expected_prs: Sequence[str] | None = None) -> 
     Raises:
         ResultError: If there is no block, it is not JSON, or it fails validation.
     """
-    blocks = _FENCE_RE.findall(transcript)
+    blocks = RESULT_BLOCK_RE.findall(transcript)
     if not blocks:
         msg = f"no ```{RESULT_INFO_STRING} block in the agent output"
         raise ResultError(msg)

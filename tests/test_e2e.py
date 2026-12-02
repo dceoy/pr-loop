@@ -887,6 +887,76 @@ class TestProxyAndJsonRedaction:
         with pytest.raises(result_module.ResultError, match=r"status 'odd' not in"):
             result_module.validate_result(result_of([pr_entry(1)], status="odd"))
 
+    # A pseudo credential with a non-ASCII letter, an ampersand, and two slashes, and spellings of it that a JSON
+    # writer may produce and that are written out here by hand: \u escapes (upper-case hex too) and only one of the
+    # two slashes escaped. Each decodes to ESCAPED_WORD.
+    ESCAPED_WORD = "Zürich&key/20/26"
+    SPELLINGS = (
+        r"Z\u00FCrich\u0026key\/20/26",
+        r"Z\u00fcrich&key/20\/26",
+        r"Zürich\u0026key/20/26",
+    )
+
+    @pytest.mark.parametrize("spelling", SPELLINGS)
+    def test_every_json_string_in_a_transcript_is_redacted_as_it_decodes(self, spelling: str) -> None:
+        """A valid Result, a Result that is not valid JSON, and JSON printed elsewhere all decode without the secret."""
+        assert json.loads(f'"{spelling}"') == self.ESCAPED_WORD  # the input really spells the secret
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {self.ESCAPED_WORD})
+        transcript = (
+            f'gh said {{"token": "{spelling}"}}\n'
+            "```json pr-loop-result\n"
+            f'{{"status": "stopped", "outstanding": ["key {spelling} rejected"], "{spelling}": 1}}\n'
+            "```\n"
+            "```json pr-loop-result\n"
+            f'{{"status": "stopped", "outstanding": ["again {spelling}"],}}\n'
+            "```\n"
+        )
+        stored = e2e.redact_transcript(transcript, secrets)
+        printed, valid, invalid = stored.split("\n```json pr-loop-result\n")
+        assert json.loads(printed.removeprefix("gh said ")) == {"token": "[REDACTED]"}
+        assert json.loads(valid.split("\n```", 1)[0]) == {
+            "status": "stopped",
+            "outstanding": ["key [REDACTED] rejected"],
+            "[REDACTED]": 1,
+        }
+        assert json.loads(invalid.split("\n```", 1)[0].replace("],}", "]}")) == {
+            "status": "stopped",
+            "outstanding": ["again [REDACTED]"],
+        }
+        assert spelling not in stored
+        assert self.ESCAPED_WORD not in stored
+
+    def test_a_transcript_without_secrets_in_its_json_is_stored_as_written(self) -> None:
+        """Only a JSON string that decodes to a secret is rewritten; other literals and a valid Result keep their text.
+
+        The valid Result is written again by ``json.dumps``, so it decodes to the same value.
+        """
+        transcript = 'note {"a": "b\\u0026c"}\n```json pr-loop-result\n{"status": "stopped"}\n```\n'
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"])
+        assert stored.startswith('note {"a": "b\\u0026c"}\n')
+        assert result_block(stored) == {"status": "stopped"}
+
+    def test_a_result_spelled_with_json_escapes_is_redacted_in_the_stored_transcript(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The agent's Result spells a passed value with escapes; the stored Result decodes without it."""
+        monkeypatch.setenv("MODEL_AUTH", self.ESCAPED_WORD)
+        spelling = self.SPELLINGS[0]
+
+        def leaking(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            output = agent_output(result_of(entries, outstanding=["key PLACEHOLDER rejected"]))
+            return output.replace("PLACEHOLDER", spelling)  # written as the agent wrote it, not by json.dumps
+
+        fake.agent = leaking
+        args = run_args(tmp_path, agent_env=["MODEL_AUTH"], save_transcripts=True)
+        report = e2e.run_scenario(load_all(["stale-head"])[0], args, TOKENS, "run5r")
+        assert report["result"]["outstanding"] == ["key [REDACTED] rejected"]
+        transcript = (tmp_path / "stale-head" / "agent-output.txt").read_text(encoding="utf-8")
+        assert result_block(transcript)["outstanding"] == ["key [REDACTED] rejected"]
+        assert spelling not in transcript
+        assert self.ESCAPED_WORD not in json.dumps(result_block(transcript), ensure_ascii=False)
+
     @pytest.mark.parametrize("value", ['say "hi"/bye\\now', "café/☃-value"], ids=["escapes", "non-ascii"])
     def test_every_json_spelling_of_a_secret_is_redacted(self, value: str) -> None:
         """ASCII-only or not, with ``/`` escaped or not: each JSON string of the secret becomes ``"[REDACTED]"``."""
