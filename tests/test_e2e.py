@@ -1123,19 +1123,44 @@ class TestProxyAndJsonRedaction:
         stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=60)
         assert stored == "x" * 60 + e2e.TRANSCRIPT_CUT.format(limit=60)
 
-    def test_a_result_too_deeply_nested_to_redact_is_left_out_with_a_note_not_redacted_as_prose(self) -> None:
+    NOTED = "value [REDACTED]\n```json pr-loop-result\n" + e2e.UNREDACTABLE_RESULT + "```\nafter [REDACTED]\n"
+
+    @staticmethod
+    def stored_with_number_at_depth(depth: int) -> str:
+        """Return the stored transcript of a Result that nests ``12345678``, a passed value, ``depth`` arrays deep."""
+        deep = "[" * depth + "12345678" + "]" * depth
+        transcript = f"value 12345678\n```json pr-loop-result\n{deep}\n```\nafter 12345678\n"
+        return e2e.redact_transcript(transcript, ["12345678"])
+
+    def test_a_result_too_deeply_nested_to_redact_is_left_out_with_a_note_not_redacted_as_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A block that decodes but cannot be redacted and written again is not treated as text that is not JSON.
 
         Redacted as prose, its number equal to a passed value would become an unquoted ``[REDACTED]``; instead the
-        block's body is replaced by a note, and the prose around it is still redacted.
+        block's body is replaced by a note, and the prose around it is still redacted. The block decodes on every
+        Python; the redaction after decoding is what runs out of recursion (``too_deep``).
         """
-        deep = "[" * 1100 + "12345678" + "]" * 1100
-        assert json.loads(deep)  # the block is valid JSON that the decoder accepts
-        transcript = f"value 12345678\n```json pr-loop-result\n{deep}\n```\nafter 12345678\n"
-        stored = e2e.redact_transcript(transcript, ["12345678"])
-        assert stored == (
-            "value [REDACTED]\n```json pr-loop-result\n" + e2e.UNREDACTABLE_RESULT + "```\nafter [REDACTED]\n"
-        )
+        monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        assert self.stored_with_number_at_depth(1) == self.NOTED
+
+    def test_the_deepest_result_this_python_decodes_is_left_out_with_a_note(self) -> None:
+        """The deepest block, up to 1,100 arrays, that the harness decodes on this Python is stored as the note.
+
+        How deep a block decodes depends on the Python: CPython 3.11's decoder counts each array against the recursion
+        limit (about 1,000 levels in all), while 3.14's decodes 1,100. The depth is therefore found through the harness
+        itself (a block it does not decode is redacted as prose, its number replaced); at that depth, redacting the
+        decoded value needs more recursion than is left, so the block is stored as the note, not redacted as prose.
+        """
+
+        def decoded(depth: int) -> bool:
+            return "[[REDACTED]" not in self.stored_with_number_at_depth(depth)
+
+        low, high = 1, 1100
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if decoded(middle) else (low, middle - 1)
+        assert self.stored_with_number_at_depth(low) == self.NOTED
 
     def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
         """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""
