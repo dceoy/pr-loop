@@ -689,7 +689,9 @@ def escape_html(value: str) -> str:
 
 
 def normalize_label(label: str) -> str:
-    return " ".join(label.split()).casefold()
+    """Collapse only the whitespace GFM collapses in labels (space, tab, CR,
+    LF); U+00A0, form feed, vertical tab and Unicode spaces stay distinct."""
+    return re.sub(r"[ \t\r\n]+", " ", label.strip(" \t\r\n")).casefold()
 
 
 def reference_link_end(text: str, label_start: int, close: int, labels: LinkLabels) -> int | None:
@@ -2111,6 +2113,16 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         'open double-quoted value closed by a real reference link',
         '[guide]: doc\n\n<div title="unfinished\n\n[guide]\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        "reference label with no-break space does not match a spaced definition",
+        "[a b]: doc\n\n[Model-Impact: none -- typo][a\u00a0b]",
+        1,
+    ),
+    (
+        "reference label with no-break space does not match a spaced definition, another declaration",
+        "Model-Impact: updated -- step ↔ action\n\n[a b]: doc\n\n[Model-Impact: none -- typo][a\u00a0b]",
         0,
     ),
     (
