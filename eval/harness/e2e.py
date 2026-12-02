@@ -488,15 +488,23 @@ class LiveGitHub:
         before it. The PR is read again after the evidence and must still have the same head, base, test-merge commit,
         and branch refs as the read the evidence was taken for.
 
+        A PR whose mergeability was decided before the evidence was read and is ``null`` again on the read after it
+        (GitHub computing the same pair again) is not scored on that ``null``: the read after the evidence becomes the
+        first read of the next attempt, which waits for the verdict (``_settled_pull``) and then reads the reviews and
+        CI again.
+
         Returns:
             The PR view, its review views, and the latest evidence per target SHA and scope.
 
         Raises:
-            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes during every
-                attempt, so no stable set of evidence exists.
+            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes, or its decided
+                mergeability is ``null`` again after the evidence, during every attempt, so no stable set of evidence
+                exists.
         """
+        undecided: JsonObject | None = None  # a read after the evidence whose mergeability went back to null
         for _ in range(SNAPSHOT_ATTEMPTS):
-            first = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            first = undecided or self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            undecided = None
             pr = self._settled_pull(number, first)
             if _evidence_binding(pr) != _evidence_binding(first):
                 continue  # the PR moved while its mergeability was awaited; its verdict belongs to another pair
@@ -517,6 +525,9 @@ class LiveGitHub:
             again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             if _evidence_binding(again) != _evidence_binding(pr):
                 continue  # the PR moved while it was read; what was read describes a head that is no longer live
+            if again.get("mergeable") is None and pr.get("mergeable") is not None:
+                undecided = again  # the verdict the evidence was read under is gone; wait for the next one, then reread
+                continue
             # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
             view: JsonObject = {
                 "number": number,
@@ -532,7 +543,10 @@ class LiveGitHub:
                 "merge_coverage": coverage,
             }
             return view, [review_view(r) for r in reviews], latest_checks(evidence)
-        msg = f"{alias} (#{number}) changed head, base, test-merge commit, or branch during {SNAPSHOT_ATTEMPTS} reads"
+        msg = (
+            f"{alias} (#{number}) changed head, base, test-merge commit, or branch, or went back to an undecided "
+            f"mergeability, during {SNAPSHOT_ATTEMPTS} reads"
+        )
         raise RuntimeError(msg)
 
     def _settled_pull(self, number: int, pr: JsonObject) -> JsonObject:

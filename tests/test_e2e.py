@@ -492,7 +492,9 @@ class TestLiveGitHub:
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
         fake.moving_pulls.add(7)
         with pytest.raises(
-            RuntimeError, match=r"feature \(#7\) changed head, base, test-merge commit, or branch during 3 reads"
+            RuntimeError,
+            match=r"feature \(#7\) changed head, base, test-merge commit, or branch, "
+            r"or went back to an undecided mergeability, during 3 reads",
         ):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
 
@@ -1839,6 +1841,45 @@ class TestCommands:
         fake.moving_pulls.add(1)
         fake.mergeable_reads[1] = [None]
         with pytest.raises(RuntimeError, match="changed head, base"):
+            e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
+
+    def test_a_mergeability_that_goes_back_to_null_after_the_evidence_is_awaited_and_the_evidence_read_again(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``true`` before the reviews and CI are read, ``null`` after them, then ``true`` again, for the same pair.
+
+        The ``null`` is not scored: GitHub's next verdict is awaited, and the reviews and CI are read again after it, so
+        a review and a failed re-run that land while GitHub recomputes are what the snapshot holds.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [True, None, True]
+        fake.checks_by_sha[HEAD_SHA] = [success_run(7)]
+
+        def while_recomputing(number: int, reads: int) -> None:
+            if (number, reads) == (1, 3):  # the read that waits for the verdict after the null
+                fake.add_review(1, "reviewer-user", "CHANGES_REQUESTED", HEAD_SHA, "please fix")
+                fake.checks_by_sha[HEAD_SHA].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+        fake.on_pull_read = while_recomputing
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert live["pr"]["feature"]["mergeable"] is True
+        # The first read (true), the read after the evidence (null), the re-read (true), and the confirming read.
+        assert self.pull_reads(fake, 1) == 4
+        assert [review["state"] for review in live["reviews"]["feature"]] == ["CHANGES_REQUESTED"]
+        assert [(check["id"], check["conclusion"]) for check in live["checks"]["feature"]] == [(8, "failure")]
+
+    def test_a_mergeability_that_keeps_going_back_to_null_is_not_scored(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A verdict that is ``null`` again after the evidence on every attempt leaves no stable snapshot."""
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [True, None] * e2e.SNAPSHOT_ATTEMPTS
+        with pytest.raises(RuntimeError, match="went back to an undecided mergeability, during 3 reads"):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
         assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
 
