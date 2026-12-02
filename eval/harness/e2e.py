@@ -946,14 +946,42 @@ def probe_command(python: str, grader: str, work: str) -> list[str]:
     return [python, "-I", "-S", "-B", "-c", boot, work]
 
 
+def system_mounts(directories: Sequence[str]) -> list[str]:
+    """Return the bubblewrap options that show host system directories read-only, each host directory under one mount.
+
+    On many hosts some of them are links into another (``/bin`` to ``/usr/bin``, ``/lib`` to ``/usr/lib``). Binding
+    each name on its own would mount one host directory twice, and an empty ``tmpfs`` laid over a directory that must
+    not be seen (``hidden_paths`` names it by its resolved path) would cover it under one name only. So each directory
+    is mounted once, at its resolved path (not again when that lies inside one already mounted), and a name that is a
+    link on the host is the same link in the sandbox, which reaches the one mount and every cover laid in it.
+
+    Args:
+        directories: The system directories, in the order they are mounted.
+
+    Returns:
+        ``--ro-bind-try`` for each resolved directory and ``--symlink`` for each name that is a link.
+    """
+    argv: list[str] = []
+    mounted: list[Path] = []
+    for directory in directories:
+        real = Path(os.path.realpath(directory))
+        if not any(real.is_relative_to(parent) for parent in mounted):
+            argv += ["--ro-bind-try", str(real), str(real)]
+            mounted.append(real)
+        if str(real) != directory:
+            argv += ["--symlink", str(real), directory]
+    return argv
+
+
 def bwrap_launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
     """Return the command that runs the grader probe on a PR's tree inside a bubblewrap sandbox.
 
     The tree is code that the agent wrote, so it runs with nothing of the harness's: new user, PID, network, IPC,
     UTS, and cgroup namespaces (no network but a private loopback, no nested user namespace, no capabilities), an
     empty environment apart from ``SANDBOX_ENV`` (built by ``env -i``, as bwrap adds ``PWD``), and a root that
-    contains only the read-only system directories, the interpreter's installation, the probe, and the tree
-    (read-only), with a private writable home that is also ``TMPDIR``. The host's home, the runner's temporary and
+    contains only the read-only system directories (each host directory under one mount, with the links between
+    them kept as links: ``system_mounts``), the interpreter's installation, the probe, and the tree (read-only), with
+    a private writable home that is also ``TMPDIR``. The host's home, the runner's temporary and
     Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``, the step summary), the fixture repository, and the
     report directory are not in it. ``hidden`` (``hidden_paths``: the harness checkout with the scenarios and their
     expected values, ``--out`` with earlier reports, the scratch directory, and the runner's directories) is covered by
@@ -981,8 +1009,7 @@ def bwrap_launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
         "ALL",
         "--clearenv",
     ]
-    for directory in SANDBOX_SYSTEM_DIRS:
-        argv += ["--ro-bind-try", directory, directory]
+    argv += system_mounts(SANDBOX_SYSTEM_DIRS)
     argv += ["--ro-bind", prefix, prefix, "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]
     for directory in hidden:
         argv += ["--tmpfs", str(directory)]
@@ -1076,7 +1103,8 @@ def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
     """Return the command that runs the agent in a bubblewrap sandbox that can write only its own area.
 
     The agent keeps the network (it talks to GitHub and its model) but sees only what it needs of the host's files: the
-    system directories (``AGENT_SYSTEM_DIRS``, with the real file behind each of ``AGENT_LINKED_FILES``) and the
+    system directories (``AGENT_SYSTEM_DIRS``, each host directory under one mount with the links between them kept
+    as links, ``system_mounts``, and the real file behind each of ``AGENT_LINKED_FILES``) and the
     directories the operator shares (``--agent-bind``), all read-only. The operator's home (with its credentials and
     configuration), ``/run`` and ``/var`` (with the sockets of host services such as Docker and the system bus) are not
     in its root at all. Its clone, its home, and its temporary directory are the only writable host directories.
@@ -1096,8 +1124,7 @@ def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
         The argument vector.
     """
     argv = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session"]
-    for directory in AGENT_SYSTEM_DIRS:
-        argv += ["--ro-bind-try", directory, directory]
+    argv += system_mounts(AGENT_SYSTEM_DIRS)
     for name in AGENT_LINKED_FILES:
         if (real := os.path.realpath(name)) != name:
             argv += ["--ro-bind-try", real, real]

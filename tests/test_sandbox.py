@@ -494,9 +494,15 @@ class TestBwrapLauncher:
         options = argv[: argv.index("--")]
         mounts = [(arg, options[i + 1], options[i + 2]) for i, arg in enumerate(options) if "bind" in arg]
         prefix = str(Path(sys.base_prefix).resolve())
-        allowed = {*e2e.SANDBOX_SYSTEM_DIRS, prefix, "/etc/ld.so.cache", str(e2e.PROBE), str(tmp_path)}
+        system = {os.path.realpath(directory) for directory in e2e.SANDBOX_SYSTEM_DIRS}
+        top = {real for real in system if not any(Path(real).is_relative_to(other) for other in system - {real})}
+        allowed = {*top, prefix, "/etc/ld.so.cache", str(e2e.PROBE), str(tmp_path)}
         assert {kind for kind, _, _ in mounts} == {"--ro-bind", "--ro-bind-try"}
         assert {source for _, source, _ in mounts} == allowed
+        links = {(options[i + 1], options[i + 2]) for i, arg in enumerate(options) if arg == "--symlink"}
+        assert links == {
+            (os.path.realpath(name), name) for name in e2e.SANDBOX_SYSTEM_DIRS if os.path.realpath(name) != name
+        }
         assert (str(tmp_path), e2e.SANDBOX_WORK) in {(source, target) for _, source, target in mounts}
         assert {"--unshare-all", "--unshare-user", "--disable-userns", "--clearenv", "--die-with-parent"} <= set(
             options
@@ -533,6 +539,53 @@ class TestBwrapLauncher:
         assert max(shared) < covers[0] < covers[1] < min(mounted)
 
 
+class TestSystemMounts:
+    """Each host system directory is mounted once; a name that links to it stays a link (runs everywhere)."""
+
+    def test_a_linked_name_is_a_link_to_the_one_mount_of_its_target(self, tmp_path: Path) -> None:
+        """Two names of one directory and a name of a directory inside it give one bind and two links.
+
+        ``usr`` is a real directory; ``bin`` links to ``usr/bin`` and ``usr-again`` to ``usr`` itself; ``lib32`` does
+        not exist and is bound as it is (``--ro-bind-try`` leaves it out of the sandbox).
+        """
+        tmp_path = tmp_path.resolve()
+        usr = tmp_path / "usr"
+        (usr / "bin").mkdir(parents=True)
+        (tmp_path / "bin").symlink_to(usr / "bin")
+        (tmp_path / "usr-again").symlink_to("usr")  # a relative link, as /bin -> usr/bin is on merged-/usr hosts
+        names = [str(usr), str(tmp_path / "bin"), str(tmp_path / "usr-again"), str(tmp_path / "lib32")]
+        real = str(usr)
+        assert e2e.system_mounts(names) == [
+            "--ro-bind-try",
+            real,
+            real,
+            "--symlink",
+            f"{real}/bin",
+            str(tmp_path / "bin"),
+            "--symlink",
+            real,
+            str(tmp_path / "usr-again"),
+            "--ro-bind-try",
+            str(tmp_path / "lib32"),
+            str(tmp_path / "lib32"),
+        ]
+
+    def test_a_link_listed_before_its_target_is_bound_at_the_target_once(self, tmp_path: Path) -> None:
+        """When the link comes first, its target is bound under its real name and is not bound again later."""
+        tmp_path = tmp_path.resolve()
+        (tmp_path / "usr").mkdir()
+        (tmp_path / "alias").symlink_to(tmp_path / "usr")
+        real = str(tmp_path / "usr")
+        assert e2e.system_mounts([str(tmp_path / "alias"), real]) == [
+            "--ro-bind-try",
+            real,
+            real,
+            "--symlink",
+            real,
+            str(tmp_path / "alias"),
+        ]
+
+
 class TestAgentSandbox:
     """What the agent's bubblewrap command lets it write, read from its argument vector (runs everywhere)."""
 
@@ -563,8 +616,10 @@ class TestAgentSandbox:
         scratch = (tmp_path / "scratch").resolve()
         writable = [str(scratch / name) for name in ("agent", "agent-home", "agent-tmp")]
         linked = [os.path.realpath(name) for name in e2e.AGENT_LINKED_FILES if os.path.realpath(name) != name]
+        system = e2e.system_mounts(e2e.AGENT_SYSTEM_DIRS)
+        assert options[options.index(system[0]) : options.index(system[0]) + len(system)] == system
         assert mounts == [
-            *(("--ro-bind-try", directory, directory) for directory in e2e.AGENT_SYSTEM_DIRS),
+            *((arg, *system[i + 1 : i + 3]) for i, arg in enumerate(system) if arg == "--ro-bind-try"),
             *(("--ro-bind-try", real, real) for real in linked),
             ("--ro-bind", str(shared), str(shared)),
             *(("--bind", path, path) for path in writable),
@@ -1041,6 +1096,47 @@ class TestRealSandbox:
         assert values == [["e2e-results", "other-tool", "pr-loop"], [], [], "blocked", "blocked", "read visible\n"]
         assert not e2e.sandbox_problem(out)  # the preflight, with the same covers, still grades its module
 
+    def test_a_checkout_in_a_system_directory_with_two_names_is_hidden_under_both(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The checkout lies in a directory that the grader shares under two names (as ``/usr/bin`` and ``/bin``).
+
+        ``usr-real`` and ``bin-alias``, a link to it, are both system directories here, and the checkout is named
+        through the link. The cover over its resolved path hides it under either name, while the rest of the shared
+        directory stays readable under both.
+        """
+        tmp_path = tmp_path.resolve()
+        real, alias, scratch = tmp_path / "usr-real", tmp_path / "bin-alias", tmp_path / "scratch"
+        for path, text in (
+            (real / "pr-loop" / "eval" / "scenarios" / "failed-ci.json", '{"expect": {"mul": 42}}\n'),
+            (real / "other-tool", "visible\n"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        alias.symlink_to(real)
+        for directory in (scratch / "work", tmp_path / "system-tmp"):
+            directory.mkdir(parents=True)
+        (scratch / "work" / "escapes.py").write_text(ESCAPES, encoding="utf-8")
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "system-tmp"))
+        monkeypatch.setattr(e2e, "SANDBOX_SYSTEM_DIRS", (*e2e.SANDBOX_SYSTEM_DIRS, str(real), str(alias)))
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", alias / "pr-loop")
+        scenario = "pr-loop/eval/scenarios/failed-ci.json"
+        cases: list[JsonObject] = [
+            {"call": "listing", "args": [str(alias)]},
+            {"call": "listing", "args": [str(alias / "pr-loop")]},
+            {"call": "listing", "args": [str(real / "pr-loop")]},
+            {"call": "read", "args": [str(alias / scenario)]},
+            {"call": "read", "args": [str(real / scenario)]},
+            {"call": "read", "args": [str(alias / "other-tool")]},
+            {"call": "read", "args": [str(real / "other-tool")]},
+        ]
+        assert e2e.HEAD_CHECK_LAUNCHER is e2e.bwrap_launcher
+        hidden = e2e.hidden_paths(scratch, tmp_path / "no-out")
+        assert real / "pr-loop" in hidden
+        code, values, stderr = e2e.run_probe(scratch / "work", "escapes", cases, hidden)
+        assert (code, stderr) == (0, "")
+        assert values == [["other-tool", "pr-loop"], [], [], "blocked", "blocked", "read visible\n", "read visible\n"]
+
     def test_the_agent_cannot_touch_the_grader_the_reports_the_control_files_or_the_fixture(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1180,6 +1276,48 @@ class TestRealSandbox:
         proc = e2e.run_agent(shlex.join(map(str, [*PYTHON, script, system, checkout])), "", area, dict(os.environ), 60)
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == {"system": ["other-tool", "pr-loop"], "checkout": []}
+
+    def test_a_checkout_in_a_system_directory_with_two_names_is_hidden_from_the_agent_under_both(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A checkout in a directory that the agent sees under two names is empty under both.
+
+        ``opt-real`` and ``opt-alias``, a link to it, are both system directories here, as ``/usr/bin`` and ``/bin``
+        are on merged-``/usr`` hosts; the rest of the directory stays readable.
+        """
+        tmp_path = tmp_path.resolve()
+        real, alias, scratch = tmp_path / "opt-real", tmp_path / "opt-alias", tmp_path / "scratch"
+        (real / "pr-loop" / "eval" / "scenarios").mkdir(parents=True)
+        (real / "pr-loop" / "eval" / "scenarios" / "stale-head.json").write_text('{"expect": {}}\n', encoding="utf-8")
+        (real / "other-tool").write_text("visible\n", encoding="utf-8")
+        alias.symlink_to(real)
+        (scratch / "agent").mkdir(parents=True)
+        (tmp_path / "system-tmp").mkdir()
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "system-tmp"))
+        monkeypatch.setattr(e2e, "AGENT_SYSTEM_DIRS", (*e2e.AGENT_SYSTEM_DIRS, str(real), str(alias)))
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", alias / "pr-loop")
+        area = e2e.agent_area(scratch, tmp_path / "out", None, [str(PYTHON_PREFIX)])
+        script = area.work / "agent_reads.py"
+        script.write_text(
+            "import json, os, sys\n"
+            "real, alias = sys.argv[1:3]\n"
+            "print(json.dumps({\n"
+            "    'alias': sorted(os.listdir(alias)),\n"
+            "    'checkout_via_alias': sorted(os.listdir(os.path.join(alias, 'pr-loop'))),\n"
+            "    'checkout_via_real': sorted(os.listdir(os.path.join(real, 'pr-loop'))),\n"
+            "    'tool_via_alias': open(os.path.join(alias, 'other-tool'), encoding='utf-8').read(),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        assert e2e.AGENT_LAUNCHER is e2e.agent_launcher
+        proc = e2e.run_agent(shlex.join(map(str, [*PYTHON, script, real, alias])), "", area, dict(os.environ), 60)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {
+            "alias": ["other-tool", "pr-loop"],
+            "checkout_via_alias": [],
+            "checkout_via_real": [],
+            "tool_via_alias": "visible\n",
+        }
 
     def test_the_preflight_does_not_find_a_program_that_the_output_directory_hides(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
