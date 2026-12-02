@@ -907,7 +907,7 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
             return stored.text()
         try:
             # What is left after the text before the block; the body, its line end, and the closing fence must fit.
-            written = capped_json(redact(value, secrets), stored.room() - len(closing) - 1)
+            written = capped_json(redact(value, secrets), stored.room() - len(closing) - 1, secrets)
         except RecursionError:
             written = UNREDACTABLE_RESULT[:-1]
         if not stored.add(None if written is None else written + "\n", closing):
@@ -917,17 +917,21 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     return stored.text()
 
 
-def capped_json(value: JsonValue, limit: int) -> str | None:
-    """Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
+def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> str | None:
+    r"""Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
 
-    It is the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
+    A string (value or key) whose literal as written here holds a secret is written as ``[REDACTED]``: a string that
+    decodes to no secret can still be spelled as one by its escapes (a line feed written as ``\n`` spells a secret that
+    holds a backslash and an ``n``), and replacing the secret in the text would leave JSON that no longer decodes.
+
+    It is otherwise the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
     ``JSON_STRING_CHUNK`` characters at a time and given up once its escaped text passes what is left of ``limit``, so
     one long string is never escaped whole before its length is known, and the pieces are joined into a string every
     ``JSON_BLOCK`` characters, so a value of many short items holds about as much memory as its text, not one string
     object per piece until the end. (An ``io.StringIO`` does not do this on every supported Python: before 3.12, one
     written only at its end keeps each piece as a string until it holds 100,000 of them.)
     """
-    writer = _CappedJson(limit)
+    writer = _CappedJson(limit, secrets)
     try:
         writer.value(value)
     except _JsonTooLongError:
@@ -942,8 +946,9 @@ class _JsonTooLongError(Exception):
 class _CappedJson:
     """Compact JSON written a piece at a time, up to a number of characters (``capped_json``)."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, secrets: Sequence[str]) -> None:
         self.limit = limit
+        self.secrets = secrets
         self.size = 0
         self.blocks: list[str] = []
         self.pending: list[str] = []
@@ -973,7 +978,8 @@ class _CappedJson:
     def string(self, text: str) -> None:
         """Write a string literal, escaped a chunk at a time while what is escaped so far fits.
 
-        JSON escapes each character on its own, so the chunks escape to the literal of the whole string.
+        JSON escapes each character on its own, so the chunks escape to the literal of the whole string. A literal that
+        spells a secret is written as the literal of ``REDACTED`` instead.
         """
         parts: list[str] = []
         size = 2  # the quotes
@@ -982,7 +988,10 @@ class _CappedJson:
             size += len(part)
             self.fit(size)
             parts.append(part)
-        self.write(f'"{"".join(parts)}"')
+        literal = "".join(parts)
+        if any(secret in literal for secret in self.secrets):
+            literal = COMPACT_JSON.encode(REDACTED)[1:-1]
+        self.write(f'"{literal}"')
 
     def fit(self, size: int) -> None:
         """Require that ``size`` more characters fit.

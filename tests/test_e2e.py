@@ -1048,6 +1048,25 @@ class TestProxyAndJsonRedaction:
         assert peak < 4 * len(expected)
 
     @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_string_that_its_rewritten_literal_spells_as_a_secret_is_redacted_as_json(self, where: str) -> None:
+        r"""A decoded string that is not a secret may still be written again as one: its escapes spell the secret.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; the Result holds ``Demo``, a line feed, and
+        ``Set42``, which compact JSON writes with the escape ``\n``. That string (value or key) becomes ``[REDACTED]``
+        in a block that still decodes; the other strings and a number equal to a passed value are kept.
+        """
+        known = "Demo\\nSet42"
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {known, "12345678"})
+        literal = json.dumps("Demo\nSet42")
+        block = f'{{"note": {literal}, "kept": "x", "n": 12345678}}'
+        if where == "key":
+            block = f'{{{literal}: "x", "kept": "x", "n": 12345678}}'
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{block}\n```\n", secrets)
+        expected = {"note": "[REDACTED]"} if where == "value" else {"[REDACTED]": "x"}
+        assert result_block(stored) == {**expected, "kept": "x", "n": 12345678}
+        assert known not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
     def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
         """A string longer than what is left of the limit is not escaped whole before its length is known.
 
