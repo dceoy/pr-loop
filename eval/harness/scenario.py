@@ -266,7 +266,13 @@ class OutputLimitError(RuntimeError):
 
 
 def run_bounded(
-    argv: list[str], data: bytes, env: dict[str, str], timeout: float, limits: tuple[int, int]
+    argv: list[str],
+    data: bytes,
+    env: dict[str, str],
+    timeout: float,
+    limits: tuple[int, int],
+    *,
+    cwd: Path | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run a command, feed its standard input and read its output while it runs, all under one deadline.
 
@@ -279,6 +285,7 @@ def run_bounded(
         env: Its environment.
         timeout: Seconds before it is killed.
         limits: The most bytes kept of standard output and of standard error.
+        cwd: Its working directory.
 
     A stream that exceeds its limit raises ``OutputLimitError`` and a command that does not finish in time raises
     ``subprocess.TimeoutExpired``; either way the command is killed at once.
@@ -288,7 +295,7 @@ def run_bounded(
     """
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd
     )
     streams = cast("tuple[IO[bytes], IO[bytes], IO[bytes]]", (proc.stdin, proc.stdout, proc.stderr))
     try:

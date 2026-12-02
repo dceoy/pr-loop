@@ -29,6 +29,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import TYPE_CHECKING, Self, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -58,7 +59,6 @@ from scenario import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
-    from subprocess import CompletedProcess
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -88,6 +88,10 @@ SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
 SANDBOX_ENV_COMMAND = "/usr/bin/env"
 MAX_PROBE_OUTPUT = 1 << 16  # bytes of one probe run's answer
 MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe run
+# Bytes of the agent's standard output (its report, which ends with the Result block) and of its diagnostics; an agent
+# that writes more is stopped and its scenario is an error, so its output never exhausts the harness's memory.
+MAX_AGENT_OUTPUT = 16 << 20
+MAX_AGENT_STDERR = 16 << 20
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
 ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
@@ -885,17 +889,25 @@ def agent_environment(env: dict[str, str], area: AgentArea) -> dict[str, str]:
 def run_agent(command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> CompletedProcess[str]:
     """Run the agent command in its clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
 
+    Both output streams are bounded while they are read (``MAX_AGENT_OUTPUT`` and ``MAX_AGENT_STDERR``,
+    ``run_bounded``), whether or not the transcripts are saved afterwards.
+
     Returns:
-        The finished process.
+        The finished process, its output decoded.
+
+    Raises:
+        OutputLimitError: A stream passed its bound; the agent was stopped.
     """
-    return run_process(
-        AGENT_LAUNCHER(shlex.split(command), area),
-        input_text=prompt,
+    argv = AGENT_LAUNCHER(shlex.split(command), area)
+    code, stdout, stderr = run_bounded(
+        argv,
+        prompt.encode(),
+        agent_environment(env, area),
+        timeout,
+        (MAX_AGENT_OUTPUT, MAX_AGENT_STDERR),
         cwd=area.work,
-        env=agent_environment(env, area),
-        timeout=timeout,
-        check=False,
     )
+    return CompletedProcess(argv, code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
 
 
 def agent_sandbox_problem() -> str:

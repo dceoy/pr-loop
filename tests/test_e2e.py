@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import zlib
 from pathlib import Path
@@ -1079,6 +1080,27 @@ class TestCommands:
         assert report["failures"] == [
             f"OutputLimitError: {sys.executable} wrote more than {e2e.MAX_PROBE_STDERR} bytes to its standard error"
         ]
+
+    @pytest.mark.parametrize(("fd", "name"), [(1, "standard output"), (2, "standard error")])
+    def test_an_agent_that_floods_either_stream_is_stopped_at_the_bound_and_is_an_error(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fd: int, name: str
+    ) -> None:
+        """The agent's output is bounded while it is read, so the report is written and the repository deleted."""
+        monkeypatch.setattr(e2e, "MAX_AGENT_OUTPUT", 4096)
+        monkeypatch.setattr(e2e, "MAX_AGENT_STDERR", 8192)
+        limit = 4096 if fd == 1 else 8192
+        flood = f"import os\nwhile True:\n    os.write({fd}, b'x' * 1024)\n"
+        command = shlex.join([sys.executable, "-c", flood])
+        started = e2e.time.monotonic()
+        report = e2e.run_scenario(
+            load_all(["failed-ci"])[0], run_args(tmp_path, agent_cmd=command, agent_timeout=60), TOKENS, "run30"
+        )
+        assert e2e.time.monotonic() - started < 30
+        assert report["outcome"] == "error"
+        assert report["failures"] == [f"OutputLimitError: {sys.executable} wrote more than {limit} bytes to its {name}"]
+        assert json.loads((tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8")) == report
+        repo = "/repos/acme/pr-loop-e2e-failed-ci-run30"
+        assert fake.requests[-1] == ("DELETE", repo, None, "tok-admin")
 
     def test_a_negative_count_in_the_result_is_an_error(self, fake: FakeGh, tmp_path: Path) -> None:
         """A Result that reports a negative number of restarts is rejected before scoring."""

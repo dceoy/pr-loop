@@ -6,14 +6,15 @@ import json
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import zlib
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import e2e
+from scenario import run_bounded as real_run_bounded
 from scenario import run_process as real_run_process
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     import pytest
     from result import JsonObject, JsonValue
@@ -114,14 +115,29 @@ class FakeGh:
             self.fetches.append(list(cmd))
             return completed(cmd)
         if cmd[0] == "git" and "clone" in cmd:
+            Path(cmd[-1]).mkdir()  # the agent's clone, which an agent run for real starts in
             return completed(cmd)
-        if cmd[0] == "agent-stub":
-            self.agent_env = dict(env or {})
-            stdout = self.agent(self, input_text or "") if self.agent else self.agent_stdout
-            return completed(cmd, self.agent_returncode, stdout, self.agent_stderr)
         return real_run_process(
             cmd, cwd=cwd, env=env, input_text=input_text, timeout=timeout, check=check, capture=capture
         )
+
+    def bounded(
+        self,
+        argv: list[str],
+        data: bytes,
+        env: dict[str, str],
+        timeout: float,
+        limits: tuple[int, int],
+        *,
+        cwd: Path | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Replace ``e2e.run_bounded``: simulate the ``agent-stub`` agent, and run anything else for real."""
+        if argv[0] != "agent-stub":
+            return real_run_bounded(argv, data, env, timeout, limits, cwd=cwd)
+        self.commands.append(list(argv))
+        self.agent_env = dict(env)
+        stdout = self.agent(self, data.decode()) if self.agent else self.agent_stdout
+        return self.agent_returncode, stdout.encode(), self.agent_stderr.encode()
 
     def _remember_push(self, cmd: list[str], cwd: Path | None) -> None:
         self.workdir = cwd
@@ -280,4 +296,5 @@ def install(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
     """
     fake = FakeGh()
     monkeypatch.setattr(e2e, "run_process", fake)
+    monkeypatch.setattr(e2e, "run_bounded", fake.bounded)
     return fake
