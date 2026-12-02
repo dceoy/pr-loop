@@ -55,6 +55,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import] -- runs git to l
 import sys
 import tempfile
 import tracemalloc
+import unicodedata
 from fnmatch import fnmatchcase
 from typing import NamedTuple, TextIO
 from urllib.parse import quote
@@ -1381,9 +1382,80 @@ def paragraph_lines(  # ruff: ignore[complex-structure, too-many-branches, too-m
     return continuation, visible
 
 
-def label_display(  # ruff: ignore[complex-structure] -- one branch per kind of label markup
-    text: str, start: int, end: int, skip: bytearray
-) -> tuple[set[int], dict[int, str]]:
+def is_unicode_punctuation(char: str) -> bool:
+    """Tell whether a character is punctuation for the emphasis flanking rules.
+
+    Args:
+        char: One character.
+
+    Returns:
+        True for ASCII punctuation and the Unicode P and S categories.
+    """
+    return char in ASCII_PUNCTUATION or unicodedata.category(char)[0] in "PS"
+
+
+def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- the CommonMark delimiter-stack algorithm
+    text: str, start: int, end: int, runs: list[tuple[int, str, int]], hide: set[int]
+) -> set[int]:
+    """Find the emphasis marks of a link label that GFM does not display.
+
+    Follows the CommonMark delimiter rules: a run opens or closes by its
+    flanking (the whitespace and punctuation around it), "_" also by the
+    word it is in, and a matched pair uses up two marks (strong) or one.
+
+    Args:
+        text: The paragraph text.
+        start: The offset where the label starts.
+        end: The offset where the label ends.
+        runs: The "*", "_" and "~" runs of the label as (offset, mark, width).
+        hide: The offsets already hidden (an escape or a character reference).
+
+    Returns:
+        The offsets of the emphasis marks that are not displayed.
+    """
+    marks: set[int] = set()
+    # [offset, mark, original width, marks left, can open, can close]
+    stack: list[list] = []
+    for offset, mark, width in runs:
+        before = text[offset - 1] if offset > start else "["
+        after = text[offset + width] if offset + width < end else "]"
+        white_before, white_after = before.isspace(), after.isspace()
+        punct_before, punct_after = is_unicode_punctuation(before), is_unicode_punctuation(after)
+        left = not white_after and (not punct_after or white_before or punct_before)
+        right = not white_before and (not punct_before or white_after or punct_after)
+        if mark == "_":
+            can_open = left and (not right or punct_before)
+            can_close = right and (not left or punct_after)
+        else:
+            can_open, can_close = left, right
+        stack.append([offset, mark, width, width, can_open, can_close])
+    for closer_index, closer in enumerate(stack):
+        if not closer[5] or closer[0] in hide:
+            continue
+        while closer[3] > 0:
+            for opener_index in range(closer_index - 1, -1, -1):
+                opener = stack[opener_index]
+                if opener[1] != closer[1] or opener[3] == 0 or not opener[4]:
+                    continue
+                if closer[1] == "~":
+                    if opener[3] != closer[3] or closer[3] > STRONG_WIDTH:
+                        continue
+                elif (opener[5] or closer[4]) and (opener[2] + closer[2]) % 3 == 0 and (opener[2] % 3 or closer[2] % 3):
+                    continue
+                use = min(opener[3], closer[3], STRONG_WIDTH)
+                marks.update(range(opener[0] + opener[3] - use, opener[0] + opener[3]))
+                marks.update(range(closer[0] + closer[2] - closer[3], closer[0] + closer[2] - closer[3] + use))
+                opener[3] -= use
+                closer[3] -= use
+                for between in stack[opener_index + 1 : closer_index]:
+                    between[3] = 0
+                break
+            else:
+                break
+    return marks
+
+
+def label_display(text: str, start: int, end: int, skip: bytearray) -> tuple[set[int], dict[int, str]]:
     r"""Find the markup inside a link label text[start:end] that is not displayed.
 
     Args:
@@ -1422,16 +1494,7 @@ def label_display(  # ruff: ignore[complex-structure] -- one branch per kind of 
             k += width
         else:
             k += 1
-    # A mark is emphasis markup when a run of the same mark and length follows
-    # (as in inline_chunks); the others are text.
-    for index, (offset, mark, width) in enumerate(runs):
-        if offset in hide or width > (2 if mark == "~" else 3):
-            continue
-        for other, other_mark, other_width in runs[index + 1 :]:
-            if other_mark == mark and other_width == width and other not in hide:
-                hide.update(range(offset, offset + width))
-                hide.update(range(other, other + width))
-                break
+    hide.update(emphasis_hidden(text, start, end, runs, hide))
     return hide, subs
 
 
@@ -2355,6 +2418,18 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     (
         "duplicate of a declaration in a bold inline link label",
         "Model-Impact: updated -- step ↔ action\n\n[**Model-Impact: none -- typo**](doc)\n",
+        1,
+    ),
+    ("no declaration in a link label with an unmatched emphasis mark", "[*Model-Impact: none -- typo *](doc)\n", 1),
+    (
+        "declaration beside a link label with an unmatched emphasis mark",
+        "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo *](doc)\n",
+        0,
+    ),
+    ("declaration in a four-mark strong link label only", "[****Model-Impact: none -- typo****](doc)\n", 0),
+    (
+        "duplicate of a declaration in a four-mark strong link label",
+        "Model-Impact: updated -- step ↔ action\n\n[****Model-Impact: none -- typo****](doc)\n",
         1,
     ),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
