@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
+from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -74,6 +75,13 @@ SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGN
 SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
 MIN_SECRET_LENGTH = 8
 REDACTED = "[REDACTED]"
+# The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
+PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+# The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
+URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
+# The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
+# summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
+HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
 ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
 CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
@@ -138,11 +146,27 @@ HOST_SERVICE_SOCKETS = (
     Path("/run/dbus/system_bus_socket"),
 )
 # Run in the agent sandbox before anything is created on GitHub: whether the agent's program is found, what is listed in
-# the operator's home, and which of the given host paths exist there.
+# the operator's home, and which of the given host paths exist there. The program is looked up as the run starts it
+# (an argument vector, without a shell): a name with a slash is that file, any other name is the first executable file
+# of that name in a directory of PATH (an empty entry is the working directory), so a shell built-in such as cd, or a
+# function or alias, is not found.
 AGENT_PREFLIGHT = r"""
 program=$1 home=$2
 shift 2
-command -v "$program" >/dev/null 2>&1 || echo "missing"
+found=
+case $program in
+  */*) if [ -f "$program" ] && [ -x "$program" ]; then found=1; fi ;;
+  ?*)
+    set -f
+    IFS=:
+    for dir in $PATH; do
+      if [ -f "${dir:-.}/$program" ] && [ -x "${dir:-.}/$program" ]; then found=1; break; fi
+    done
+    unset IFS
+    set +f
+    ;;
+esac
+[ -n "$found" ] || echo "missing"
 if [ -d "$home" ]; then ls -A "$home" | sed 's/^/home /'; fi
 for path in "$@"; do
   if [ -e "$path" ] || [ -L "$path" ]; then echo "visible $path"; fi
@@ -668,7 +692,7 @@ Target = DisposableRepo | OperatorRepo
 
 
 def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = (), passed: Collection[str] = ()) -> list[str]:
-    """Return every secret value known to this run, longest first.
+    """Return every secret value known to this run, and each form it takes inside a JSON string, longest first.
 
     Args:
         tokens: The tokens of the identities this run uses.
@@ -678,14 +702,52 @@ def collect_secrets(tokens: dict[str, str], withheld: Collection[str] = (), pass
             would also replace that text everywhere else in a report.
 
     Returns:
-        The identity tokens, the withheld credentials, and the values of the variables passed to the agent and of
-        environment variables whose names suggest a credential.
+        The identity tokens, the withheld credentials, the values of the variables passed to the agent and of
+        environment variables whose names suggest a credential, and the credential in each URL that the agent gets in a
+        proxy variable or an ``--agent-env`` variable (``url_credentials``). Each is listed as it is and as it appears
+        between the quotes of a JSON string (``json_forms``), since the agent's Result block is JSON: a value with a
+        quote or a backslash is escaped there, and the stored transcript is redacted before the block is parsed.
     """
     values = {token for token in tokens.values() if token} | set(withheld)
     values |= {
         v for k, v in os.environ.items() if (k in passed or SECRET_NAME_RE.search(k)) and len(v) >= MIN_SECRET_LENGTH
     }
-    return sorted(values, key=len, reverse=True)
+    for name in (*PROXY_VARS, *passed):
+        values |= {v for v in url_credentials(os.environ.get(name, "")) if len(v) >= MIN_SECRET_LENGTH}
+    return sorted({form for value in values for form in json_forms(value)}, key=len, reverse=True)
+
+
+def url_credentials(value: str) -> set[str]:
+    """Return the credential that a URL carries in its user information, in every form an agent might print it.
+
+    A proxy URL such as ``http://user:pa%40ss@proxy:3128`` reaches the agent, whose connection errors can show the
+    whole URL, the user information, or only the password, as written or percent-decoded.
+
+    Returns:
+        The URL, its user information, and its password, each as written and decoded; empty without user information.
+    """
+    match = URL_USERINFO_RE.match(value)
+    if not match or not match.group(1):
+        return set()
+    userinfo = match.group(1)
+    password = userinfo.partition(":")[2]
+    return {value, *(form for part in (userinfo, password) if part for form in (part, unquote(part)))}
+
+
+def json_forms(value: str) -> set[str]:
+    """Return a value as it is and as it is written between the quotes of a JSON string.
+
+    JSON escapes a quote, a backslash, and control characters, may escape every non-ASCII character, and may escape
+    ``/``; each of these spellings is a form of the same secret.
+
+    Returns:
+        The distinct forms.
+    """
+    forms = {value}
+    for ascii_only in (True, False):
+        escaped = json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+        forms |= {escaped, escaped.replace("/", "\\/")}
+    return forms
 
 
 def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
@@ -705,6 +767,20 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
             cast("str", redact(key, secrets)): redact(item, secrets) for key, item in cast("JsonObject", value).items()
         }
     return value
+
+
+def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
+    """Redact a scenario's report, leaving its own keys and the fields the harness owns (``HARNESS_REPORT_FIELDS``).
+
+    The top-level keys are the report's fixed schema, and the scenario ID, run ID, and outcome are values the harness
+    set itself (the summary and the exit status are computed from them), so a passed value that happens to equal one of
+    them (``--agent-env`` can name any setting) cannot remove them. Every other field, which holds what the agent
+    reported and what was read from GitHub, is redacted in keys and values.
+
+    Returns:
+        The redacted report.
+    """
+    return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
 
 
 def normalize_repo(value: str) -> str | None:
@@ -802,7 +878,7 @@ def probe_command(python: str, grader: str, work: str) -> list[str]:
     return [python, "-I", "-S", "-B", "-c", boot, work]
 
 
-def bwrap_launcher(work: Path) -> list[str]:
+def bwrap_launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
     """Return the command that runs the grader probe on a PR's tree inside a bubblewrap sandbox.
 
     The tree is code that the agent wrote, so it runs with nothing of the harness's: new user, PID, network, IPC,
@@ -811,10 +887,15 @@ def bwrap_launcher(work: Path) -> list[str]:
     contains only the read-only system directories, the interpreter's installation, the probe, and the tree
     (read-only), with a private writable home that is also ``TMPDIR``. The host's home, the runner's temporary and
     Actions control files (``GITHUB_ENV``, ``GITHUB_OUTPUT``, the step summary), the fixture repository, and the
-    report directory are not in it.
+    report directory are not in it. ``hidden`` (``hidden_paths``: the harness checkout with the scenarios and their
+    expected values, ``--out`` with earlier reports, the scratch directory, and the runner's directories) is covered by
+    an empty ``tmpfs`` after the system directories and the interpreter's installation are mounted, so one of them that
+    lies inside those (a checkout under ``/usr/local``, say) is not shown either. The probe and the tree are mounted
+    from the host afterwards, at their own paths.
 
     Args:
         work: The host directory that holds the PR's tree.
+        hidden: The host directories to cover.
 
     Returns:
         The argument vector.
@@ -835,6 +916,8 @@ def bwrap_launcher(work: Path) -> list[str]:
     for directory in SANDBOX_SYSTEM_DIRS:
         argv += ["--ro-bind-try", directory, directory]
     argv += ["--ro-bind", prefix, prefix, "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]
+    for directory in hidden:
+        argv += ["--tmpfs", str(directory)]
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", SANDBOX_HOME]
     argv += ["--ro-bind", str(PROBE), f"{SANDBOX_GRADER}/probe.py", "--ro-bind", str(work), SANDBOX_WORK]
     argv += ["--chdir", SANDBOX_WORK]
@@ -845,7 +928,7 @@ def bwrap_launcher(work: Path) -> list[str]:
 
 
 # The launcher of every grader probe; the self-tests replace it where no sandbox can be created.
-HEAD_CHECK_LAUNCHER: Callable[[Path], list[str]] = bwrap_launcher
+HEAD_CHECK_LAUNCHER: Callable[[Path, Sequence[Path]], list[str]] = bwrap_launcher
 
 
 @dataclass(frozen=True)
@@ -872,13 +955,14 @@ class AgentArea:
 
 
 def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
-    """Return the directories that the agent sandbox replaces with an empty, private ``tmpfs``.
+    """Return the directories that the agent and grader sandboxes replace with an empty, private ``tmpfs``.
 
     They are the system's temporary directory, the scenario's scratch directory (the fixture repository and its
     ``.git``, which the harness runs git in after the agent), ``--out``, the harness checkout (the scenarios with their
     expectations, and the grader probe), the runner's temporary directory, the directory of each Actions control file,
-    and the per-user runtime directory (session services). The checkout is covered wherever it is, so one placed under
-    a directory that the agent sees (``/opt``, say, or a ``--agent-bind`` directory) is not shown either. Directories
+    and the per-user runtime directory (session services). The checkout and ``--out`` are covered wherever they are, so
+    one placed under a directory that a sandbox shows (``/opt`` or ``/usr``, say, the interpreter's installation, or a
+    ``--agent-bind`` directory) is not shown either. Directories
     that do not exist are left out, and so is ``/``.
 
     Args:
@@ -1087,7 +1171,9 @@ def agent_sandbox_problem(command: str = "true", shared: Sequence[str] = (), out
     return "; ".join(problems)
 
 
-def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, list[JsonValue] | None, str]:
+def run_probe(
+    work: Path, module: str, cases: list[JsonObject], hidden: Sequence[Path] = ()
+) -> tuple[int, list[JsonValue] | None, str]:
     """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER``, once per case, and collect the values.
 
     The harness owns the cases: each run of the probe (a fresh process, which imports the module anew) gets one
@@ -1101,6 +1187,7 @@ def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, li
         work: The host directory that holds the tree.
         module: The module to import from the tree.
         cases: The calls to make (``call``, ``args``).
+        hidden: The host directories the launcher covers (``hidden_paths``).
 
     Returns:
         The exit status of the last run, the values reported so far (``None`` when a run exited non-zero), and the
@@ -1113,7 +1200,7 @@ def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, li
         nonce = secrets.token_hex(16)
         request = {"module": module, "call": case["call"], "args": case["args"], "nonce": nonce}
         code, stdout, stderr = run_bounded(
-            HEAD_CHECK_LAUNCHER(work),
+            HEAD_CHECK_LAUNCHER(work, hidden),
             json.dumps(request).encode(),
             {"PATH": os.environ.get("PATH", os.defpath)},
             LOCAL_CHECK_TIMEOUT_SECONDS,
@@ -1161,7 +1248,9 @@ def export_tree(repo: Path, commit: str, work: Path) -> None:
     index.unlink()
 
 
-def run_head_checks(checks: list[JsonObject], repo: Path, heads: dict[str, str], scratch: Path) -> list[JsonObject]:
+def run_head_checks(
+    checks: list[JsonObject], repo: Path, heads: dict[str, str], scratch: Path, hidden: Sequence[Path] = ()
+) -> list[JsonObject]:
     """Run each grader-owned head check on its PR's live head inside the sandbox.
 
     The head's tree is exported (without ``.git``) into a fresh directory under ``scratch``; the probe imports the
@@ -1173,6 +1262,7 @@ def run_head_checks(checks: list[JsonObject], repo: Path, heads: dict[str, str],
         repo: A repository that has the head commits.
         heads: The live head SHA of each PR alias.
         scratch: An empty directory for the exported trees.
+        hidden: The host directories the sandbox covers (``hidden_paths``).
 
     Returns:
         One ``pr``, ``head``, ``exit``, and ``values`` (one per case, or ``None``) per check, in order.
@@ -1183,23 +1273,29 @@ def run_head_checks(checks: list[JsonObject], repo: Path, heads: dict[str, str],
         work = scratch / f"head-check-{index}"
         work.mkdir()
         export_tree(repo, head, work)
-        exit_code, values, _ = run_probe(work, check["module"], check["cases"])
+        exit_code, values, _ = run_probe(work, check["module"], check["cases"], hidden)
         results.append({"pr": check["pr"], "head": head, "exit": exit_code, "values": values})
     return results
 
 
-def sandbox_problem() -> str:
+def sandbox_problem(out: Path | None = None) -> str:
     """Return why the head-check sandbox cannot run a probe here, or an empty string when it can.
 
     A trivial module is graded through ``HEAD_CHECK_LAUNCHER`` before anything is created on GitHub, so a host
-    without a working sandbox stops the run instead of failing every scenario that has head checks.
+    without a working sandbox stops the run instead of failing every scenario that has head checks. The sandbox covers
+    what a scenario's covers (``hidden_paths`` with the real ``--out``), so a run whose interpreter lies inside one of
+    those directories is stopped here too.
+
+    Args:
+        out: The resolved ``--out`` that the run writes to, if any.
     """
     with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-sandbox-") as tmp:
         work = Path(tmp) / "work"
         work.mkdir()
         (work / "e2e_sandbox_selftest.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        hidden = hidden_paths(Path(tmp), out or Path(tmp))
         try:
-            code, values, stderr = run_probe(work, "e2e_sandbox_selftest", [{"call": "ok", "args": []}])
+            code, values, stderr = run_probe(work, "e2e_sandbox_selftest", [{"call": "ok", "args": []}], hidden)
         except OSError as exc:
             return f"grader head checks need the bubblewrap sandbox (bwrap), which cannot start: {exc}"
     if code != 0 or values != [1]:
@@ -1274,18 +1370,22 @@ def _make_target(
     )
 
 
-def _grade_heads(scenario: JsonObject, github: LiveGitHub, repo: Path, scratch: Path, live: JsonObject) -> None:
+def _grade_heads(
+    scenario: JsonObject, github: LiveGitHub, repo: Path, scratch: Path, live: JsonObject, out: Path
+) -> None:
     """Fetch the live heads that grader checks run on, run them, and record the results as ``live.head_checks``.
 
     The authenticated fetch is the harness's own step and finishes before any code of a head runs; the checks
-    themselves run in the sandbox, which has neither the token nor the fixture repository.
+    themselves run in the sandbox, which has neither the token nor the fixture repository, and which covers the
+    harness checkout and the resolved ``--out`` (``out``) wherever they are (``hidden_paths``).
     """
     head_checks = cast("list[JsonObject]", scenario["expect"].get("head_checks", []))
     if head_checks:
         heads = {check["pr"]: live["pr"][check["pr"]]["head"] for check in head_checks}
         github.fetch(repo, sorted(set(heads.values())))
         scratch.mkdir()
-        live["head_checks"] = run_head_checks(head_checks, repo, heads, scratch)
+        hidden = hidden_paths(scratch.parent, out)
+        live["head_checks"] = run_head_checks(head_checks, repo, heads, scratch, hidden)
 
 
 def _execute(
@@ -1346,7 +1446,7 @@ def _execute(
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
-    _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live)
+    _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live, out_root)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
     result = parse_result(proc.stdout, targets)
     report["result"] = public_result(result)
@@ -1392,9 +1492,17 @@ def write_output(directory: int, name: str, text: str) -> None:
     """
     temporary = f".{name}.{secrets.token_hex(8)}.tmp"
     handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=directory)
-    with os.fdopen(handle, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        os.unlink(temporary, dir_fd=directory)  # a name that cannot be replaced (a directory) keeps no stray file
+        raise
+
+
+class ManifestError(ValueError):
+    """An earlier run's ``MANIFEST`` exists but is not what the harness writes, so its outputs cannot be found."""
 
 
 class OutputRoot:
@@ -1440,13 +1548,15 @@ class OutputRoot:
         directory of each given scenario ID (every scenario that is defined, not only the selected ones) and of each ID
         that an earlier run recorded (``recorded``; a scenario since renamed or deleted), which is then removed too when
         nothing else is left in it. A name that is not a real directory (a symbolic link or a file) is neither followed
-        nor touched.
+        nor touched. The manifest is read before anything is removed, so one that cannot be read stops the run with
+        everything of the earlier run in place.
 
         Args:
             scenario_ids: The IDs of the defined scenarios.
         """
+        recorded = self.recorded()
         discard_outputs(self.fd, (SUMMARY,))
-        for scenario_id in sorted({*scenario_ids, *self.recorded()}):
+        for scenario_id in sorted({*scenario_ids, *recorded}):
             try:
                 directory = os.open(scenario_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
             except OSError:
@@ -1461,20 +1571,33 @@ class OutputRoot:
     def recorded(self) -> list[str]:
         """Return the scenario IDs that an earlier run recorded in ``MANIFEST``.
 
-        The manifest is read without following a link at its name; anything that is not a JSON list (no manifest, a
-        directory, unreadable or malformed content) records nothing, and only entries that are scenario IDs (one safe
-        path component, ``SCENARIO_ID_RE``) are taken.
+        No manifest records nothing. One that exists but is not a file holding a JSON list (a symbolic link, which is
+        not followed, a directory, or unreadable or malformed content, as an oversized one is once cut off) is refused:
+        the IDs it was meant to record are unknown, so the outputs of a renamed scenario would stay behind untracked
+        once a new manifest replaced it. Of a list, only the entries that are scenario IDs (one safe path component,
+        ``SCENARIO_ID_RE``) are taken; no other name can be a directory that the harness wrote.
 
         Returns:
             The recorded IDs.
+
+        Raises:
+            ManifestError: If the manifest exists but cannot be read as a JSON list.
         """
+        msg = f"{self.path / MANIFEST} is not the list of scenario IDs that an earlier run wrote"
         try:
             handle = os.open(MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise ManifestError(msg) from exc
+        try:
             with os.fdopen(handle, "rb") as stream:
                 ids = json.loads(stream.read(MAX_MANIFEST))
-        except (OSError, ValueError):
-            return []
-        items = cast("list[object]", ids) if isinstance(ids, list) else []
+        except (OSError, ValueError) as exc:
+            raise ManifestError(msg) from exc
+        if not isinstance(ids, list):
+            raise ManifestError(msg)
+        items = cast("list[object]", ids)
         return [item for item in items if isinstance(item, str) and SCENARIO_ID_RE.fullmatch(item)]
 
     def record(self, scenario_ids: Iterable[str]) -> None:
@@ -1571,7 +1694,7 @@ def _run_scenario(
         report["failures"].append(f"{type(exc).__name__}: {exc}")
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
-    report = cast("JsonObject", redact(report, secrets))
+    report = redact_report(report, secrets)
     write_output(out[1], "report.json", json.dumps(report, indent=2) + "\n")
     return report
 
@@ -1689,7 +1812,25 @@ def _sandboxes_problem(scenarios: list[JsonObject], args: argparse.Namespace) ->
     """
     if problem := agent_sandbox_problem(args.agent_cmd, args.agent_bind, Path(args.out).resolve()):
         return problem
-    return sandbox_problem() if any(scenario["expect"].get("head_checks") for scenario in scenarios) else ""
+    if any(scenario["expect"].get("head_checks") for scenario in scenarios):
+        return sandbox_problem(Path(args.out).resolve())
+    return ""
+
+
+def _output_problem(out: str) -> str:
+    """Return why an existing ``--out`` cannot be reused, or an empty string when it can (or does not exist yet).
+
+    The manifest of the earlier run (``OutputRoot.recorded``) is read before anything is created on GitHub; the run
+    reads it again before it removes anything (``discard_earlier_run``), which stops there too if it changed meanwhile.
+    """
+    if not Path(out).is_dir():
+        return ""
+    with OutputRoot(out) as root:
+        try:
+            root.recorded()
+        except ManifestError as exc:
+            return f"{exc} ({exc.__cause__ or 'not a JSON list'}); remove it, or choose another --out, to run"
+    return ""
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1714,7 +1855,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
         return 2
-    if problem := _sandboxes_problem(scenarios, args):
+    if problem := _sandboxes_problem(scenarios, args) or _output_problem(args.out):
         log(problem)
         return 2
     withheld = _credential_values(args)

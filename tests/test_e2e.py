@@ -11,6 +11,7 @@ import sys
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
+from urllib.parse import quote
 
 import e2e
 import pytest
@@ -21,7 +22,7 @@ from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
 from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from result import JsonObject
     from scenario import FixtureState
@@ -663,6 +664,151 @@ class TestSecrets:
         assert e2e.normalize_repo(text) == expected
 
 
+def result_block(transcript: str) -> JsonObject:
+    """Return the Result JSON of a stored agent transcript, decoded as a reader of the file would."""
+    return json.loads(transcript.split("```json pr-loop-result\n", 1)[1].split("\n```", 1)[0])
+
+
+class TestProxyAndJsonRedaction:
+    """A proxy URL's credential and the JSON spelling of a passed value are redacted in every stored artifact."""
+
+    # A pseudo password, percent-encoded in the URL as one with these characters must be.
+    PROXY_WORD = "pr0xy/pa:ss-77"
+    URL = f"http://proxy-user:{quote(PROXY_WORD, safe='')}@proxy.internal:3128"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("http://proxy.internal:3128", set[str]()),
+            ("http://@proxy.internal:3128", set[str]()),
+            ("http://proxy.internal/path@not-user-info", set[str]()),
+            (
+                "https://single-token-value@proxy.internal",
+                {"https://single-token-value@proxy.internal", "single-token-value"},
+            ),
+            (
+                "user:pa%40ss@proxy:8080",
+                {"user:pa%40ss@proxy:8080", "user:pa%40ss", "user:pa@ss", "pa%40ss", "pa@ss"},
+            ),
+        ],
+        ids=["no-user-info", "empty-user-info", "at-in-path", "user-only", "no-scheme"],
+    )
+    def test_url_credentials_are_the_url_its_user_information_and_its_password(
+        self, value: str, expected: set[str]
+    ) -> None:
+        """Each spelling a connection error may show is found, as written and percent-decoded; a plain URL has none."""
+        assert e2e.url_credentials(value) == expected
+
+    @pytest.mark.parametrize("save", [False, True], ids=["report-only", "transcripts"])
+    def test_a_proxy_credential_is_redacted_whether_the_agent_prints_the_url_or_only_the_password(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, save: bool
+    ) -> None:
+        """The proxy variable reaches the agent unchanged (it needs the proxy) without ``--agent-env``.
+
+        The agent's Result names the whole URL and, separately, the decoded password; its diagnostics show the user
+        information and the encoded password. No stored file, and not the returned report, holds any of them.
+        """
+        for name in e2e.PROXY_VARS:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HTTPS_PROXY", self.URL)
+        encoded = quote(self.PROXY_WORD, safe="")
+
+        def leaking(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            notes = [f"proxy {self.URL} refused", f"password {self.PROXY_WORD} expired"]
+            return agent_output(result_of(entries, outstanding=notes))
+
+        fake.agent = leaking
+        fake.agent_stderr = f"CONNECT failed for proxy-user:{encoded}; password {encoded}"
+        args = run_args(tmp_path, save_transcripts=save)
+        report = e2e.run_scenario(load_all(["stale-head"])[0], args, TOKENS, "run5p")
+        assert fake.agent_env["HTTPS_PROXY"] == self.URL
+        redacted = ["proxy [REDACTED] refused", "password [REDACTED] expired"]
+        assert report["result"]["outstanding"] == redacted
+        stored = {path.name: path.read_text(encoding="utf-8") for path in (tmp_path / "stale-head").iterdir()}
+        assert json.loads(stored["report.json"])["result"]["outstanding"] == redacted
+        if save:
+            assert result_block(stored["agent-output.txt"])["outstanding"] == redacted
+            assert stored["agent-stderr.txt"] == "CONNECT failed for [REDACTED]; password [REDACTED]"
+        assert sorted(stored) == sorted([
+            "prompt.txt",
+            "report.json",
+            *(["agent-output.txt", "agent-stderr.txt"] * save),
+        ])
+        leaks = (self.URL, f"proxy-user:{encoded}", encoded, self.PROXY_WORD, json.dumps(self.PROXY_WORD)[1:-1])
+        assert not [leak for leak in leaks for text in (*stored.values(), json.dumps(report)) if leak in text]
+
+    def test_a_passed_value_with_a_quote_and_a_backslash_is_redacted_in_the_transcript_and_the_report(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""The Result block escapes the value (``\"``, ``\\``), and that spelling is redacted in the transcript too.
+
+        Decoding the stored transcript's Result therefore does not give the value back, just as ``report.json`` does
+        not hold it.
+        """
+        credential = 'model"auth\\9f8e7d6c'
+        monkeypatch.setenv("MODEL_AUTH", credential)
+
+        def leaking(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, outstanding=[f"model auth {credential} was rejected"]))
+
+        fake.agent = leaking
+        args = run_args(tmp_path, agent_env=["MODEL_AUTH"], save_transcripts=True)
+        e2e.run_scenario(load_all(["stale-head"])[0], args, TOKENS, "run5q")
+        out_dir = tmp_path / "stale-head"
+        transcript = (out_dir / "agent-output.txt").read_text(encoding="utf-8")
+        report = (out_dir / "report.json").read_text(encoding="utf-8")
+        assert result_block(transcript)["outstanding"] == ["model auth [REDACTED] was rejected"]
+        assert json.loads(report)["result"]["outstanding"] == ["model auth [REDACTED] was rejected"]
+        for text in (transcript, report):
+            assert credential not in text
+            assert json.dumps(credential)[1:-1] not in text
+
+    @pytest.mark.parametrize("value", ['say "hi"/bye\\now', "café/☃-value"], ids=["escapes", "non-ascii"])
+    def test_every_json_spelling_of_a_secret_is_redacted(self, value: str) -> None:
+        """ASCII-only or not, with ``/`` escaped or not: each JSON string of the secret becomes ``"[REDACTED]"``."""
+        secrets = sorted(e2e.json_forms(value), key=len, reverse=True)
+        spellings = {json.dumps(value), json.dumps(value, ensure_ascii=False)}
+        spellings |= {text.replace("/", "\\/") for text in spellings}
+        assert {e2e.redact(text, secrets) for text in spellings} == {'"[REDACTED]"'}
+
+    @pytest.mark.parametrize("value", ["scenario", "failures", "failed-ci"])
+    def test_a_passed_value_equal_to_a_report_key_or_the_scenario_id_leaves_the_summary_intact(
+        self,
+        fake: FakeGh,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        value: str,
+    ) -> None:
+        """A setting passed with ``--agent-env`` may equal a key of the report or the scenario's ID.
+
+        The report keeps its keys and the fields the harness owns, so the run finishes with its summary and exit status.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("REPORT_SETTING", value)
+        fake.agent = conforming_failed_ci
+        argv = [
+            "run",
+            "--owner",
+            "acme",
+            "--agent-cmd",
+            "agent-stub",
+            "--out",
+            str(tmp_path),
+            "--scenario",
+            "failed-ci",
+        ]
+        assert e2e.main([*argv, "--agent-env", "REPORT_SETTING"]) == 0
+        assert capsys.readouterr().out == "pass  failed-ci\n"
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary == {"failed-ci": {"outcome": "pass", "failures": []}}
+        report = json.loads((tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8"))
+        assert {"scenario", "run_id", "outcome", "failures", "result", "live"} <= set(report)
+        assert (report["scenario"], report["outcome"]) == ("failed-ci", "pass")
+
+
 def git_repo_with_remotes(path: Path, remotes: dict[str, str]) -> Path:
     """Create a git repository whose remotes have the given URLs."""
     path.mkdir()
@@ -979,13 +1125,16 @@ class TestCommands:
 
     def test_collect_secrets_takes_the_values_passed_to_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A value named by ``--agent-env`` is collected whatever its name; a short flag value is not."""
+        for name in e2e.PROXY_VARS:  # a proxy URL with a credential is collected too (TestProxyAndJsonRedaction)
+            monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("MODEL_AUTH", "opaque-credential")
         monkeypatch.setenv("USE_FEATURE", "1")
         monkeypatch.setenv("NOT_PASSED", "some-other-value")
         secrets = e2e.collect_secrets({"author": "tok-author"}, (), ["MODEL_AUTH", "USE_FEATURE", "UNSET_NAME"])
-        assert set(secrets) == {"opaque-credential", "tok-author"} | {
+        values = {"opaque-credential", "tok-author"} | {
             value for name, value in os.environ.items() if e2e.SECRET_NAME_RE.search(name) and len(value) >= 8
         }
+        assert set(secrets) == {form for value in values for form in e2e.json_forms(value)}
 
     @pytest.mark.parametrize(
         ("scenario_id", "agent"),
@@ -1382,33 +1531,73 @@ class TestCommands:
         assert sorted(path.name for path in (out / "ci-failure").iterdir()) == ["prompt.txt", "report.json"]
         assert json.loads((out / "scenarios.json").read_text(encoding="utf-8")) == ["ci-failure"]
 
-    @pytest.mark.parametrize(
-        "manifest",
-        ['["old-id", "../outside", "", 3, {"id": "x"}, "Upper"]', "not json", '{"old-id": 1}', "directory", "link"],
-    )
-    def test_only_scenario_ids_that_an_earlier_run_recorded_are_cleaned_up(self, tmp_path: Path, manifest: str) -> None:
-        """A recorded entry that is not one safe path component is never used; a malformed manifest records nothing.
-
-        A manifest that is a directory, or a link (to a list that names ``old-id``), is not read either.
-        """
+    def test_only_scenario_ids_that_an_earlier_run_recorded_are_cleaned_up(self, tmp_path: Path) -> None:
+        """A recorded entry that is not one safe path component is never used; the IDs in the list are."""
         out = tmp_path / "out"
-        for directory in (out / "old-id", tmp_path / "outside", tmp_path / "linked"):
+        for directory in (out / "old-id", tmp_path / "outside"):
             directory.mkdir(parents=True)
             (directory / "report.json").write_text("{}\n", encoding="utf-8")
-        if manifest == "directory":
-            (out / "scenarios.json").mkdir()
-        elif manifest == "link":
-            (tmp_path / "linked" / "list.json").write_text('["old-id"]', encoding="utf-8")
-            (out / "scenarios.json").symlink_to(tmp_path / "linked" / "list.json")
-        else:
-            (out / "scenarios.json").write_text(manifest, encoding="utf-8")
+        (out / "scenarios.json").write_text('["old-id", "../outside", "", 3, {"id": "x"}, "Upper"]', encoding="utf-8")
         with e2e.OutputRoot(str(out)) as root:
             recorded = root.recorded()
             root.discard_earlier_run([])
-        assert recorded == (["old-id"] if manifest.startswith("[") else [])
-        assert (out / "old-id").exists() == (not recorded)
+        assert recorded == ["old-id"]
+        assert not (out / "old-id").exists()
         assert (tmp_path / "outside" / "report.json").exists()
-        assert (tmp_path / "linked" / "report.json").exists()
+
+    @staticmethod
+    def broken_manifest(tmp_path: Path, out: Path, manifest: str) -> None:
+        """Put a manifest at ``out/scenarios.json`` that is not a readable JSON list (a link points at a valid one)."""
+        if manifest == "directory":
+            (out / "scenarios.json").mkdir()
+            (out / "scenarios.json" / "kept").write_text("x\n", encoding="utf-8")
+        elif manifest == "link":
+            (tmp_path / "linked.json").write_text('["old-id"]', encoding="utf-8")
+            (out / "scenarios.json").symlink_to(tmp_path / "linked.json")
+        else:
+            (out / "scenarios.json").write_text(manifest, encoding="utf-8")
+
+    @pytest.mark.parametrize("manifest", ["not json", '{"old-id": 1}', '"old-id"', "directory", "link"])
+    def test_a_manifest_that_cannot_be_read_stops_the_run_before_anything_is_removed_or_created(
+        self,
+        fake: FakeGh,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        manifest: str,
+    ) -> None:
+        """Malformed content, a value that is not a list, a directory, or a link at the manifest exits 2.
+
+        The IDs it should hold are unknown, so cleaning up and writing a new manifest would leave the transcripts of a
+        renamed scenario behind for good; instead every output of the earlier run stays, nothing is created on GitHub,
+        and no manifest or temporary file is written. Reading the manifest directly raises before anything is removed.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out = tmp_path / "out"
+        (out / "old-id").mkdir(parents=True)
+        (out / "old-id" / "agent-output.txt").write_text("earlier\n", encoding="utf-8")
+        (out / "summary.json").write_text("{}\n", encoding="utf-8")
+        self.broken_manifest(tmp_path, out, manifest)
+        before = sorted(str(path.relative_to(out)) for path in out.rglob("*"))
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "stale-head"]
+        assert e2e.main(argv) == 2
+        assert "scenarios.json is not the list of scenario IDs that an earlier run wrote" in capsys.readouterr().err
+        assert fake.requests == []
+        assert sorted(str(path.relative_to(out)) for path in out.rglob("*")) == before
+        with e2e.OutputRoot(str(out)) as root, pytest.raises(e2e.ManifestError):
+            root.discard_earlier_run(["stale-head"])
+        assert sorted(str(path.relative_to(out)) for path in out.rglob("*")) == before
+
+    def test_an_output_that_cannot_replace_its_name_leaves_no_temporary_file(self, tmp_path: Path) -> None:
+        """A directory at an output name stops the write, and the new file written beside it is removed again."""
+        (tmp_path / "scenarios.json").mkdir()
+        (tmp_path / "scenarios.json" / "kept").write_text("x\n", encoding="utf-8")
+        with e2e.OutputRoot(str(tmp_path)) as root, pytest.raises(OSError, match=r"scenarios\.json"):
+            root.record(["stale-head"])
+        assert sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")) == [
+            "scenarios.json",
+            "scenarios.json/kept",
+        ]
 
     def test_a_run_that_fails_before_its_prompt_leaves_no_prompt_or_summary_of_an_earlier_run(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1649,8 +1838,8 @@ class TestCommands:
         """failed-ci grades the head in the sandbox, so a host that cannot create one exits 2 before any write."""
         set_tokens(monkeypatch, E2E_GH_TOKEN="author")
 
-        def missing(work: Path) -> list[str]:
-            del work
+        def missing(work: Path, hidden: Sequence[Path]) -> list[str]:
+            del work, hidden
             return ["/nonexistent/bwrap"]
 
         monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", missing)
@@ -1749,6 +1938,31 @@ class TestCommands:
         assert f"the agent sandbox shows {home.resolve() / '.config'} of the operator's home" in capsys.readouterr().err
         assert fake.requests == []
         assert not (tmp_path / "out").exists()
+
+    def test_the_grader_sandbox_covers_the_output_directory_in_the_preflight_and_for_every_head_check(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every launch of the grader probe, the preflight's and each case's, covers ``--out`` and the scratch area."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out = tmp_path / "out"
+        out.mkdir()
+        seen: list[tuple[Path, tuple[Path, ...]]] = []
+        launcher = e2e.HEAD_CHECK_LAUNCHER
+
+        def recording(work: Path, hidden: Sequence[Path]) -> list[str]:
+            seen.append((work, tuple(hidden)))
+            return launcher(work, hidden)
+
+        monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", recording)
+        fake.agent = conforming_failed_ci
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "failed-ci"]
+        assert e2e.main(argv) == 0
+        cases = len(SCENARIOS["failed-ci"]["expect"]["head_checks"][0]["cases"])
+        assert len(seen) == 1 + cases
+        assert all(out.resolve() in hidden for _, hidden in seen)
+        (preflight_work, preflight_hidden), *checks = seen
+        assert preflight_work.resolve().parent in preflight_hidden  # the preflight's scratch directory
+        assert all(work.resolve().parents[1] in hidden for work, hidden in checks)  # <scratch>/grade/head-check-N
 
     def test_cmd_run_checks_the_agent_sandbox_with_the_output_directory_it_writes_to(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

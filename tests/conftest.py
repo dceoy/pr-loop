@@ -10,13 +10,14 @@ import e2e
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 # Set in CI jobs that install bubblewrap, so the real-sandbox tests fail there instead of being skipped.
 REQUIRE_SANDBOX = "E2E_REQUIRE_SANDBOX"
 
 
-def unsandboxed_launcher(work: Path) -> list[str]:
+def unsandboxed_launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
     """Run the grader probe directly, with the same interpreter flags as in the sandbox but without isolation.
 
     The self-tests grade real trees through the real probe on hosts that cannot create the bubblewrap sandbox;
@@ -25,6 +26,7 @@ def unsandboxed_launcher(work: Path) -> list[str]:
     Returns:
         The probe command for the work tree.
     """
+    del hidden
     return e2e.probe_command(sys.executable, str(e2e.PROBE.parent), str(work))
 
 

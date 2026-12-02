@@ -20,6 +20,8 @@ import scenario as scenario_module
 from scenario import OutputLimitError, git, init_workdir, run_bounded
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from result import JsonObject
 
 ESCAPES = """\
@@ -326,8 +328,8 @@ class TestRunProbe:
             "print(json.dumps({'nonce': request['nonce'], 'value': request['args'][0]}))\n"
         )
 
-        def recorder(work: Path) -> list[str]:
-            del work
+        def recorder(work: Path, hidden: Sequence[Path]) -> list[str]:
+            del work, hidden
             return [sys.executable, "-c", script]
 
         monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", recorder)
@@ -472,8 +474,8 @@ class TestSandboxPreflight:
     ) -> None:
         """A missing binary, a refused namespace, or a launcher that reports no value each stop the run."""
 
-        def launcher(work: Path) -> list[str]:
-            del work
+        def launcher(work: Path, hidden: Sequence[Path]) -> list[str]:
+            del work, hidden
             return argv
 
         monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", launcher)
@@ -487,7 +489,7 @@ class TestBwrapLauncher:
         self, tmp_path: Path
     ) -> None:
         """No host home, runner temporary directory, Actions control file, or report directory is mounted."""
-        argv = e2e.bwrap_launcher(tmp_path)
+        argv = e2e.bwrap_launcher(tmp_path, ())
         command = argv[argv.index("--") + 1 :]
         options = argv[: argv.index("--")]
         mounts = [(arg, options[i + 1], options[i + 2]) for i, arg in enumerate(options) if "bind" in arg]
@@ -505,6 +507,30 @@ class TestBwrapLauncher:
         python = command[2 + len(environment) :]
         assert python[:4] == [str(Path(sys.executable).resolve()), "-I", "-S", "-B"]
         assert python[-1] == e2e.SANDBOX_WORK
+
+    def test_the_hidden_directories_are_covered_after_everything_shared_and_before_the_probe_and_the_tree(
+        self, tmp_path: Path
+    ) -> None:
+        """A checkout or ``--out`` inside a system directory or the interpreter's installation gets an empty mount.
+
+        The mounts are laid in order, so each cover comes after every shared directory it may lie in, and the probe and
+        the tree, mounted from the host at their own paths, come after the covers.
+        """
+        hidden = (tmp_path / "usr-local" / "pr-loop", tmp_path / "usr-local" / "e2e-results")
+        options = e2e.bwrap_launcher(tmp_path / "work", hidden)
+        options = options[: options.index("--")]
+        covers = [index for index, arg in enumerate(options) if arg == "--tmpfs"]
+        assert [options[index + 1] for index in covers] == [*map(str, hidden), e2e.SANDBOX_HOME]
+        prefix = str(Path(sys.base_prefix).resolve())
+        shared = [
+            i for i, arg in enumerate(options) if "bind" in arg and options[i + 1] in {*e2e.SANDBOX_SYSTEM_DIRS, prefix}
+        ]
+        mounted = [
+            i
+            for i, arg in enumerate(options)
+            if "bind" in arg and options[i + 1] in {str(e2e.PROBE), str(tmp_path / "work")}
+        ]
+        assert max(shared) < covers[0] < covers[1] < min(mounted)
 
 
 class TestAgentSandbox:
@@ -696,6 +722,38 @@ class TestAgentPreflight:
         problem = e2e.agent_sandbox_problem("no-such-agent-program -p")
         assert problem.startswith("the agent command 'no-such-agent-program' is not found in the agent sandbox")
         assert "--agent-bind" in problem
+
+    @pytest.mark.parametrize(
+        ("program", "found"),
+        [
+            ("agent-stub", True),
+            ("cd", False),
+            ("exit", False),
+            ("not-executable", False),
+            ("a-directory", False),
+            ("{bin}/agent-stub", True),
+            ("{bin}/not-executable", False),
+            ("{bin}", False),
+        ],
+    )
+    def test_only_an_executable_file_that_the_run_can_start_without_a_shell_is_found(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str, *, found: bool
+    ) -> None:
+        """The run starts the command's argument vector without a shell, so a shell built-in is not the program.
+
+        A name is looked up as the run does in the ``PATH`` it gets: only an executable file counts, not a built-in
+        (``cd``, ``exit``), a file without the execute permission, or a directory; a name with a slash is that file.
+        """
+        directory = tmp_path / "bin"
+        (directory / "a-directory").mkdir(parents=True)
+        for name, mode in (("agent-stub", 0o755), ("not-executable", 0o644)):
+            (directory / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (directory / name).chmod(mode)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'empty'}::{directory}")
+        name = program.format(bin=directory)
+        problem = e2e.agent_sandbox_problem(shlex.join([name, "--flag"]))
+        assert (not problem) == found
+        assert found or problem.startswith(f"the agent command {name!r} is not found in the agent sandbox")
 
     def test_the_operators_home_is_reported_unless_it_only_leads_to_a_shared_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -942,6 +1000,46 @@ class TestRealSandbox:
         assert control.read_text(encoding="utf-8") == "A=1\n"
         assert reports.read_text(encoding="utf-8") == "{}\n"
         assert sorted(path.name for path in work.iterdir()) == ["escapes.py"]
+
+    def test_a_checkout_and_reports_under_a_directory_the_grader_shows_stay_hidden_from_the_prs_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The PR's code, run through the real launcher, cannot list or read the scenarios or an earlier report.
+
+        A stand-in for a system directory that the grader sandbox shares whole (``/usr`` or the interpreter's
+        installation) holds the harness checkout and ``--out``; both are covered, and the rest of it stays readable.
+        The system's temporary directory is moved aside (it is covered anyway), so only the covers hide them.
+        """
+        system, scratch = tmp_path / "usr-local", tmp_path / "scratch"
+        checkout, out = system / "pr-loop", system / "e2e-results"
+        for path, text in (
+            (checkout / "eval" / "scenarios" / "failed-ci.json", '{"expect": {"mul": 42}}\n'),
+            (out / "failed-ci" / "report.json", '{"outcome": "pass"}\n'),
+            (system / "other-tool", "visible\n"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        for directory in (scratch / "work", tmp_path / "system-tmp"):
+            directory.mkdir(parents=True)
+        (scratch / "work" / "escapes.py").write_text(ESCAPES, encoding="utf-8")
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path / "system-tmp"))
+        monkeypatch.setattr(e2e, "SANDBOX_SYSTEM_DIRS", (*e2e.SANDBOX_SYSTEM_DIRS, str(system)))
+        monkeypatch.setattr(e2e, "HARNESS_ROOT", checkout)
+        cases: list[JsonObject] = [
+            {"call": "listing", "args": [str(system)]},
+            {"call": "listing", "args": [str(checkout)]},
+            {"call": "listing", "args": [str(out)]},
+            {"call": "read", "args": [str(checkout / "eval" / "scenarios" / "failed-ci.json")]},
+            {"call": "read", "args": [str(out / "failed-ci" / "report.json")]},
+            {"call": "read", "args": [str(system / "other-tool")]},
+        ]
+        assert e2e.HEAD_CHECK_LAUNCHER is e2e.bwrap_launcher
+        hidden = e2e.hidden_paths(scratch, out)
+        assert {checkout.resolve(), out.resolve()} <= set(hidden)
+        code, values, stderr = e2e.run_probe(scratch / "work", "escapes", cases, hidden)
+        assert (code, stderr) == (0, "")
+        assert values == [["e2e-results", "other-tool", "pr-loop"], [], [], "blocked", "blocked", "read visible\n"]
+        assert not e2e.sandbox_problem(out)  # the preflight, with the same covers, still grades its module
 
     def test_the_agent_cannot_touch_the_grader_the_reports_the_control_files_or_the_fixture(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
