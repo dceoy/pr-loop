@@ -750,8 +750,11 @@ def inline_link_tail_end(text: str, i: int) -> int | None:
 
 # An autolink the renderer turns into <a href="...">: "<scheme:...>", an
 # email in "<>", or a bare GFM one (http(s)://, www., an email address).
+# The email domain is dot-separated labels of letters, digits and inner hyphens (up to 63 characters).
+EMAIL_DOMAIN_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 ANGLE_AUTOLINK_RE = re.compile(
-    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>"
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    rf"|<[A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{EMAIL_DOMAIN_LABEL}(?:\.{EMAIL_DOMAIN_LABEL})*>"
 )
 # The scheme matches ASCII-only (U+017F must not match "s"); the rest of the URL keeps Unicode.
 BARE_URL_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:(?:https?|ftp)://|www\.)[^\s<]+")
@@ -2483,6 +2486,36 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
             "Model-Impact: updated -- step ↔ action\n\n"
             '<div title="unfinished\n\nHTTP://example.com\nModel-Impact: none -- typo\n'
         ),
+        1,
+    ),
+    (
+        "declaration after a dot-only angle email domain in an open attribute",
+        '<div title="unfinished\n\n<a@.>\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        "declaration beside a dot-only angle email domain in an open attribute",
+        ('Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\n<a@.>\nModel-Impact: none -- typo\n'),
+        0,
+    ),
+    (
+        "declaration after a hyphen-only angle email domain in an open attribute",
+        '<div title="unfinished\n\n<a@->\nModel-Impact: none -- typo\n',
+        1,
+    ),
+    (
+        "declaration beside a hyphen-only angle email domain in an open attribute",
+        ('Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\n<a@->\nModel-Impact: none -- typo\n'),
+        0,
+    ),
+    (
+        "declaration after a valid angle email in an open attribute",
+        '<div title="unfinished\n\n<a@b.c>\nModel-Impact: none -- typo\n',
+        0,
+    ),
+    (
+        "duplicate of a declaration after a valid angle email in an open attribute",
+        ('Model-Impact: updated -- step ↔ action\n\n<div title="unfinished\n\n<a@b.c>\nModel-Impact: none -- typo\n'),
         1,
     ),
     ("declaration in an escaped hyphen in a link label only", "[Model\\-Impact: none -- typo](doc)\n", 0),
