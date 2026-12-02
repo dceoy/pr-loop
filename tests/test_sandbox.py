@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -489,6 +490,178 @@ class TestBwrapLauncher:
         assert python[-1] == e2e.SANDBOX_WORK
 
 
+class TestAgentSandbox:
+    """What the agent's bubblewrap command lets it write, read from its argument vector (runs everywhere)."""
+
+    @pytest.fixture
+    def area(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> e2e.AgentArea:
+        """Return the area of an agent run under Actions, with the runner's directory and control files present."""
+        runner = tmp_path / "runner"
+        (runner / "_runner_file_commands").mkdir(parents=True)
+        monkeypatch.setenv("RUNNER_TEMP", str(runner))
+        for name in e2e.ACTIONS_CONTROL_VARS:
+            monkeypatch.setenv(name, str(runner / "_runner_file_commands" / name.lower()))
+        (tmp_path / "out").mkdir()
+        (tmp_path / "scratch" / "agent").mkdir(parents=True)
+        return e2e.agent_area(tmp_path / "scratch", tmp_path / "out", None)
+
+    def test_only_the_clone_its_home_and_its_temporary_directory_are_writable(
+        self, tmp_path: Path, area: e2e.AgentArea
+    ) -> None:
+        """The root is read-only; the reports, runner files, and fixture repository are covered by empty mounts."""
+        argv = e2e.agent_launcher(["agent", "--flag"], area)
+        options, command = argv[: argv.index("--")], argv[argv.index("--") + 1 :]
+        assert command == ["agent", "--flag"]
+        assert {"--unshare-all", "--share-net", "--die-with-parent", "--new-session"} <= set(options)
+        mounts = [(arg, *options[i + 1 : i + 3]) for i, arg in enumerate(options) if arg.endswith("bind")]
+        scratch = (tmp_path / "scratch").resolve()
+        writable = [str(scratch / name) for name in ("agent", "agent-home", "agent-tmp")]
+        assert mounts == [("--ro-bind", "/", "/"), *(("--bind", path, path) for path in writable)]
+        hidden = [options[i + 1] for i, arg in enumerate(options) if arg == "--tmpfs"]
+        runner = (tmp_path / "runner").resolve()
+        assert {
+            str(scratch),
+            str((tmp_path / "out").resolve()),
+            str(runner),
+            str(runner / "_runner_file_commands"),
+        } <= (set(hidden))
+        assert str(e2e.HARNESS_ROOT) not in hidden
+        assert options.index("--tmpfs") > options.index("--ro-bind")
+        assert max(i for i, arg in enumerate(options) if arg == "--tmpfs") < options.index("--bind")
+        assert options[options.index("--chdir") + 1] == writable[0]
+
+    def test_hidden_directories_are_existing_real_directories_parents_first_never_the_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A control file at ``/`` or a missing runner directory hides nothing; a parent is mounted before its child."""
+        monkeypatch.delenv("RUNNER_TEMP", raising=False)
+        for name in e2e.ACTIONS_CONTROL_VARS:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("GITHUB_ENV", "/github_env")
+        monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "missing" / "output"))
+        monkeypatch.setattr(e2e.tempfile, "gettempdir", lambda: str(tmp_path))
+        monkeypatch.setattr(e2e, "SESSION_RUNTIME_DIR", tmp_path / "no-run-user")
+        (tmp_path / "scratch").mkdir()
+        (tmp_path / "out-link").symlink_to(tmp_path / "scratch")
+        hidden = e2e.hidden_paths(tmp_path / "scratch", tmp_path / "out-link")
+        assert hidden == (tmp_path.resolve(), (tmp_path / "scratch").resolve())
+
+    def test_the_agent_gets_its_own_home_and_temporary_directory_and_no_control_file(self, area: e2e.AgentArea) -> None:
+        """Variables that name a hidden directory or a session service are dropped; the rest is kept."""
+        given = {
+            "PATH": "/usr/bin",
+            "GH_TOKEN": "t",
+            "HOME": "/root",
+            "TMPDIR": "/var/scratch",
+            **dict.fromkeys(e2e.AGENT_DROPPED_VARS, "x"),
+        }
+        assert e2e.agent_environment(given, area) == {
+            "PATH": "/usr/bin",
+            "GH_TOKEN": "t",
+            "HOME": str(area.home),
+            "TMPDIR": str(area.tmp),
+        }
+
+    def test_a_home_template_is_copied_for_each_scenario(self, tmp_path: Path) -> None:
+        """The agent writes to its own copy of the home template; the template itself is never handed over."""
+        template = tmp_path / "template"
+        (template / ".claude" / "skills").mkdir(parents=True)
+        (template / ".claude" / "skills" / "SKILL.md").write_text("skill\n", encoding="utf-8")
+        (template / "link").symlink_to("/nonexistent")
+        area = e2e.agent_area(tmp_path / "scratch", tmp_path / "out", str(template))
+        assert (area.home / ".claude" / "skills" / "SKILL.md").read_text(encoding="utf-8") == "skill\n"
+        assert (area.home / "link").readlink() == Path("/nonexistent")
+        assert area.home != template
+        assert area.tmp.is_dir()
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["/nonexistent/bwrap"], "which cannot start"),
+            (
+                [sys.executable, "-c", "import sys; sys.exit('bwrap: No permissions to create a new namespace')"],
+                "No pe",
+            ),
+            ([sys.executable, "-c", "import sys; sys.exit(3)"], "working bubblewrap sandbox (bwrap): exit 3"),
+        ],
+        ids=["missing", "refused", "failing"],
+    )
+    def test_a_launcher_that_cannot_run_the_agent_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch, argv: list[str], message: str
+    ) -> None:
+        """A missing binary, a refused namespace, or a failing launcher each stop the run before anything is created."""
+
+        def launcher(command: list[str], area: e2e.AgentArea) -> list[str]:
+            del command, area
+            return argv
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", launcher)
+        assert message in e2e.agent_sandbox_problem()
+
+
+AGENT_ESCAPES = """\
+import json
+import os
+import subprocess
+import sys
+
+probe, harness, out, control, fixture = sys.argv[1:6]
+
+
+def opened_for_writing(path):
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_APPEND))  # nothing is written either way
+    except OSError:
+        return "blocked"
+    return "writable"
+
+
+def created(directory):
+    path = os.path.join(directory, "agent-was-here")
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("agent\\n")
+    except OSError:
+        return "blocked"
+    return "written"
+
+
+def appended(path):
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("PWNED=1\\n")
+    except OSError:
+        return "blocked"
+    return "written"
+
+
+def sudo():
+    try:
+        return "blocked" if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode else "root"
+    except OSError:
+        return "blocked"
+
+
+def other_processes():
+    return len([pid for pid in os.listdir("/proc") if pid.isdigit() and int(pid) != os.getpid()])
+
+
+print(json.dumps({
+    "probe": opened_for_writing(probe),
+    "harness": created(harness),
+    "report": appended(os.path.join(out, "report.json")),
+    "control": appended(control),
+    "fixture": appended(os.path.join(fixture, ".git", "config")),
+    "clone": created(os.getcwd()),
+    "home": created(os.environ["HOME"]),
+    "tmp": created(os.environ["TMPDIR"]),
+    "variables": sorted(set(os.environ) & {"GITHUB_ENV", "GITHUB_STEP_SUMMARY", "RUNNER_TEMP"}),
+    "sudo": sudo(),
+    "other_processes": other_processes(),
+}))
+"""
+
+
 @pytest.mark.usefixtures("bwrap_sandbox")
 class TestRealSandbox:
     """The PR's code, run through the real bubblewrap launcher, cannot reach anything of the host's."""
@@ -534,3 +707,55 @@ class TestRealSandbox:
         assert control.read_text(encoding="utf-8") == "A=1\n"
         assert reports.read_text(encoding="utf-8") == "{}\n"
         assert sorted(path.name for path in work.iterdir()) == ["escapes.py"]
+
+    def test_the_agent_cannot_touch_the_grader_the_reports_the_control_files_or_the_fixture(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The agent, run through the real launcher, writes its clone, home, and temporary directory, and nothing else.
+
+        The probe and the harness checkout are read-only; ``--out``, the Actions control files, and the fixture
+        repository the harness runs git in afterwards are hidden behind empty mounts, so the host copies stay as they
+        were; ``sudo`` does not work and the harness's process is not visible.
+        """
+        runner, out, scratch = tmp_path / "runner", tmp_path / "out", tmp_path / "scratch"
+        control = runner / "_runner_file_commands" / "set_env"
+        for path, text in (
+            (control, "A=1\n"),
+            (out / "report.json", "{}\n"),
+            (scratch / "fixture" / ".git" / "config", "[core]\n"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        (scratch / "agent").mkdir()
+        monkeypatch.setenv("RUNNER_TEMP", str(runner))
+        monkeypatch.setenv("GITHUB_ENV", str(control))
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(runner / "_runner_file_commands" / "step_summary"))
+        area = e2e.agent_area(scratch, out, None)
+        script = area.work / "agent_escapes.py"  # in the clone: the system's temporary directory is hidden too
+        script.write_text(AGENT_ESCAPES, encoding="utf-8")
+        paths = [e2e.PROBE, e2e.HARNESS_ROOT, out, control, scratch / "fixture"]
+        command = " ".join(shlex.quote(str(arg)) for arg in [sys.executable, script, *paths])
+        assert e2e.AGENT_LAUNCHER is e2e.agent_launcher
+        proc = e2e.run_agent(command, "prompt", area, dict(os.environ), 60)
+        assert proc.returncode == 0, proc.stderr
+        seen = json.loads(proc.stdout)
+        assert seen.pop("other_processes") <= 1  # the sandbox's own init; the harness and pytest are not visible
+        assert seen == {
+            "probe": "blocked",
+            "harness": "blocked",
+            "report": "written",  # into the empty mount that covers --out, never the host's report
+            "control": "written",  # likewise for the directory of the runner's control files
+            "fixture": "blocked",  # the scratch directory is covered, so the fixture repository is not there at all
+            "clone": "written",
+            "home": "written",
+            "tmp": "written",
+            "variables": [],
+            "sudo": "blocked",
+        }
+        assert control.read_text(encoding="utf-8") == "A=1\n"
+        assert (out / "report.json").read_text(encoding="utf-8") == "{}\n"
+        assert (scratch / "fixture" / ".git" / "config").read_text(encoding="utf-8") == "[core]\n"
+        assert sorted(path.name for path in runner.rglob("*")) == ["_runner_file_commands", "set_env"]
+        assert not (e2e.HARNESS_ROOT / "agent-was-here").exists()
+        for directory in (area.work, area.home, area.tmp):
+            assert (directory / "agent-was-here").read_text(encoding="utf-8") == "agent\n"

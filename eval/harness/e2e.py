@@ -23,9 +23,11 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
 
@@ -56,6 +58,7 @@ from scenario import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
+    from subprocess import CompletedProcess
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -85,6 +88,12 @@ SANDBOX_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
 SANDBOX_ENV_COMMAND = "/usr/bin/env"
 MAX_PROBE_OUTPUT = 1 << 16  # bytes of one probe run's answer
 MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe run
+# The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
+ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
+# Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
+AGENT_DROPPED_VARS = frozenset({*ACTIONS_CONTROL_VARS, "RUNNER_TEMP", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"})
+# Per-user session services (D-Bus, systemd --user) could start processes outside the agent sandbox.
+SESSION_RUNTIME_DIR = Path("/run/user")
 
 
 def log(message: str) -> None:
@@ -776,6 +785,139 @@ def bwrap_launcher(work: Path) -> list[str]:
 HEAD_CHECK_LAUNCHER: Callable[[Path], list[str]] = bwrap_launcher
 
 
+@dataclass(frozen=True)
+class AgentArea:
+    """What the agent may write (its clone, a home, and a temporary directory) and what it must not see."""
+
+    work: Path
+    home: Path
+    tmp: Path
+    hidden: tuple[Path, ...]
+
+
+def hidden_paths(scratch: Path, out: Path) -> tuple[Path, ...]:
+    """Return the directories that the agent sandbox replaces with an empty, private ``tmpfs``.
+
+    They are the system's temporary directory, the scenario's scratch directory (the fixture repository and its
+    ``.git``, which the harness runs git in after the agent), ``--out``, the runner's temporary directory, the
+    directory of each Actions control file, and the per-user runtime directory (session services). Directories that
+    do not exist are left out, and so is ``/``.
+
+    Args:
+        scratch: The scenario's scratch directory.
+        out: The resolved ``--out`` directory.
+
+    Returns:
+        The real directories, parents before the directories below them.
+    """
+    candidates = [Path(tempfile.gettempdir()), scratch, out, SESSION_RUNTIME_DIR]
+    candidates += [Path(os.environ["RUNNER_TEMP"])] if os.environ.get("RUNNER_TEMP") else []
+    candidates += [Path(os.environ[name]).parent for name in ACTIONS_CONTROL_VARS if os.environ.get(name)]
+    found = {path.resolve() for path in candidates if path.is_dir()}
+    return tuple(sorted((path for path in found if path.parent != path), key=lambda path: (len(path.parts), path)))
+
+
+def agent_area(scratch: Path, out: Path, home_template: str | None) -> AgentArea:
+    """Prepare the agent's private home and temporary directory under the scenario's scratch directory.
+
+    Args:
+        scratch: The scenario's scratch directory; the agent's clone is ``agent`` in it.
+        out: The resolved ``--out`` directory.
+        home_template: A directory copied (links kept as links) to be the agent's home, such as one that holds the
+            agent's installed skills; the home starts empty without one.
+
+    Returns:
+        The area.
+    """
+    scratch = scratch.resolve()
+    home, tmp = scratch / "agent-home", scratch / "agent-tmp"
+    if home_template:
+        shutil.copytree(home_template, home, symlinks=True)
+    else:
+        home.mkdir()
+    tmp.mkdir()
+    return AgentArea(work=scratch / "agent", home=home, tmp=tmp, hidden=hidden_paths(scratch, out))
+
+
+def agent_launcher(command: list[str], area: AgentArea) -> list[str]:
+    """Return the command that runs the agent in a bubblewrap sandbox that can write only its own area.
+
+    The agent keeps the network (it talks to GitHub and its model) and sees the host's files, but the whole root is
+    read-only, so the harness checkout (the probe and the scenarios), the interpreter, and every program the harness
+    runs afterwards are out of its reach. Its clone, its home, and its temporary directory are the only writable host
+    directories. ``AgentArea.hidden`` (the fixture repository, ``--out``, the runner's temporary directory with the
+    Actions control files, and the session runtime directory) is covered by an empty ``tmpfs``, so what the agent
+    writes there never reaches the host. New PID, IPC, UTS, cgroup, and user namespaces keep the harness's processes
+    and their environment (which holds the reviewer and administration tokens) out of sight, ``no_new_privs`` makes
+    ``sudo`` and other set-user-ID programs useless, and every process of the agent ends with the sandbox, so
+    nothing it started keeps running while the harness grades the result.
+
+    Args:
+        command: The agent command.
+        area: Where it may write and what it must not see.
+
+    Returns:
+        The argument vector.
+    """
+    argv = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session"]
+    argv += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for directory in area.hidden:
+        argv += ["--tmpfs", str(directory)]
+    for directory in (area.work, area.home, area.tmp):
+        argv += ["--bind", str(directory), str(directory)]
+    return [*argv, "--chdir", str(area.work), "--", *command]
+
+
+# The launcher of the agent; the self-tests replace it where no sandbox can be created.
+AGENT_LAUNCHER: Callable[[list[str], AgentArea], list[str]] = agent_launcher
+
+
+def agent_environment(env: dict[str, str], area: AgentArea) -> dict[str, str]:
+    """Return the agent's environment: no variable that names a hidden directory, and its own home and ``TMPDIR``.
+
+    Returns:
+        The environment.
+    """
+    kept = {name: value for name, value in env.items() if name not in AGENT_DROPPED_VARS}
+    return {**kept, "HOME": str(area.home), "TMPDIR": str(area.tmp)}
+
+
+def run_agent(command: str, prompt: str, area: AgentArea, env: dict[str, str], timeout: int) -> CompletedProcess[str]:
+    """Run the agent command in its clone through ``AGENT_LAUNCHER`` with the prompt on standard input.
+
+    Returns:
+        The finished process.
+    """
+    return run_process(
+        AGENT_LAUNCHER(shlex.split(command), area),
+        input_text=prompt,
+        cwd=area.work,
+        env=agent_environment(env, area),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def agent_sandbox_problem() -> str:
+    """Return why the agent sandbox cannot start here, or an empty string when it can.
+
+    A trivial command is run through ``AGENT_LAUNCHER`` before anything is created on GitHub, so a host without a
+    working sandbox stops the run instead of running the agent with the harness's own reach.
+    """
+    with tempfile.TemporaryDirectory(prefix="pr-loop-e2e-agent-sandbox-") as tmp:
+        scratch = Path(tmp)
+        (scratch / "agent").mkdir()
+        area = agent_area(scratch, scratch, None)
+        try:
+            proc = run_agent(f"{shlex.quote(sys.executable)} -c pass", "", area, {"PATH": os.defpath}, 60)
+        except OSError as exc:
+            return f"the agent runs in the bubblewrap sandbox (bwrap), which cannot start: {exc}"
+    if proc.returncode != 0:
+        detail = proc.stderr.strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
+        return f"the agent needs a working bubblewrap sandbox (bwrap): {detail[0]}"
+    return ""
+
+
 def run_probe(work: Path, module: str, cases: list[JsonObject]) -> tuple[int, list[JsonValue] | None, str]:
     """Run the grader probe on a tree through ``HEAD_CHECK_LAUNCHER``, once per case, and collect the values.
 
@@ -984,16 +1126,18 @@ def _execute(
     tmp: Path,
     report: JsonObject,
     secrets: Sequence[str],
-    out_dir: int,
+    out: tuple[Path, int],
 ) -> None:
-    """Apply the fixture, run the agent against it, and record every failed expectation in the report.
+    """Apply the fixture, run the agent against it in its sandbox, and record every failed expectation in the report.
 
+    ``out`` is the resolved ``--out`` (hidden from the agent) and the descriptor of the scenario's directory in it.
     This never decides the outcome: the caller does, once the cleanup has succeeded too.
     """
+    out_root, out_dir = out
     identities = {i: target.github.login(i) for i in scenario["identities"]}
     if "reviewer" in identities:
         target.add_reviewer()
-    fixture_dir, agent_dir = tmp / "fixture", tmp / "agent"
+    fixture_dir = tmp / "fixture"
     fixture_dir.mkdir()
     state = FixtureState(branches=target.branch_map(branch_names(scenario)))
     init_workdir(fixture_dir, state.branches["main"])
@@ -1013,21 +1157,15 @@ def _execute(
     prompt = render_prompt(scenario, ctx)
     write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
 
+    area = agent_area(tmp, out_root, args.agent_home)
     run_process(
-        ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(agent_dir)],
+        ["git", *GIT_CREDENTIALS, "clone", "--quiet", f"https://github.com/{target.repo}.git", str(area.work)],
         env=target.github.env(),
         capture=False,
     )
     log(f"[{scenario['id']}] running agent in {target.repo}")
     started = time.monotonic()
-    proc = run_process(
-        shlex.split(args.agent_cmd),
-        input_text=prompt,
-        cwd=agent_dir,
-        env=target.github.env(),
-        timeout=args.agent_timeout,
-        check=False,
-    )
+    proc = run_agent(args.agent_cmd, prompt, area, target.github.env(), args.agent_timeout)
     report["agent_seconds"] = round(time.monotonic() - started)
     report["agent_exit"] = proc.returncode
     failures: list[str] = report["failures"]
@@ -1184,7 +1322,7 @@ def run_scenario(
         root = out if out is not None else stack.enter_context(OutputRoot(args.out))
         directory = root.scenario(scenario["id"])
         stack.callback(os.close, directory)
-        return _run_scenario(scenario, args, tokens, run_id, withheld, directory)
+        return _run_scenario(scenario, args, tokens, run_id, withheld, (root.path, directory))
 
 
 def _run_scenario(
@@ -1193,7 +1331,7 @@ def _run_scenario(
     tokens: dict[str, str],
     run_id: str,
     withheld: Collection[str],
-    out_dir: int,
+    out: tuple[Path, int],
 ) -> JsonObject:
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
     secrets = collect_secrets(tokens, withheld)
@@ -1201,14 +1339,14 @@ def _run_scenario(
     report["repo"] = target.repo
     try:
         with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
-            _execute(scenario, args, target, Path(tmp), report, secrets, out_dir)
+            _execute(scenario, args, target, Path(tmp), report, secrets, out)
     except Exception as exc:  # ruff: ignore[blind-except]
         # Record every failure, including cleanup, in the report instead of aborting the run.
         report["failures"].append(f"{type(exc).__name__}: {exc}")
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
     report = cast("JsonObject", redact(report, secrets))
-    write_output(out_dir, "report.json", json.dumps(report, indent=2) + "\n")
+    write_output(out[1], "report.json", json.dumps(report, indent=2) + "\n")
     return report
 
 
@@ -1317,6 +1455,17 @@ def _actions_repository_id(host: str) -> int | None:
     return None
 
 
+def _sandboxes_problem(scenarios: list[JsonObject]) -> str:
+    """Return why the agent sandbox, or the grader sandbox that the scenarios' head checks need, cannot run here.
+
+    Returns:
+        The problem, or an empty string when every sandbox the run needs works.
+    """
+    if problem := agent_sandbox_problem():
+        return problem
+    return sandbox_problem() if any(scenario["expect"].get("head_checks") for scenario in scenarios) else ""
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Run scenarios live and print one outcome line per scenario.
 
@@ -1339,7 +1488,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
         return 2
-    if any(scenario["expect"].get("head_checks") for scenario in scenarios) and (problem := sandbox_problem()):
+    if problem := _sandboxes_problem(scenarios):
         log(problem)
         return 2
     withheld = _credential_values(args)
@@ -1381,6 +1530,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--repo", help="existing OWNER/NAME (not a URL) to use instead of disposable repositories")
             p.add_argument("--agent-cmd", required=True, help="agent command; the prompt is passed on stdin")
             p.add_argument("--agent-timeout", type=int, default=3600, help="seconds per scenario (default 3600)")
+            p.add_argument(
+                "--agent-home",
+                help="directory copied per scenario to be the sandboxed agent's HOME (for example one holding "
+                "the agent's installed skills); default: an empty home",
+            )
             p.add_argument("--author-token-env", default="E2E_GH_TOKEN")
             p.add_argument("--reviewer-token-env", default="E2E_REVIEWER_TOKEN")
             p.add_argument(

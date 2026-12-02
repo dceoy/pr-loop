@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from result import JsonObject
     from scenario import FixtureState
 
-pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox")
+pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox", "agent_without_sandbox")
 SCENARIO_IDS = [s["id"] for s in load_all()]
 
 
@@ -42,6 +42,7 @@ def run_args(tmp_path: Path, **overrides: object) -> argparse.Namespace:
         "keep": False,
         "agent_cmd": "agent-stub --flag",
         "agent_timeout": 5,
+        "agent_home": None,
         "save_transcripts": False,
         "host_repo": None,
     }
@@ -1497,6 +1498,54 @@ class TestCommands:
         assert list(tmp_path.iterdir()) == []
         fake.agent = unrelated_result
         assert e2e.main([*argv, "stale-head"]) == 1  # a scenario without head checks does not need the sandbox
+
+    def test_cmd_run_refuses_to_run_the_agent_without_its_sandbox_before_anything_is_written(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Every scenario runs the agent, so a host that cannot sandbox it exits 2 before any GitHub call."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+
+        def missing(command: list[str], area: e2e.AgentArea) -> list[str]:
+            del command, area
+            return ["/nonexistent/bwrap"]
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", missing)
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path / "out")]
+        assert e2e.main([*argv, "--scenario", "stale-head"]) == 2
+        assert "the agent runs in the bubblewrap sandbox (bwrap), which cannot start" in capsys.readouterr().err
+        assert fake.requests == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_the_agent_runs_in_its_area_with_the_reports_runner_files_and_fixture_hidden(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The launcher gets the agent command and an area that hides --out, the runner, and the fixture."""
+        runner, template = tmp_path / "runner", tmp_path / "home-template"
+        (runner / "_runner_file_commands").mkdir(parents=True)
+        (template / ".claude").mkdir(parents=True)
+        monkeypatch.setenv("RUNNER_TEMP", str(runner))
+        monkeypatch.setenv("GITHUB_ENV", str(runner / "_runner_file_commands" / "set_env"))
+        seen: list[tuple[list[str], e2e.AgentArea]] = []
+
+        def recording(command: list[str], area: e2e.AgentArea) -> list[str]:
+            seen.append((command, area))
+            assert (area.work.parent / "fixture" / ".git").is_dir()
+            assert (area.home / ".claude").is_dir()  # the template's copy, gone with the scratch directory later
+            return command
+
+        monkeypatch.setattr(e2e, "AGENT_LAUNCHER", recording)
+        fake.agent = conforming_failed_ci
+        out = tmp_path / "out"
+        args = run_args(out, agent_home=str(template))
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], args, TOKENS, "run21")
+        assert report["outcome"] == "pass", report["failures"]
+        ((command, area),) = seen
+        assert command == ["agent-stub", "--flag"]
+        assert {out.resolve(), runner.resolve(), area.work.parent} <= set(area.hidden)
+        assert area.home.parent == area.tmp.parent == area.work.parent
+        assert fake.agent_env["HOME"] == str(area.home)
+        assert fake.agent_env["TMPDIR"] == str(area.tmp)
+        assert not {"GITHUB_ENV", "RUNNER_TEMP"} & set(fake.agent_env)
 
     def test_validate_command_lists_scenarios(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Validate prints one ok line per scenario."""

@@ -63,10 +63,16 @@ jobs:
           uv run --frozen python eval/harness/e2e.py validate
       - name: Install Claude Code
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"  # zizmor: ignore[adhoc-packages] exact version pinned in env
-      - name: Install the pr-loop skills from this commit
+      - name: Install the pr-loop skills from this commit into the agent's home template
         run: |
-          mkdir -p "${HOME}/.claude/skills"
-          cp -R skills/issue-to-pr skills/pr-review skills/pr-feedback-triage skills/pr-loop "${HOME}/.claude/skills/"
+          # The harness copies this directory to be the sandboxed agent's HOME in each scenario.
+          mkdir -p "${RUNNER_TEMP}/agent-home/.claude/skills"
+          cp -R skills/issue-to-pr skills/pr-review skills/pr-feedback-triage skills/pr-loop \
+            "${RUNNER_TEMP}/agent-home/.claude/skills/"
+      - name: Stop Docker before the agent runs
+        # The runner user is in the docker group, and Docker's socket would let the agent start a root container
+        # outside its sandbox that outlives it; no scenario needs Docker on the runner.
+        run: sudo systemctl stop docker.socket docker.service
       - name: Run scenarios
         env:
           E2E_GH_TOKEN: ${{ secrets.E2E_GH_TOKEN }}
@@ -93,6 +99,7 @@ jobs:
           fi
           python3 eval/harness/e2e.py run \
             --agent-cmd "${AGENT_CMD}" \
+            --agent-home "${RUNNER_TEMP}/agent-home" \
             --out "${RUNNER_TEMP}/e2e-results" \
             "${args[@]}" | tee -a "${GITHUB_STEP_SUMMARY}"
       - name: Upload prompts and redacted reports

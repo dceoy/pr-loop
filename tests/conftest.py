@@ -34,11 +34,28 @@ def probe_without_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", unsandboxed_launcher)
 
 
+def unsandboxed_agent(command: list[str], area: e2e.AgentArea) -> list[str]:
+    """Run the agent command as it is; ``tests/test_sandbox.py`` tests the real agent sandbox separately.
+
+    Returns:
+        The command unchanged.
+    """
+    del area
+    return command
+
+
+@pytest.fixture
+def agent_without_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use ``unsandboxed_agent``; the modules that run the agent through a fake apply this to every test."""
+    monkeypatch.setattr(e2e, "AGENT_LAUNCHER", unsandboxed_agent)
+
+
 @pytest.fixture
 def bwrap_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     """Install the real bubblewrap launcher, skipping where it cannot run unless ``E2E_REQUIRE_SANDBOX`` is set."""
     monkeypatch.setattr(e2e, "HEAD_CHECK_LAUNCHER", e2e.bwrap_launcher)
-    if problem := e2e.sandbox_problem():
+    monkeypatch.setattr(e2e, "AGENT_LAUNCHER", e2e.agent_launcher)
+    if problem := e2e.sandbox_problem() or e2e.agent_sandbox_problem():
         if os.environ.get(REQUIRE_SANDBOX):
             pytest.fail(f"{REQUIRE_SANDBOX} is set but {problem}")
         pytest.skip(problem)
