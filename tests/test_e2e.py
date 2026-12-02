@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import e2e
 import pytest
 from result import ci_verdict, scope_verdicts
-from scenario import git, load_all
+from scenario import git, load_all, validate
 
 from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
 from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
@@ -1727,6 +1727,23 @@ class TestCommands:
         monkeypatch.setattr(e2e, "run_local_checks", broken_local_check)
         assert e2e.main(["dry-run", "--scenario", "stale-head"]) == 1
         assert "FAIL local check: broken" in capsys.readouterr().out
+
+    def test_dry_run_counts_no_checks_for_a_scenario_that_omits_them(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A valid scenario with only ``head_checks`` (no ``expect.checks``) is built and reported with 0 checks."""
+        scenario = json.loads(json.dumps(SCENARIOS["failed-ci"]))
+        del scenario["expect"]["checks"]
+        assert scenario["expect"]["head_checks"]
+        assert validate(scenario) == []
+
+        def only(ids: list[str] | None = None) -> list[JsonObject]:
+            assert ids == ["failed-ci"]
+            return [scenario]
+
+        monkeypatch.setattr(e2e, "load_all", only)
+        assert e2e.main(["dry-run", "--scenario", "failed-ci"]) == 0
+        assert f"   expect: status in {scenario['expect']['status']}, 0 checks" in capsys.readouterr().out.splitlines()
 
     def test_run_local_checks_flags_unexpected_outcomes(self) -> None:
         """An expectation that contradicts the real exit status is reported."""

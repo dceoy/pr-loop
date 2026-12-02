@@ -1248,7 +1248,7 @@ def _dry_run_one(scenario: JsonObject) -> list[str]:
         emit(f"   {call}")
     emit(f"   recorded: {', '.join(f'{k}={str(v)[:SHORT_SHA]}' for k, v in state.fixture.items())}")
     emit(f"   prompt: {prompt.splitlines()[0]}")
-    emit(f"   expect: status in {scenario['expect']['status']}, {len(scenario['expect']['checks'])} checks")
+    emit(f"   expect: status in {scenario['expect']['status']}, {len(scenario['expect'].get('checks', []))} checks")
     for problem in problems:
         emit(f"   FAIL local check: {problem}")
     return problems
