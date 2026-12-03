@@ -42,7 +42,8 @@ jobs:
       - name: Self-test the consistency checker
         run: python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
       - name: Check duplicated constants and result vocabulary
-        run: python3 .agents/skills/local-qa/scripts/check-consistency.py
+        run: >
+          python3 .agents/skills/local-qa/scripts/check-consistency.py
   model-impact-declaration:
     if: github.event_name == 'pull_request'
     permissions:
@@ -64,9 +65,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          python3 .agents/skills/local-qa/scripts/check-model-impact.py \
-            --base "${BASE_SHA}" --head "${HEAD_SHA}"
+        run: >
+          python3 .agents/skills/local-qa/scripts/check-model-impact.py
+          --base "${BASE_SHA}" --head "${HEAD_SHA}"
   e2e-harness-selftest:
     permissions:
       contents: read
