@@ -15,9 +15,6 @@ on:
           - minor-release
           - patch-release
 permissions: {}
-concurrency:
-  group: github-release-${{ github.repository }}
-  cancel-in-progress: false
 jobs:
   release:
     if: github.repository == 'dceoy/pr-loop'
