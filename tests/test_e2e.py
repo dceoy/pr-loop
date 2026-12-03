@@ -1411,6 +1411,30 @@ class TestProxyAndJsonRedaction:
         assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=e2e.MAX_SAVED_TRANSCRIPT)
         assert known not in stored
 
+    @pytest.mark.parametrize("deep", [False, True], ids=["number-standard-json-cannot-write", "nested-too-deeply"])
+    def test_a_secret_from_the_prose_through_a_note_to_the_closing_fence_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch, deep: bool
+    ) -> None:
+        """A secret that runs from the prose through the opening fence and the whole note into the closing fence.
+
+        The body is ``1e400`` or an array nested as deeply as this Python decodes (1,100 levels on 3.14), so the input
+        spells no secret, but the note that replaces the body does, with the fences around it and the prose before. The
+        prose part is redacted; the line end before the fence, the fences, and the note are kept.
+        """
+        opening = "```json pr-loop-result\n"
+        note = e2e.UNREDACTABLE_RESULT if deep else e2e.UNWRITABLE_RESULT
+        known = "prefix42\n" + opening + note + "```"
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        depth = self.deepest_decoded_depth() if deep else 0
+        body = " " + "[" * depth + "1" + "]" * depth if deep else "1e400"
+        stored = e2e.redact_transcript(f"prefix42\n{opening}{body}\n```\n", secrets)
+        assert stored == f"[REDACTED]\n{opening}{note}```\n"
+        assert known not in stored
+        lines = stored.splitlines()
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1529,15 +1553,23 @@ class TestProxyAndJsonRedaction:
         itself (a block it does not decode is redacted as prose, its number replaced); at that depth, redacting the
         decoded value needs more recursion than is left, so the block is stored as the note, not redacted as prose.
         """
+        assert self.stored_with_number_at_depth(self.deepest_decoded_depth()) == self.NOTED
+
+    @classmethod
+    def deepest_decoded_depth(cls) -> int:
+        """Return the most arrays, up to 1,100, that a Result block nests and the harness still decodes on this Python.
+
+        A block that is not decoded is redacted as prose, its number replaced (``stored_with_number_at_depth``).
+        """
 
         def decoded(depth: int) -> bool:
-            return "[[REDACTED]" not in self.stored_with_number_at_depth(depth)
+            return "[[REDACTED]" not in cls.stored_with_number_at_depth(depth)
 
         low, high = 1, 1100
         while low < high:
             middle = (low + high + 1) // 2
             low, high = (middle, high) if decoded(middle) else (low, middle - 1)
-        assert self.stored_with_number_at_depth(low) == self.NOTED
+        return low
 
     def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
         """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""

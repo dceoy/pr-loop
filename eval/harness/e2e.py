@@ -913,9 +913,10 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     fence), or that holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as
     ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
     JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
-    JSON. A note is checked against the text stored before it as a body is: the prose before the block is redacted
-    where a secret runs from it through the opening fence into the note (the fence and the note are kept), and a note
-    that still spells a secret with the opening fence alone is not stored, the text being cut there.
+    JSON. A note is checked against the text stored around it as a body is: the prose before the block is redacted
+    where a secret runs from it through the opening fence into the note, or on through the note to the closing fence
+    and what follows it (the fences and the note are kept), and a note that still spells a secret with the text stored
+    around it (the fence lines) is not stored, the text being cut there.
 
     Args:
         text: The output stream.
@@ -955,24 +956,27 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         )
         # What is left after the text before the block; the body (or the note for it), its line end, and the closing
         # fence must fit together, or none of them is stored.
+        after = ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach]
         written, note = _rewritten(
             value,
             stored.room() - len(masked) - len(opening) - len(closing) - 1,
             stored.tail(reach) + _tail(masked, reach) + opening,
-            ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach],
+            after,
             secrets,
         )
         if note is not None:
-            # The note starts the body as well: the prose before the block is redacted again where a secret runs from
-            # it through the opening fence into the note, and a note still spelled into a secret with what is stored
-            # before it (a fence line) is not stored; the text is cut there instead.
-            masked = _masked_edges(stored.tail(reach), leading, (opening + note)[:reach], secrets)
+            # The note stands for the body, so it is checked as a body is: the prose before the block is redacted again
+            # where a secret runs from it through the opening fence into the note, and on through the note's line end,
+            # the closing fence, and what follows it; a note still spelled into a secret with what is stored around it
+            # (a fence line) is not stored, the text being cut there instead.
+            masked = _masked_edges(stored.tail(reach), leading, (opening + note[:-1] + after)[:reach], secrets)
             written = (
                 note[:-1]
                 if len(masked) + len(opening) + len(note) + len(closing) <= stored.room()
-                and not _spelled_across(stored.tail(reach) + _tail(masked, reach) + opening, note[:-1], "", secrets)
+                and not _spelled_across(stored.tail(reach) + _tail(masked, reach) + opening, note[:-1], after, secrets)
                 else None
             )
+        # The body, its line end, and the closing fence are one piece, left out whole if the text is cut back into it.
         if not stored.add(masked, opening, None if written is None else written + "\n", closing):
             return stored.text()
         current = following
