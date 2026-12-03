@@ -2297,7 +2297,9 @@ class TestCommands:
         assert report["agent_exit"] == 0
         out_dir = tmp_path / scenario_id
         assert json.loads((out_dir / "report.json").read_text(encoding="utf-8"))["scenario"] == scenario_id
-        assert (out_dir / "prompt.txt").read_text(encoding="utf-8").endswith(e2e.REPORT_INSTRUCTIONS)
+        prompt = (out_dir / "prompt.txt").read_text(encoding="utf-8")
+        assert prompt.endswith(e2e.REPORT_INSTRUCTIONS)
+        assert f"stopped after {args.agent_timeout} seconds" in prompt
         assert any(c[0] == "agent-stub" and c[1] == "--flag" for c in fake.commands)
         requests = [(m, p) for m, p, _, _ in fake.requests]
         if operator:

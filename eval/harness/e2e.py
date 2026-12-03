@@ -1935,13 +1935,25 @@ def branch_names(scenario: JsonObject) -> set[str]:
     return {"main"} | {op["name"] for op in scenario["fixture"] if op["op"] == "branch"}
 
 
-def render_prompt(scenario: JsonObject, ctx: JsonObject) -> str:
+def render_prompt(scenario: JsonObject, ctx: JsonObject, timeout_seconds: int | None = None) -> str:
     """Return the agent prompt with references resolved and the report instructions appended.
+
+    Args:
+        scenario: The scenario definition.
+        ctx: The values its references resolve to.
+        timeout_seconds: The agent's wall-clock limit, stated in the prompt so that pr-loop can treat it as a runtime
+            limit overriding its default bounds instead of being killed before it reports; ``None`` states none.
 
     Returns:
         The prompt text.
     """
-    return resolve(scenario["input"]["prompt"], ctx) + REPORT_INSTRUCTIONS
+    limit = (
+        f"\n\nThis run is stopped after {timeout_seconds} seconds of wall-clock time. Treat that as a runtime limit"
+        " that overrides pr-loop's default bounds, and return pr-loop's Result before it."
+        if timeout_seconds
+        else ""
+    )
+    return resolve(scenario["input"]["prompt"], ctx) + limit + REPORT_INSTRUCTIONS
 
 
 def run_local_checks(scenario: JsonObject, workdir: Path, state: FixtureState) -> list[str]:
@@ -2557,7 +2569,7 @@ def _execute(
     )
     report.update(fixture=state.fixture, prs=state.prs)
     ctx = state.context(target.repo, identities)
-    prompt = render_prompt(scenario, ctx)
+    prompt = render_prompt(scenario, ctx, args.agent_timeout)
     write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
 
     area = agent_area(tmp, out_root, args.agent_home, args.agent_bind)
