@@ -897,7 +897,8 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     JSON is therefore decoded, redacted (``redact``), and written again compactly (``COMPACT_JSON``); it and its fence
     lines are then left as they are, since the text replacement below would also replace a number or the fence's info
     string that happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the
-    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``).
+    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``), and
+    so is the part of it that a secret spells together with the fence lines stored next to it (``_masked_edges``).
 
     What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
     passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
@@ -929,7 +930,7 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         block, value = current
         following = next(blocks, None)
         opening, closing = _opening_fence(block), text[block.end(1) : block.end()]
-        if not stored.add(prose, opening):
+        if not stored.add(_masked_edges(stored.tail(reach), prose, opening[:reach], secrets), opening):
             return stored.text()
         # What is stored after the body: its line end, the closing fence, the prose up to the next block, and that
         # block's opening fence, which a secret starting in the body may reach as well.
@@ -952,8 +953,37 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         if not stored.add(None if written is None else written + "\n", closing):
             return stored.text()
         current = following
-    stored.add(prose)
+    stored.add(_masked_edges(stored.tail(reach), prose, "", secrets))
     return stored.text()
+
+
+def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -> str:
+    """Redact the part of redacted prose that a secret spells together with the fences stored around it.
+
+    The fence lines are stored as they are, so a secret that starts in the text stored before the prose (the closing
+    fence of the block before it) or ends in the text stored after it (the opening fence of the next block), as
+    ``prefix`` and an opening fence's backticks do, is redacted by replacing the characters of the prose it spans;
+    the fences are kept. ``before`` and ``after`` need only hold the characters a secret can reach into them.
+
+    Returns:
+        The prose, with each run of characters that such a secret spans replaced by ``[REDACTED]``.
+    """
+    # The runs of the prose that some secret spans, merged where they overlap or touch, as offsets into the prose.
+    runs: list[tuple[int, int]] = []
+    for first, stop in secret_spans(before + prose + after, secrets):
+        low, high = max(first - len(before), 0), min(stop - len(before), len(prose))
+        if low >= high:  # within a fence: it is kept, like the fence lines themselves
+            continue
+        if runs and low <= runs[-1][1]:
+            runs[-1] = (runs[-1][0], max(runs[-1][1], high))
+        else:
+            runs.append((low, high))
+    pieces: list[str] = []
+    kept = 0
+    for low, high in runs:
+        pieces += [prose[kept:low], REDACTED]
+        kept = high
+    return "".join([*pieces, prose[kept:]])
 
 
 def _opening_fence(block: re.Match[str]) -> str:

@@ -1281,6 +1281,49 @@ class TestProxyAndJsonRedaction:
         assert stored.startswith(f"{before}```json pr-loop-result\n{e2e.UNWRITABLE_RESULT}```\n")
         assert known not in stored
 
+    FENCED_EMPTY_RESULT = "prefix\n```json pr-loop-result\n{ }\n```\nsuffix\n"
+
+    def fenced_empty_result_with(self, monkeypatch: pytest.MonkeyPatch, *known: str) -> str:
+        """Store ``FENCED_EMPTY_RESULT`` with each of ``known`` passed to the agent, as ``--save-transcripts`` would."""
+        for index, value in enumerate(known):
+            monkeypatch.setenv(f"AGENT_SETTING_{index}", value)
+        names = tuple(f"AGENT_SETTING_{index}" for index in range(len(known)))
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=names)
+        assert set(known) <= set(secrets)
+        return e2e.redact_transcript(self.FENCED_EMPTY_RESULT, secrets)
+
+    def test_a_secret_from_the_prose_into_the_opening_fence_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The prose before a block and its opening fence's backticks spell a secret; the prose part is redacted.
+
+        Neither the prose nor the fence spells it alone, and the body is not part of it; the fence is kept, and the
+        body still decodes as the Result.
+        """
+        known = "prefix\n```"
+        stored = self.fenced_empty_result_with(monkeypatch, known)
+        assert known not in stored
+        assert stored == "[REDACTED]```json pr-loop-result\n{}\n```\nsuffix\n"
+        assert result_block(stored) == {}
+
+    def test_a_secret_from_the_closing_fence_into_the_prose_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A block's closing fence and the prose after it spell a secret; the prose part is redacted, the fence kept."""
+        known = "```\nsuffix"
+        stored = self.fenced_empty_result_with(monkeypatch, known)
+        assert known not in stored
+        assert stored == "prefix\n```json pr-loop-result\n{}\n```[REDACTED]\n"
+        assert result_block(stored) == {}
+
+    def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two secrets that share prose before the opening fence leave one ``[REDACTED]`` for the prose they span."""
+        stored = self.fenced_empty_result_with(monkeypatch, "prefix\n```", "refix\n```j")
+        assert stored == "[REDACTED]```json pr-loop-result\n{}\n```\nsuffix\n"
+        assert result_block(stored) == {}
+
     @pytest.mark.parametrize("body", ['{"extra":1e400}', '{"extra":[-1e400]}', '{"extra":NaN}'])
     def test_a_result_with_a_number_standard_json_cannot_write_again_is_left_out_with_a_note(self, body: str) -> None:
         """A number too large for a float decodes to an infinite one; the block is not stored with ``Infinity``.
