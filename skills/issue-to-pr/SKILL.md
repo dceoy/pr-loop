@@ -86,6 +86,17 @@ flowchart TD
   I -->|yes| J[Complete]
 ```
 
+## PR description
+
+Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write the body as a short briefing under these headings, dropping empty ones:
+
+- `## Why`: the goal and the owning Issues.
+- `## What changed`: the behavior change, not a file list.
+- `## Stack`: for a dependent PR, its parent PR and position in the chain.
+- `## Verification`: the real checks run and their results, and any check skipped with its reason.
+
+End the body with the signature line.
+
 ## Result
 
 Return `STATUS: complete | stopped | unsupported`, or the `STATUS: blocked` form above when a material decision is missing.
