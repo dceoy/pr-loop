@@ -1236,7 +1236,7 @@ def summary_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
 def dumps_redacted(
     value: JsonValue, secrets: Sequence[str], kept: Callable[[tuple[str | int, ...], bool], bool]
 ) -> str:
-    r"""Return ``json.dumps(value, indent=2)``, each string literal that helps spell a secret written as a redaction.
+    r"""Return ``json.dumps(value, indent=2)`` and a line end, each string literal that helps spell a secret redacted.
 
     The value is redacted already (``redact``), but JSON writes each string again, escaped and between quotes, and puts
     tokens next to each other, so its text can spell a secret that no string holds: a line feed is written as ``\n``
@@ -1249,15 +1249,17 @@ def dumps_redacted(
     The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
     round takes time in proportion to the text and the occurrences, however many of them there are.
 
+    The text is looked through as it is saved, with its final line end, since a secret may end in that line end.
+
     Args:
         value: The redacted value to write.
         secrets: The values to redact.
         kept: Whether the string at a path (``_string_positions``), a key or the value there, is written as it is.
 
     Returns:
-        The JSON text, without its final line end.
+        The JSON text, with its final line end.
     """
-    text = json.dumps(value, indent=2)
+    text = json.dumps(value, indent=2) + "\n"
     # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order.
     replaceable = [not kept(path, is_key) for path, is_key in _string_positions(value)]
     while True:
@@ -2307,7 +2309,7 @@ def _run_scenario(
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
     report = redact_report(report, secrets)
-    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept) + "\n")
+    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept))
     return report
 
 
@@ -2467,7 +2469,7 @@ def _run_scenarios(
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
         known = collect_secrets(tokens, withheld, args.agent_env)
-        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept) + "\n")
+        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept))
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:

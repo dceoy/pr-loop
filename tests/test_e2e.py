@@ -986,7 +986,7 @@ class TestProxyAndJsonRedaction:
         """A string in ``kept`` stays, even where a secret spelled with its quotes overlaps it."""
         report: JsonObject = {"scenario": "stale-head", "outcome": "pass", "failures": []}
         known = '"stale-head"'
-        assert e2e.dumps_redacted(report, [known], e2e.report_kept) == json.dumps(report, indent=2)
+        assert e2e.dumps_redacted(report, [known], e2e.report_kept) == json.dumps(report, indent=2) + "\n"
 
     def test_an_outside_string_spelled_like_a_harness_key_is_redacted_where_the_key_is_kept(self) -> None:
         """What the harness keeps is told by where a string is in ``report.json`` and ``summary.json``, not its text.
@@ -1006,8 +1006,34 @@ class TestProxyAndJsonRedaction:
         for shape, kept in ((report, e2e.report_kept), (summary, e2e.summary_kept)):
             assert known in json.dumps(shape(["failures", "details"]), indent=2)
             text = e2e.dumps_redacted(shape(["failures", "details"]), [known], kept)
-            assert text == json.dumps(shape(["[REDACTED]", "details"]), indent=2)
+            assert text == json.dumps(shape(["[REDACTED]", "details"]), indent=2) + "\n"
             assert known not in text
+
+    def test_a_secret_that_ends_in_the_final_line_end_is_found_in_the_text_as_saved(self) -> None:
+        """``report.json`` and ``summary.json`` are looked through as saved, with the line end that ends them.
+
+        A secret that runs from the last string through the closing brackets into that line end is spelled only once
+        the line end is there. In both files that string, and no other, becomes ``[REDACTED]``, and the file still
+        reads back as JSON.
+        """
+        report: JsonObject = {"scenario": "stale-head", "run_id": "r1", "outcome": "error", "repo": "owner/demo"}
+        summary: JsonObject = {"stale-head": {"outcome": "error", "failures": ["timed out", "details"]}}
+        cases: list[tuple[JsonObject, str, Callable[[tuple[str | int, ...], bool], bool], JsonObject]] = [
+            (report, 'owner/demo"\n}\n', e2e.report_kept, {**report, "repo": "[REDACTED]"}),
+            (
+                summary,
+                'details"\n    ]\n  }\n}\n',
+                e2e.summary_kept,
+                {"stale-head": {"outcome": "error", "failures": ["timed out", "[REDACTED]"]}},
+            ),
+        ]
+        for value, known, kept, expected in cases:
+            assert known not in json.dumps(value, indent=2)
+            assert known in json.dumps(value, indent=2) + "\n"
+            saved = e2e.dumps_redacted(value, [known], kept)
+            assert saved.endswith("}\n")
+            assert known not in saved
+            assert json.loads(saved) == expected
 
     @pytest.mark.parametrize("count", [1000, 4000])
     def test_every_literal_that_spells_a_secret_is_found_in_one_pass_over_the_occurrences(self, count: int) -> None:
