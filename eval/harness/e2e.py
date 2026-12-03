@@ -84,6 +84,7 @@ MIN_SECRET_LENGTH = 8
 # whether a quote is escaped does not depend on where a reader starts decoding.
 JSON_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\\x00-\x1f]')
 REDACTED = "[REDACTED]"
+REDACTED_LITERAL = json.dumps(REDACTED)
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 # The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
@@ -1194,54 +1195,105 @@ def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
     return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
 
 
-def report_kept(report: JsonObject) -> set[str]:
-    """Return the strings of a report that the harness owns: its keys and the values of ``HARNESS_REPORT_FIELDS``.
+def report_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
+    """Return whether a string of a report is one the harness owns: a key of the report or a ``HARNESS_REPORT_FIELDS``.
+
+    It is told by where the string is, not by its text: an outside value spelled like one of them (a failure that
+    reads ``failures``) is redacted like any other.
+
+    Args:
+        path: The keys and indexes that lead to the string from the top of the report (``_string_positions``).
+        is_key: Whether the string is the key of the member at ``path`` rather than the value there.
 
     Returns:
-        The strings that ``dumps_redacted`` leaves as they are in ``report.json``, with ``REDACTED``.
+        Whether ``dumps_redacted`` leaves the string as it is in ``report.json``.
     """
-    owned = [report[field] for field in HARNESS_REPORT_FIELDS if isinstance(report.get(field), str)]
-    return {*report, *cast("list[str]", owned), REDACTED}
+    return len(path) == 1 and (is_key or path[0] in HARNESS_REPORT_FIELDS)
 
 
-def dumps_redacted(value: JsonValue, secrets: Sequence[str], kept: Collection[str]) -> str:
+def summary_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
+    """Return whether a string of the summary is the harness's own: a scenario ID, a key of its entry, or its outcome.
+
+    The failures are a redacted report's, written again; like ``report_kept``, the position decides, not the text.
+
+    Args:
+        path: The keys and indexes that lead to the string from the top of the summary (``_string_positions``).
+        is_key: Whether the string is the key of the member at ``path`` rather than the value there.
+
+    Returns:
+        Whether ``dumps_redacted`` leaves the string as it is in ``summary.json``.
+    """
+    match path:
+        case (_,):
+            return is_key
+        case (_, member):
+            return is_key or member == "outcome"
+        case _:
+            return False
+
+
+def dumps_redacted(
+    value: JsonValue, secrets: Sequence[str], kept: Callable[[tuple[str | int, ...], bool], bool]
+) -> str:
     r"""Return ``json.dumps(value, indent=2)``, each string literal that helps spell a secret written as a redaction.
 
     The value is redacted already (``redact``), but JSON writes each string again, escaped and between quotes, and puts
     tokens next to each other, so its text can spell a secret that no string holds: a line feed is written as ``\n``
     (a secret ``Demo\nSet42`` with a backslash and an ``n``), a secret may hold the quotes around a string, or run from
     a key into its value. Every string literal (key or value) that some occurrence of a secret in the text overlaps is
-    therefore written as ``"[REDACTED]"`` instead, until none does but the strings in ``kept`` (the harness's own,
-    which stay as they are, so a secret equal to one of them cannot change the report or the summary). What is still
-    spelled is then made only of those strings, numbers, and JSON punctuation.
+    therefore written as ``"[REDACTED]"`` instead, until none does but those that ``kept`` names by their position (the
+    harness's own, which stay as they are, so a secret equal to one of them cannot change the report or the summary).
+    What is still spelled is then made only of those strings, numbers, and JSON punctuation.
 
     Args:
         value: The redacted value to write.
         secrets: The values to redact.
-        kept: The strings that are written as they are.
+        kept: Whether the string at a path (``_string_positions``), a key or the value there, is written as it is.
 
     Returns:
         The JSON text, without its final line end.
     """
     text = json.dumps(value, indent=2)
+    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order.
+    replaceable = [not kept(path, is_key) for path, is_key in _string_positions(value)]
     while True:
         spans = [(start, start + len(secret)) for secret in secrets for start in _occurrences(text, secret)]
         if not spans:
             return text
         hit = [
             literal
-            for literal in JSON_LITERAL_RE.finditer(text)
-            if any(start < literal.end() and literal.start() < end for start, end in spans)
-            and json.loads(literal.group()) not in kept
+            for literal, may in zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)
+            if may
+            and literal.group() != REDACTED_LITERAL
+            and any(start < literal.end() and literal.start() < end for start, end in spans)
         ]
         if not hit:
             return text
         pieces: list[str] = []
         last = 0
         for literal in hit:
-            pieces += [text[last : literal.start()], json.dumps(REDACTED)]
+            pieces += [text[last : literal.start()], REDACTED_LITERAL]
             last = literal.end()
         text = "".join([*pieces, text[last:]])
+
+
+def _string_positions(
+    value: JsonValue, path: tuple[str | int, ...] = ()
+) -> Iterator[tuple[tuple[str | int, ...], bool]]:
+    """Yield where each string of a value is, in the order ``json.dumps`` writes their literals.
+
+    Yields:
+        The keys and indexes that lead to the string, and whether it is the key of the member there (or the value).
+    """
+    if isinstance(value, str):
+        yield path, False
+    elif isinstance(value, list):
+        for index, item in enumerate(cast("list[JsonValue]", value)):
+            yield from _string_positions(item, (*path, index))
+    elif isinstance(value, dict):
+        for key, item in cast("JsonObject", value).items():
+            yield (*path, key), True
+            yield from _string_positions(item, (*path, key))
 
 
 def _occurrences(text: str, secret: str) -> Iterator[int]:
@@ -2228,7 +2280,7 @@ def _run_scenario(
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
     report = redact_report(report, secrets)
-    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept(report)) + "\n")
+    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept) + "\n")
     return report
 
 
@@ -2387,10 +2439,8 @@ def _run_scenarios(
         out.record(scenario["id"] for scenario in scenarios)
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-        # Its keys and outcomes are the harness's own; each failure is a redacted report's, written again here.
-        kept = {"outcome", "failures", REDACTED, *(field for r in reports for field in (r["scenario"], r["outcome"]))}
         known = collect_secrets(tokens, withheld, args.agent_env)
-        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, kept) + "\n")
+        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept) + "\n")
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:

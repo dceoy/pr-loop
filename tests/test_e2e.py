@@ -977,7 +977,7 @@ class TestProxyAndJsonRedaction:
         """A secret spelled by a string's quotes or across tokens redacts every string it overlaps, not the numbers."""
         value: JsonObject = {"alpha": "bravo", "n": 12345678}
         assert known in json.dumps(value, indent=2)
-        text = e2e.dumps_redacted(value, [known, "12345678"], set())
+        text = e2e.dumps_redacted(value, [known, "12345678"], lambda _path, _is_key: False)
         assert json.loads(text) == expected
         assert known not in text
 
@@ -985,7 +985,28 @@ class TestProxyAndJsonRedaction:
         """A string in ``kept`` stays, even where a secret spelled with its quotes overlaps it."""
         report: JsonObject = {"scenario": "stale-head", "outcome": "pass", "failures": []}
         known = '"stale-head"'
-        assert e2e.dumps_redacted(report, [known], e2e.report_kept(report)) == json.dumps(report, indent=2)
+        assert e2e.dumps_redacted(report, [known], e2e.report_kept) == json.dumps(report, indent=2)
+
+    def test_an_outside_string_spelled_like_a_harness_key_is_redacted_where_the_key_is_kept(self) -> None:
+        """What the harness keeps is told by where a string is in ``report.json`` and ``summary.json``, not its text.
+
+        A failure that reads ``failures`` is spelled like the key of the list that holds it; a secret ``"failures",``
+        (quotes and a comma) is spelled by that failure followed by the next one, and not by the key, which a colon
+        follows. In both files the key stays and only the failure becomes ``[REDACTED]``.
+        """
+        known = '"failures",'
+
+        def report(failures: list[JsonValue]) -> JsonObject:
+            return {"scenario": "stale-head", "run_id": "r1", "outcome": "error", "failures": failures}
+
+        def summary(failures: list[JsonValue]) -> JsonObject:
+            return {"stale-head": {"outcome": "error", "failures": failures}}
+
+        for shape, kept in ((report, e2e.report_kept), (summary, e2e.summary_kept)):
+            assert known in json.dumps(shape(["failures", "details"]), indent=2)
+            text = e2e.dumps_redacted(shape(["failures", "details"]), [known], kept)
+            assert text == json.dumps(shape(["[REDACTED]", "details"]), indent=2)
+            assert known not in text
 
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
