@@ -1329,6 +1329,29 @@ class TestProxyAndJsonRedaction:
         assert stored == "prefix\n```json pr-loop-result\n{}\n```\n[REDACTED]\n"
         self.assert_one_empty_result_between_whole_fence_lines(stored, known)
 
+    @pytest.mark.parametrize(
+        ("known", "expected"),
+        [
+            ("prefix42\n", "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix42\n"),
+            ("\nsuffix42", "prefix42\n```json pr-loop-result\n{}\n```\n[REDACTED]\n"),
+        ],
+        ids=["before-opening-fence", "after-closing-fence"],
+    )
+    def test_a_secret_that_holds_the_line_end_next_to_a_fence_leaves_that_line_end(
+        self, monkeypatch: pytest.MonkeyPatch, known: str, expected: str
+    ) -> None:
+        """A secret that holds the line end next to a fence is redacted in the prose; the line end is kept.
+
+        The secret ends with the line end before the opening fence, or starts with the one after the closing fence, and
+        holds no backtick; replacing the line end with it would join the fence to the prose.
+        """
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        stored = e2e.redact_transcript("prefix42\n```json pr-loop-result\n{ }\n```\nsuffix42\n", secrets)
+        assert stored == expected
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
+
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

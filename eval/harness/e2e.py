@@ -897,8 +897,9 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     JSON is therefore decoded, redacted (``redact``), and written again compactly (``COMPACT_JSON``); it and its fence
     lines are then left as they are, since the text replacement below would also replace a number or the fence's info
     string that happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the
-    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``), and
-    so is the part of it that a secret spells together with the fence lines stored next to it (``_masked_edges``).
+    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``), but
+    for the line ends next to the fences (``_fenced_prose``), and so is the part of it that a secret spells together
+    with those line ends and the fence lines stored next to it (``_masked_edges``).
 
     What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
     passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
@@ -925,7 +926,12 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     reach = max((len(secret) for secret in secrets), default=1) - 1
     blocks = _decoded_blocks(text)
     current = next(blocks, None)
-    prose = _redacted_prose(text[: len(text) if current is None else current[0].start()], secrets)
+    prose = _fenced_prose(
+        text[: len(text) if current is None else current[0].start()],
+        secrets,
+        after_fence=False,
+        before_fence=current is not None,
+    )
     while current is not None:
         block, value = current
         following = next(blocks, None)
@@ -934,7 +940,12 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
             return stored.text()
         # What is stored after the body: its line end, the closing fence, the prose up to the next block, and that
         # block's opening fence, which a secret starting in the body may reach as well.
-        prose = _redacted_prose(text[block.end() : len(text) if following is None else following[0].start()], secrets)
+        prose = _fenced_prose(
+            text[block.end() : len(text) if following is None else following[0].start()],
+            secrets,
+            after_fence=True,
+            before_fence=following is not None,
+        )
         after = ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach]
         # What is left after the text before the block; the body (or the note for it), its line end, and the closing
         # fence must fit together, or none of them is stored.
@@ -990,6 +1001,23 @@ def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -
         pieces += [prose[kept:low], REDACTED]
         kept = high
     return "".join([*pieces, prose[kept:]])
+
+
+def _fenced_prose(prose: str, secrets: Sequence[str], *, after_fence: bool, before_fence: bool) -> str:
+    """Redact prose (``_redacted_prose``) but for the line end it starts with after a fence or ends with before one.
+
+    Such a line end is what keeps the fence next to it a line of its own, so replacing it along with a secret that ends
+    or starts with it (``prefix`` and that line end, before an opening fence) would join the fence to the prose, and
+    the block would no longer be found. It is kept out of the text replaced here and put back as it was; a secret that
+    spans it is then looked for with it and the fence included, and the rest of the prose it spans is replaced
+    (``_masked_edges``).
+
+    Returns:
+        The redacted prose, with the line ends next to the fences around it as they were.
+    """
+    first = int(after_fence and prose.startswith("\n"))
+    last = len(prose) - int(before_fence and prose.endswith("\n", first))
+    return prose[:first] + _redacted_prose(prose[first:last], secrets) + prose[last:]
 
 
 def _opening_fence(block: re.Match[str]) -> str:
