@@ -1324,6 +1324,17 @@ class TestProxyAndJsonRedaction:
         assert stored == "[REDACTED]```json pr-loop-result\n{}\n```\nsuffix\n"
         assert result_block(stored) == {}
 
+    def test_a_secret_within_a_fence_line_leaves_the_prose_next_to_it_as_it_is(self) -> None:
+        """A secret spelled only by a fence line (its info string) is no reason to redact the prose next to that line.
+
+        A longer secret lets the text looked at past the prose reach the whole info string; the fences are kept as they
+        are, and so is the prose around them.
+        """
+        secrets = ["a-longer-unrelated-secret-value", "pr-loop-result"]
+        stored = e2e.redact_transcript(self.FENCED_EMPTY_RESULT, secrets)
+        assert stored == "prefix\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        assert result_block(stored) == {}
+
     @pytest.mark.parametrize("body", ['{"extra":1e400}', '{"extra":[-1e400]}', '{"extra":NaN}'])
     def test_a_result_with_a_number_standard_json_cannot_write_again_is_left_out_with_a_note(self, body: str) -> None:
         """A number too large for a float decodes to an infinite one; the block is not stored with ``Infinity``.
