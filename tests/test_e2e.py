@@ -1491,6 +1491,71 @@ class TestProxyAndJsonRedaction:
         assert stored == "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix\n"
         self.assert_one_empty_result_between_whole_fence_lines(stored, *known)
 
+    def test_the_redacted_prose_before_a_fence_does_not_spell_another_secret(self) -> None:
+        """The ``[REDACTED]`` put in for a secret that runs into the opening fence spells no other with the prose.
+
+        ``suffix42`` and the fence spell one secret; replaced, it left ``victim42[REDACTED]``, another that the input
+        does not hold. The prose that one spans is redacted as well; the fences are kept, and the body still decodes.
+        """
+        opening, closing = "```json pr-loop-result\n", "```"
+        known = ("victim42[REDACTED]", "suffix42\n" + closing)
+        secrets = e2e.collect_secrets({"a": known[0], "b": known[1]})
+        text = "victim42suffix42\n" + opening + "{}\n" + closing + "\n"
+        assert known[0] not in text
+        stored = e2e.redact_transcript(text, secrets)
+        assert stored == "[REDACTED]\n" + opening + "{}\n" + closing + "\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *known)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("intro: victim42victim42suffix42\n{block}", "intro: [REDACTED]\n{block}"),
+            ("{block}prefix42tail42 and the rest of the line\n", "{block}[REDACTED] and the rest of the line\n"),
+        ],
+        ids=["before-opening-fence", "after-closing-fence"],
+    )
+    def test_each_secret_a_redacted_run_spells_in_turn_is_redacted(self, text: str, expected: str) -> None:
+        """A run widened for a secret its ``[REDACTED]`` spells is looked at again, until it spells none.
+
+        Before the opening fence, each ``victim42`` before the ``[REDACTED]`` spells ``victim42[REDACTED]`` once the
+        one after it is replaced; after the closing fence, ``tail42`` does with the one before it. The text further
+        from the fence is kept.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        secrets = ["victim42[REDACTED]", "[REDACTED]tail42", "suffix42\n```", "```\nprefix42"]
+        stored = e2e.redact_transcript(text.format(block=block), secrets)
+        assert stored == expected.format(block=block)
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *secrets)
+
+    @pytest.mark.parametrize(
+        ("across", "expected"), [(True, "[REDACTED]"), (False, "[REDACTED] and [REDACTED]")], ids=["known", "unknown"]
+    )
+    def test_a_secret_spelled_across_two_redacted_runs_is_redacted_with_the_prose_between(
+        self, across: bool, expected: str
+    ) -> None:
+        """A secret spelled by two ``[REDACTED]`` and the prose between them leaves one for all three.
+
+        ``lead [REDACTED]`` is what the prose spells once ``one-secret`` is replaced, and ``suffix42`` spells a secret
+        with the opening fence; each run's ``[REDACTED]`` then spells ``[REDACTED] and [REDACTED]`` with the other's.
+        Where that is no secret, the two runs and the prose between them are kept apart.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        secrets = [*(["[REDACTED] and [REDACTED]"] if across else []), "lead [REDACTED]", "suffix42\n```", "one-secret"]
+        stored = e2e.redact_transcript(f"lead one-secret and suffix42\n{block}", secrets)
+        assert stored == f"{expected}\n{block}"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *secrets)
+
+    def test_a_secret_within_a_redacted_run_or_a_fence_line_leaves_the_run_as_it_is(self) -> None:
+        """A secret that ``[REDACTED]`` or a fence line spells alone leaves no prose to replace; the runs are kept.
+
+        Each ``[REDACTED]`` spells ``REDACTED``, and the opening fence ``json``; looking again at the text around a run
+        stops there rather than widening it, or redacting it again, without end.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        stored = e2e.redact_transcript(f"victim42suffix42\n{block}", ["REDACTED", "```json", "suffix42\n```"])
+        assert stored == f"victim42[REDACTED]\n{block}"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, "suffix42\n```")
+
     def test_a_secret_within_a_fence_line_leaves_the_prose_next_to_it_as_it_is(self) -> None:
         """A secret spelled only by a fence line (its info string) is no reason to redact the prose next to that line.
 

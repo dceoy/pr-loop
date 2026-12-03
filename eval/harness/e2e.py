@@ -17,9 +17,11 @@ hosts the harness), where all branches live under e2e/<run-id>/ and are closed/d
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import heapq
 import json
+import operator
 import os
 import re
 import secrets
@@ -1021,6 +1023,11 @@ def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -
     the block; a secret spelled only by a fence and its line end is kept, like the fence lines themselves. ``before``
     and ``after`` need only hold the characters a secret can reach into them.
 
+    A ``[REDACTED]`` put in may itself spell a secret with the text around it (``victim42`` before it, when
+    ``victim42[REDACTED]`` is one), so the text around each is looked at again (``_Edges.respelled``), and the run
+    widened to the prose that such a secret spans, until none does; one spelled only by ``[REDACTED]`` and the kept
+    fences and line ends leaves no prose to replace and is kept, like a fence line.
+
     Returns:
         The prose, with each run of characters that such a secret spans replaced by ``[REDACTED]``.
     """
@@ -1037,12 +1044,115 @@ def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -
             runs[-1] = (runs[-1][0], max(runs[-1][1], high))
         else:
             runs.append((low, high))
+    edges = _Edges(before, prose, after, (first, last), max((len(secret) for secret in secrets), default=1) - 1)
+    pending = list(runs)
+    while pending:
+        run = pending.pop()
+        index = bisect.bisect_left(runs, run)
+        if index == len(runs) or runs[index] != run:  # merged into a wider run since, which is looked at itself
+            continue
+        widened = edges.respelled(runs, index, secrets)
+        if widened is not None:
+            pending += [run, _merged(runs, widened)]
     pieces: list[str] = []
     kept = 0
     for low, high in runs:
         pieces += [prose[kept:low], REDACTED]
         kept = high
     return "".join([*pieces, prose[kept:]])
+
+
+@dataclass(frozen=True)
+class _Edges:
+    """The prose that ``_masked_edges`` redacts, with the text stored around it, to look again at what it leaves."""
+
+    before: str
+    prose: str
+    after: str
+    bounds: tuple[int, int]  # the part of the prose that may be replaced
+    reach: int  # the most characters on either side of a ``[REDACTED]`` that a secret spanning it can take
+
+    def respelled(self, runs: list[tuple[int, int]], index: int, secrets: Sequence[str]) -> tuple[int, int] | None:
+        """Return the prose that a secret spells anew with the ``[REDACTED]`` put in for ``runs[index]``.
+
+        The text that the runs leave within ``reach`` of that ``[REDACTED]`` is looked at; a secret in it that holds a
+        character of the prose not yet replaced, or spans two runs, spans prose that is to be replaced as well. One
+        within a single ``[REDACTED]`` and the text kept around it (the fences and the line ends next to them) leaves
+        nothing more to replace.
+
+        Returns:
+            The run of the prose from the first to the last character that the first such secret spans, its runs
+            included whole; ``None`` when there is none.
+        """
+        text, origins = self._window(runs, index)
+        for start, stop in secret_spans(text, secrets):
+            spanned = [origin for origin in origins[start:stop] if origin is not None]
+            if spanned:
+                widened = (min(low for low, _ in spanned), max(high for _, high in spanned))
+                found = bisect.bisect_left(runs, widened)
+                if found == len(runs) or runs[found] != widened:
+                    return widened
+        return None
+
+    def _window(self, runs: list[tuple[int, int]], index: int) -> tuple[str, list[tuple[int, int] | None]]:
+        """Return the text the runs leave around the ``[REDACTED]`` of ``runs[index]``, out to ``reach`` either side.
+
+        Returns:
+            The text, and for each of its characters the run of the prose it stands for: the character itself, or the
+            run a ``[REDACTED]`` replaces; ``None`` for one that is kept (from ``before``, ``after``, or a line end kept
+            with a fence).
+        """
+        low, high = runs[index]
+        left: list[tuple[str, int | tuple[int, int] | None]] = []  # nearest first
+        need, at, other = self.reach, low, index - 1
+        while need > 0:
+            start = max(runs[other][1] if other >= 0 else 0, at - need)
+            left.append((self.prose[start:at], start))
+            need, at = need - (at - start), start
+            if need <= 0:
+                break
+            if other < 0:
+                left.append((self.before[max(0, len(self.before) - need) :], None))
+                break
+            left.append((REDACTED, runs[other]))
+            need, at, other = need - len(REDACTED), runs[other][0], other - 1
+        right: list[tuple[str, int | tuple[int, int] | None]] = []
+        need, at, other = self.reach, high, index + 1
+        while need > 0:
+            stop = min(runs[other][0] if other < len(runs) else len(self.prose), at + need)
+            right.append((self.prose[at:stop], at))
+            need, at = need - (stop - at), stop
+            if need <= 0:
+                break
+            if other == len(runs):
+                right.append((self.after[:need], None))
+                break
+            right.append((REDACTED, runs[other]))
+            need, at, other = need - len(REDACTED), runs[other][1], other + 1
+        pieces = [*reversed(left), (REDACTED, runs[index]), *right]
+        origins: list[tuple[int, int] | None] = []
+        for piece, origin in pieces:
+            if isinstance(origin, int):
+                first, last = self.bounds
+                origins += [(i, i + 1) if first <= i < last else None for i in range(origin, origin + len(piece))]
+            else:
+                origins += [origin] * len(piece)
+        return "".join(piece for piece, _ in pieces), origins
+
+
+def _merged(runs: list[tuple[int, int]], run: tuple[int, int]) -> tuple[int, int]:
+    """Put a run of the prose into the ordered runs, merged with each that it overlaps or touches.
+
+    The run holds at least one of them (``_Edges.respelled``).
+
+    Returns:
+        The merged run.
+    """
+    start = bisect.bisect_left(runs, run[0], key=operator.itemgetter(1))
+    stop = bisect.bisect_right(runs, run[1], key=operator.itemgetter(0))
+    merged = (min(run[0], runs[start][0]), max(run[1], runs[stop - 1][1]))
+    runs[start:stop] = [merged]
+    return merged
 
 
 def _fenced_prose(prose: str, secrets: Sequence[str], *, after_fence: bool, before_fence: bool) -> str:
