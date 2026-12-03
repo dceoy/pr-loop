@@ -1352,6 +1352,33 @@ class TestProxyAndJsonRedaction:
         assert stored == expected
         self.assert_one_empty_result_between_whole_fence_lines(stored, known)
 
+    def test_the_cut_note_does_not_spell_a_secret_with_the_text_cut_before_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""The text cut at the limit is cut back before a secret that its end would spell with the note's line end.
+
+        ``prefix42X`` holds no ``prefix42\n``; cut at 8, the ``X`` goes and the note's line end takes its place.
+        """
+        known = "prefix42\n"
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        stored = e2e.redact_transcript("prefix42X", secrets, limit=8)
+        assert stored == e2e.TRANSCRIPT_CUT.format(limit=8)
+        assert known not in stored
+
+    def test_the_text_is_cut_back_across_pieces_before_a_secret_spelled_with_the_cut_note(self) -> None:
+        """A secret that starts in a piece stored before the one cut (the opening fence) is cut back to as well.
+
+        The body does not fit (as at 48 in ``test_a_result_that_fits_alone_but_not_after_the_text_before_it_...``), so
+        nothing of it is stored, and the opening fence's end and the note's first characters spell the secret.
+        """
+        known = "result\n\n[pr-loop-e2e"
+        transcript = 'pre\n```json pr-loop-result\n{"field":"xxxxxxxxxx"}\n```\n'
+        stored = e2e.redact_transcript(transcript, [known], limit=48)
+        assert stored == "pre\n```json pr-loop-" + e2e.TRANSCRIPT_CUT.format(limit=48)
+        assert known not in stored
+
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -904,7 +904,9 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
     passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
-    ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it). A block that
+    ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it), cut back
+    further before any secret that its last characters would spell with the note's line end (``_CappedText.cut``). A
+    block that
     decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
     and one whose rewritten text spells a secret across its tokens, or across its edges with the text stored around it
     (``_spelled_across``: the text before it, its fence lines, and the prose after it up to the next block's opening
@@ -921,7 +923,7 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     Returns:
         The text, with no secret left in it as written or as any JSON string in it decodes.
     """
-    stored = _CappedText(limit)
+    stored = _CappedText(limit, secrets)
     # The most characters on either side of a body that a secret spanning one of its edges can take.
     reach = max((len(secret) for secret in secrets), default=1) - 1
     blocks = _decoded_blocks(text)
@@ -1059,20 +1061,29 @@ def _spelled_across(before: str, body: str, after: str, secrets: Sequence[str]) 
     """
     return any(
         (not JSON_STRUCTURE.isdisjoint(secret) and secret in body)
-        or _straddles(before, body[: len(secret) - 1] + after, secret)
-        or _straddles(body, after, secret)
+        or _straddle(before, body[: len(secret) - 1] + after, secret) > 0
+        or _straddle(body, after, secret) > 0
         for secret in secrets
     )
 
 
-def _straddles(left: str, right: str, secret: str) -> bool:
-    """Return whether ``secret`` is spelled in ``left + right`` starting in ``left`` and ending in ``right``.
+def _straddle(left: str, right: str, secret: str) -> int:
+    """Return how many of the last characters of ``left`` the first ``secret`` spelled across ``left + right`` takes.
 
     Only the last ``len(secret) - 1`` characters of ``left`` and the first as many of ``right`` are looked at, so the
     text is not joined; within them every occurrence spans the edge, and the first one starts in ``left`` if any does.
+
+    Returns:
+        The number of characters of ``left`` the earliest such occurrence takes, or 0 when none starts in ``left``.
     """
-    lead = left[max(0, len(left) - len(secret) + 1) :]
-    return -1 < (lead + right[: len(secret) - 1]).find(secret) < len(lead)
+    lead = _tail(left, len(secret) - 1)
+    found = (lead + right[: len(secret) - 1]).find(secret)
+    return len(lead) - found if -1 < found < len(lead) else 0
+
+
+def _tail(text: str, size: int) -> str:
+    """Return the last ``size`` characters of ``text``, or all of it when it is shorter (none when ``size`` is 0)."""
+    return text[max(0, len(text) - size) :]
 
 
 def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> str | None:
@@ -1207,8 +1218,9 @@ def _literal_pieces(text: str) -> Iterator[str]:
 class _CappedText:
     """Text put together from pieces up to a number of characters, cut with ``TRANSCRIPT_CUT`` where it passes it."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, secrets: Sequence[str] = ()) -> None:
         self.limit = limit
+        self.secrets = secrets
         self.pieces: list[str] = []
         self.size = 0
 
@@ -1220,12 +1232,28 @@ class _CappedText:
         """
         for piece in pieces:
             if piece is None or self.size + len(piece) > self.limit:
-                kept = "" if piece is None else piece[: self.limit - self.size]
-                self.pieces += [kept, TRANSCRIPT_CUT.format(limit=self.limit)]
+                self.pieces.append("" if piece is None else piece[: self.limit - self.size])
+                self.cut()
                 return False
             self.pieces.append(piece)
             self.size += len(piece)
         return True
+
+    def cut(self) -> None:
+        """End the text with ``TRANSCRIPT_CUT``, first cutting it back before any secret it would spell with the note.
+
+        The text is cut at the limit, not where its own words end, so its last characters and the note's first ones
+        (its line end) can spell a secret that the text as read did not (``prefix42`` and a line end, where the text
+        read ``prefix42X``). Each such secret is left out by cutting the text back to where the earliest one starts,
+        until none is spelled across that edge; the note is kept, and it still gives the limit.
+        """
+        note = TRANSCRIPT_CUT.format(limit=self.limit)
+        reach = max((len(secret) for secret in self.secrets), default=1) - 1
+        while taken := max((_straddle(self.tail(reach), note, secret) for secret in self.secrets), default=0):
+            while taken > len(self.pieces[-1]):
+                taken -= len(self.pieces.pop())
+            self.pieces[-1] = self.pieces[-1][: len(self.pieces[-1]) - taken]
+        self.pieces.append(note)
 
     def room(self) -> int:
         """Return how many more characters fit before the limit."""
@@ -1240,8 +1268,7 @@ class _CappedText:
                 break
             pieces.append(piece)
             count += len(piece)
-        text = "".join(reversed(pieces))
-        return text[max(0, len(text) - size) :]
+        return _tail("".join(reversed(pieces)), size)
 
     def text(self) -> str:
         """Return the text put together so far."""
