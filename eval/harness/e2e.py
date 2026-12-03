@@ -904,10 +904,12 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
     ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it). A block that
     decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
-    and one whose rewritten text spells a secret across its tokens or its fence lines (``_spelled_across``), or that
-    holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as ``UNWRITABLE_RESULT``,
-    the note with its line end and closing fence whole or not at all, like a body; it is valid JSON, so redacting it as
-    prose would replace a number that equals a secret and leave text that no longer reads as JSON.
+    and one whose rewritten text spells a secret across its tokens, or across its edges with the text stored around it
+    (``_spelled_across``: the text before it, its fence lines, and the prose after it up to the next block's opening
+    fence), or that holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as
+    ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
+    JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
+    JSON.
 
     Args:
         text: The output stream.
@@ -918,15 +920,21 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         The text, with no secret left in it as written or as any JSON string in it decodes.
     """
     stored = _CappedText(limit)
-    last = 0
-    for block in RESULT_BLOCK_RE.finditer(text):
-        try:
-            value = json.loads(block.group(1))
-        except (ValueError, RecursionError):
-            continue  # not JSON: its string literals are redacted one by one with the prose
-        opening, closing = text[block.start() : block.start(1)], text[block.end(1) : block.end()]
-        if not stored.add(_redacted_prose(text[last : block.start()], secrets), opening):
+    # The most characters on either side of a body that a secret spanning one of its edges can take.
+    reach = max((len(secret) for secret in secrets), default=1) - 1
+    blocks = _decoded_blocks(text)
+    current = next(blocks, None)
+    prose = _redacted_prose(text[: len(text) if current is None else current[0].start()], secrets)
+    while current is not None:
+        block, value = current
+        following = next(blocks, None)
+        opening, closing = _opening_fence(block), text[block.end(1) : block.end()]
+        if not stored.add(prose, opening):
             return stored.text()
+        # What is stored after the body: its line end, the closing fence, the prose up to the next block, and that
+        # block's opening fence, which a secret starting in the body may reach as well.
+        prose = _redacted_prose(text[block.end() : len(text) if following is None else following[0].start()], secrets)
+        after = ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach]
         # What is left after the text before the block; the body (or the note for it), its line end, and the closing
         # fence must fit together, or none of them is stored.
         room = stored.room() - len(closing) - 1
@@ -937,35 +945,58 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         except ValueError:  # a number that standard JSON cannot write as it decodes (``COMPACT_JSON``)
             written, note = None, UNWRITABLE_RESULT
         else:
-            spelled = written is not None and _spelled_across(opening, written, "\n" + closing, secrets)
+            spelled = written is not None and _spelled_across(stored.tail(reach), written, after, secrets)
             note = UNWRITABLE_RESULT if spelled else None
         if note is not None:
             written = note[:-1] if len(note) - 1 <= room else None
         if not stored.add(None if written is None else written + "\n", closing):
             return stored.text()
-        last = block.end()
-    stored.add(_redacted_prose(text[last:], secrets))
+        current = following
+    stored.add(prose)
     return stored.text()
 
 
-def _spelled_across(opening: str, body: str, closing: str, secrets: Sequence[str]) -> bool:
+def _opening_fence(block: re.Match[str]) -> str:
+    """Return the opening fence line of a ``RESULT_BLOCK_RE`` block, its line end included."""
+    return block.string[block.start() : block.start(1)]
+
+
+def _decoded_blocks(text: str) -> Iterator[tuple[re.Match[str], JsonValue]]:
+    """Yield each ``RESULT_BLOCK_RE`` block of ``text`` that is valid JSON, with the value it decodes to.
+
+    A block that is not JSON is left to the prose around it, whose string literals are redacted one by one.
+
+    Yields:
+        The block and its value, in order.
+    """
+    for block in RESULT_BLOCK_RE.finditer(text):
+        try:
+            value = json.loads(block.group(1))
+        except (ValueError, RecursionError):
+            continue
+        yield block, value
+
+
+def _spelled_across(before: str, body: str, after: str, secrets: Sequence[str]) -> bool:
     """Return whether a rewritten Result body spells a secret other than within one of its tokens or fence lines.
 
     ``capped_json`` redacts every string literal (quotes included) that spells a secret, so a secret still spelled in
     the body is either within one scalar (a number equal to a secret, which is kept) or within a ``"[REDACTED]"``
     literal, and then it holds none of ``JSON_STRUCTURE``, or it spans tokens, as ``alpha":"bravo`` does in
-    ``{"alpha":"bravo"}``. A secret may also start in the opening fence line and end in the body, or start in the body
-    and end in its line end and the closing fence (``closing``), or, when the body is shorter than it, start in the
-    opening fence line, run through the whole body, and end in the closing fence: what follows the opening fence line
-    is therefore looked at as the start of the body and the closing fence together.
+    ``{"alpha":"bravo"}``. A secret may also start in the text stored before the body (``before``: the opening fence
+    line and what precedes it) and end in the body, or start in the body and end in what is stored after it
+    (``after``: its line end, the closing fence, and the prose that follows), or, when the body is shorter than it,
+    start before the body, run through all of it, and end after it: what follows ``before`` is therefore looked at as
+    the start of the body and ``after`` together. Only the last characters of ``before`` and the first of ``after``
+    that a secret can reach are needed.
 
     Returns:
         Whether some secret is spelled across tokens or across the edges of the body.
     """
     return any(
         (not JSON_STRUCTURE.isdisjoint(secret) and secret in body)
-        or _straddles(opening, body[: len(secret) - 1] + closing, secret)
-        or _straddles(body, closing, secret)
+        or _straddles(before, body[: len(secret) - 1] + after, secret)
+        or _straddles(body, after, secret)
         for secret in secrets
     )
 
@@ -1135,6 +1166,18 @@ class _CappedText:
     def room(self) -> int:
         """Return how many more characters fit before the limit."""
         return self.limit - self.size
+
+    def tail(self, size: int) -> str:
+        """Return the last ``size`` characters put together so far, or all of them when there are fewer."""
+        pieces: list[str] = []
+        count = 0
+        for piece in reversed(self.pieces):
+            if count >= size:
+                break
+            pieces.append(piece)
+            count += len(piece)
+        text = "".join(reversed(pieces))
+        return text[max(0, len(text) - size) :]
 
     def text(self) -> str:
         """Return the text put together so far."""

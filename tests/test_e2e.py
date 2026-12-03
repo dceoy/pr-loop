@@ -1258,6 +1258,29 @@ class TestProxyAndJsonRedaction:
         assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
         assert known not in stored
 
+    @pytest.mark.parametrize(
+        ("known", "before", "after"),
+        [
+            ("prefix\n```json pr-loop-result\n{}", "prefix\n", ""),
+            ("{}\n```\nsuffix", "", "suffix\n"),
+            ("{}\n```\nnote\n```json pr-loop", "", 'note\n```json pr-loop-result\n{"v": 1}\n```\n'),
+        ],
+        ids=["prose-before", "prose-after", "next-opening-fence"],
+    )
+    def test_a_result_whose_rewritten_text_spells_a_secret_with_the_prose_around_it_is_left_out_with_a_note(
+        self, known: str, before: str, after: str
+    ) -> None:
+        """A secret may run from the prose before a block into its body, or from the body into the prose after it.
+
+        ``{ }`` is written again as ``{}``, which the prose and the fences around it, stored as they are, join into a
+        secret that the input does not spell. The body is stored as the note, and the text around it is kept.
+        """
+        transcript = f"{before}```json pr-loop-result\n{{ }}\n```\n{after}"
+        assert known not in transcript
+        stored = e2e.redact_transcript(transcript, [known])
+        assert stored.startswith(f"{before}```json pr-loop-result\n{e2e.UNWRITABLE_RESULT}```\n")
+        assert known not in stored
+
     @pytest.mark.parametrize("body", ['{"extra":1e400}', '{"extra":[-1e400]}', '{"extra":NaN}'])
     def test_a_result_with_a_number_standard_json_cannot_write_again_is_left_out_with_a_note(self, body: str) -> None:
         """A number too large for a float decodes to an infinite one; the block is not stored with ``Infinity``.
