@@ -88,6 +88,8 @@ MIN_SECRET_LENGTH = 8
 JSON_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\\x00-\x1f]')
 REDACTED = "[REDACTED]"
 REDACTED_LITERAL = json.dumps(REDACTED)
+# The most names for the redacted keys of one object that are passed over for spelling a secret (``_RedactedKeys``).
+MAX_SKIPPED_KEY_NAMES = 1000
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 # The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
@@ -128,7 +130,8 @@ TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit
 UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
 # Stands between the fences of a Result block that decodes but whose compact JSON spells a secret across its tokens (or
 # across a fence line), so that no string of it can be redacted on its own, or that holds a number standard JSON cannot
-# write as it decodes (``1e400`` decodes to an infinite float, which would be written as ``Infinity``).
+# write as it decodes (``1e400`` decodes to an infinite float, which would be written as ``Infinity``), or an object
+# whose redacted keys find no name that spells no secret (``_RedactedKeys``).
 UNWRITABLE_RESULT = (
     "[pr-loop-e2e: this Result block is omitted; written again, it would spell a secret or not be standard JSON]\n"
 )
@@ -885,9 +888,19 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     if isinstance(value, list):
         return [redact(item, secrets) for item in cast("list[JsonValue]", value)]
     if isinstance(value, dict):
-        return {
-            cast("str", redact(key, secrets)): redact(item, secrets) for key, item in cast("JsonObject", value).items()
-        }
+        members = cast("JsonObject", value)
+        keys = {key: cast("str", redact(key, secrets)) for key in members}
+        # A key that redacting changes may become one that another key of the object has (two token-shaped keys both
+        # become ``[REDACTED]``); it is then given a name no other key has, so no member is lost.
+        names = _RedactedKeys({key for key, new in keys.items() if new == key}, secrets)
+        redacted: JsonObject = {}
+        for key, item in members.items():
+            new = keys[key]
+            if new != key:
+                new = names.name() if new in names.taken else new
+                names.taken.add(new)
+            redacted[new] = redact(item, secrets)
+        return redacted
     return value
 
 
@@ -1005,7 +1018,7 @@ def _rewritten(
         written = capped_json(redact(value, secrets), room, secrets)
     except RecursionError:
         return None, UNREDACTABLE_RESULT
-    except ValueError:  # a number that standard JSON cannot write as it decodes (``COMPACT_JSON``)
+    except ValueError:  # a number standard JSON cannot write as it decodes (``COMPACT_JSON``), or no key name fits
         return None, UNWRITABLE_RESULT
     if written is not None and _spelled_across(before, written, after, secrets):
         return None, UNWRITABLE_RESULT
@@ -1198,13 +1211,13 @@ def _spelled_across(before: str, body: str, after: str, secrets: Sequence[str]) 
 
     ``capped_json`` redacts every string literal (quotes included) that spells a secret, so a secret still spelled in
     the body is either within one scalar (a number equal to a secret, which is kept) or within a ``"[REDACTED]"``
-    literal, and then it holds none of ``JSON_STRUCTURE``, or it spans tokens, as ``alpha":"bravo`` does in
-    ``{"alpha":"bravo"}``. A secret may also start in the text stored before the body (``before``: the opening fence
-    line and what precedes it) and end in the body, or start in the body and end in what is stored after it
-    (``after``: its line end, the closing fence, and the prose that follows), or, when the body is shorter than it,
-    start before the body, run through all of it, and end after it: what follows ``before`` is therefore looked at as
-    the start of the body and ``after`` together. Only the last characters of ``before`` and the first of ``after``
-    that a secret can reach are needed.
+    literal (or a key's ``_RedactedKeys`` name, which spells no other), and then it holds none of ``JSON_STRUCTURE``,
+    or it spans tokens, as ``alpha":"bravo`` does in ``{"alpha":"bravo"}``. A secret may also start in the text stored
+    before the body (``before``: the opening fence line and what precedes it) and end in the body, or start in the body
+    and end in what is stored after it (``after``: its line end, the closing fence, and the prose that follows), or,
+    when the body is shorter than it, start before the body, run through all of it, and end after it: what follows
+    ``before`` is therefore looked at as the start of the body and ``after`` together. Only the last characters of
+    ``before`` and the first of ``after`` that a secret can reach are needed.
 
     Returns:
         Whether some secret is spelled across tokens or across the edges of the body.
@@ -1290,21 +1303,24 @@ class _CappedJson:
                 self.value(item)
             self.write("]")
         elif isinstance(value, dict):
+            members = cast("JsonObject", value)
+            names = _RedactedKeys(set(members), self.secrets)
             self.write("{")
-            for index, (key, item) in enumerate(cast("JsonObject", value).items()):
+            for index, (key, item) in enumerate(members.items()):
                 self.write("," if index else "")
-                self.string(key)
+                self.string(key, names)
                 self.write(":")
                 self.value(item)
             self.write("}")
         else:
             self.write(COMPACT_JSON.encode(value))
 
-    def string(self, text: str) -> None:
+    def string(self, text: str, names: _RedactedKeys | None = None) -> None:
         """Write a string literal, escaped a chunk at a time and kept only while what is escaped so far fits.
 
         JSON escapes each character on its own, so the chunks escape to the literal of the whole string. A literal that
-        spells a secret, quotes included, is written as the literal of ``REDACTED`` instead, and that is the literal
+        spells a secret, quotes included, is written as the literal of ``REDACTED`` instead (of a name from ``names``
+        for a key, so that two keys of one object that both spell a secret stay two members), and that is the literal
         that has to fit: one that would not fit is still escaped to its end, keeping only the last characters of each
         piece that a secret spanning two pieces needs (``overlap``), and is given up only when it spells no secret.
 
@@ -1317,7 +1333,7 @@ class _CappedJson:
         for part in _literal_pieces(text):
             window = tail + part
             if any(secret in window for secret in self.secrets):
-                self.write(COMPACT_JSON.encode(REDACTED))
+                self.write(COMPACT_JSON.encode(REDACTED if names is None else names.name()))
                 return
             tail = window[max(0, len(window) - self.overlap) :]
             size += len(part)
@@ -1363,6 +1379,50 @@ def _literal_pieces(text: str) -> Iterator[str]:
     for start in range(0, len(text), JSON_STRING_CHUNK):
         yield COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
     yield '"'
+
+
+class _RedactedKeys:
+    """The names given to the keys of one JSON object that are redacted, so that no two of its members share a key.
+
+    A key that spells a secret is written as ``[REDACTED]``, or, when the object has that key already, as the first of
+    ``[REDACTED-2]``, ``[REDACTED-3]``, ... that it does not have; a reader that decodes the object then still gets
+    every member, where two keys written alike would leave only the last. A name whose literal spells a secret that
+    ``REDACTED_LITERAL`` does not (``EDACTED-2`` would be one) is passed over; one that ``REDACTED_LITERAL`` spells is
+    spelled by every redacted string already.
+    """
+
+    def __init__(self, taken: set[str], secrets: Sequence[str]) -> None:
+        # The keys the object has, or will have, as written: every name given out is added.
+        self.taken = taken
+        self.secrets = [secret for secret in secrets if secret not in REDACTED_LITERAL]
+        self.number = 1  # the number of the next name to look at; 1 stands for ``[REDACTED]`` itself
+        self.skipped = 0  # how many names have been passed over for spelling a secret
+
+    def name(self) -> str:
+        """Return a name that no key of the object has, and take it.
+
+        Returns:
+            The name, which spells no secret beyond those ``REDACTED_LITERAL`` spells.
+
+        Raises:
+            ValueError: When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over for spelling a secret (as
+                every name does when a secret is spelled by what they share, ``EDACTED-`` for one), rather than
+                write two keys alike.
+        """
+        while True:
+            name = REDACTED if self.number == 1 else f"[REDACTED-{self.number}]"
+            self.number += 1
+            if name in self.taken:
+                continue
+            literal = COMPACT_JSON.encode(name)
+            if any(secret in literal for secret in self.secrets):
+                self.skipped += 1
+                if self.skipped > MAX_SKIPPED_KEY_NAMES:
+                    msg = "no name for a redacted key spells no secret"
+                    raise ValueError(msg)
+                continue
+            self.taken.add(name)
+            return name
 
 
 class _CappedText:
@@ -1579,9 +1639,11 @@ def dumps_redacted(
     tokens next to each other, so its text can spell a secret that no string holds: a line feed is written as ``\n``
     (a secret ``Demo\nSet42`` with a backslash and an ``n``), a secret may hold the quotes around a string, or run from
     a key into its value. Every string literal (key or value) that some occurrence of a secret in the text overlaps is
-    therefore written as ``"[REDACTED]"`` instead, until none does but those that ``kept`` names by their position (the
-    harness's own, which stay as they are, so a secret equal to one of them cannot change the report or the summary).
-    What is still spelled is then made only of those strings, numbers, and JSON punctuation.
+    therefore written as ``"[REDACTED]"`` instead (a key as a name that no other key of its object has,
+    ``_RedactedKeys``, so a reader still gets every member), until none does but those that ``kept`` names by their
+    position (the harness's own, which stay as they are, so a secret equal to one of them cannot change the report or
+    the summary), and each literal is replaced at most once. What is still spelled is then made only of those strings,
+    the names put in, numbers, and JSON punctuation.
 
     The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
     round takes time in proportion to the text and the occurrences, however many of them there are.
@@ -1597,18 +1659,35 @@ def dumps_redacted(
         The JSON text, with its final line end.
     """
     text = json.dumps(value, indent=2) + "\n"
-    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order.
-    replaceable = [not kept(path, is_key) for path, is_key in _string_positions(value)]
+    positions = list(_string_positions(value))
+    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order. One
+    # that has been replaced is not replaced again.
+    replaceable = [not kept(path, is_key) for path, is_key in positions]
+    # The names for the redacted keys of each object (``_RedactedKeys``), by the path to the object.
+    names: dict[tuple[str | int, ...], _RedactedKeys] = {}
+    for path, is_key in positions:
+        if is_key:
+            names.setdefault(path[:-1], _RedactedKeys(set(), secrets)).taken.add(cast("str", path[-1]))
     while True:
         literals = zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)
-        candidates = (literal for literal, may in literals if may and literal.group() != REDACTED_LITERAL)
-        hit = list(overlapped_literals(candidates, secret_spans(text, secrets)))
+        # Where each literal that may be replaced starts, and its place in the order JSON writes them.
+        candidates = {
+            literal.start(): (index, literal)
+            for index, (literal, may) in enumerate(literals)
+            if may and literal.group() != REDACTED_LITERAL
+        }
+        hit = list(overlapped_literals((literal for _, literal in candidates.values()), secret_spans(text, secrets)))
         if not hit:
             return text
         pieces: list[str] = []
         last = 0
         for literal in hit:
-            pieces += [text[last : literal.start()], REDACTED_LITERAL]
+            index = candidates[literal.start()][0]
+            path, is_key = positions[index]
+            replaceable[index] = False
+            # A key is given a name no other key of its object has, so that the object keeps every member.
+            replacement = json.dumps(names[path[:-1]].name()) if is_key else REDACTED_LITERAL
+            pieces += [text[last : literal.start()], replacement]
             last = literal.end()
         text = "".join([*pieces, text[last:]])
 

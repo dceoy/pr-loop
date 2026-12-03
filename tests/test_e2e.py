@@ -666,6 +666,16 @@ class TestSecrets:
             "n": [{"x-[REDACTED]": {"[REDACTED]": "[REDACTED]"}}],
         }
 
+    def test_keys_that_redacting_makes_alike_stay_apart(self) -> None:
+        """Two keys that redacting turns into one name are both kept, the later under a name no other key has.
+
+        A key spelled like the secret becomes ``[REDACTED]``, which the object already has, and two token-shaped keys
+        both become ``[REDACTED]``; every value is still there, and a key redacting leaves alone keeps its name.
+        """
+        assert e2e.redact({"DemoSet42": 1, "[REDACTED]": 2}, ["DemoSet42"]) == {"[REDACTED-2]": 1, "[REDACTED]": 2}
+        tokens = {"ghp_" + "a" * 24: 1, "ghp_" + "b" * 24: 2, "[REDACTED-2]": 3}
+        assert e2e.redact(tokens, []) == {"[REDACTED]": 1, "[REDACTED-3]": 2, "[REDACTED-2]": 3}
+
     def test_collect_secrets_includes_withheld_credentials(self) -> None:
         """Credentials of identities the run does not use are still redacted."""
         assert "unused-token" in e2e.collect_secrets({"author": "tok-author"}, {"unused-token"})
@@ -1071,6 +1081,45 @@ class TestProxyAndJsonRedaction:
 
         assert len(list(e2e.overlapped_literals(literals(), spans()))) == count
         assert read == {"spans": count, "literals": count}
+
+    def test_keys_that_spell_a_secret_stay_apart_in_the_stored_result_and_report(self) -> None:
+        r"""Two keys that both spell a secret as JSON writes them are redacted into two keys, keeping both values.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``, and each key holds a line feed, so both literals
+        spell it and are redacted whole; written alike, a reader would get only the last member. The Result block of a
+        transcript and the ``result`` of a report both read back as an object of two members, holding ``1`` and ``2``.
+        """
+        known = r"Demo\nSet42"
+        value: JsonObject = {"Demo\nSet42-A": 1, "Demo\nSet42-B": 2}
+        transcript = "```json pr-loop-result\n" + json.dumps(value) + "\n```\n"
+        stored = e2e.redact_transcript(transcript, [known])
+        report = e2e.dumps_redacted(e2e.redact_report({"result": value}, [known]), [known], e2e.report_kept)
+        for text, members in ((stored, result_block(stored)), (report, json.loads(report)["result"])):
+            assert known not in text
+            assert len(members) == 2
+            assert sorted(cast("dict[str, int]", members).values()) == [1, 2]
+            assert all(known not in key for key in members)
+
+    def test_a_name_for_a_redacted_key_that_spells_a_secret_is_passed_over(self) -> None:
+        r"""A name that would spell a secret is skipped for the next, and when every name would, the block is omitted.
+
+        With ``EDACTED-2`` a secret as well, the second key is named ``[REDACTED-3]``; with ``EDACTED-`` one, every
+        name after ``[REDACTED]`` spells it, so the Result block is stored as ``UNWRITABLE_RESULT`` rather than with
+        two keys alike, and the report is not written.
+        """
+        known = r"Demo\nSet42"
+        value: JsonObject = {"Demo\nSet42-A": 1, "Demo\nSet42-B": 2}
+        transcript = "```json pr-loop-result\n" + json.dumps(value) + "\n```\n"
+        secrets = [known, "EDACTED-2"]
+        assert result_block(e2e.redact_transcript(transcript, secrets)) == {"[REDACTED]": 1, "[REDACTED-3]": 2}
+        saved = e2e.dumps_redacted({"result": value}, secrets, e2e.report_kept)
+        assert json.loads(saved) == {"result": {"[REDACTED]": 1, "[REDACTED-3]": 2}}
+
+        secrets = [known, "EDACTED-"]
+        stored = e2e.redact_transcript(transcript, secrets)
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        with pytest.raises(ValueError, match="no name for a redacted key"):
+            e2e.dumps_redacted({"result": value}, secrets, e2e.report_kept)
 
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
