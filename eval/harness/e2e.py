@@ -953,14 +953,16 @@ def _spelled_across(opening: str, body: str, closing: str, secrets: Sequence[str
     the body is either within one scalar (a number equal to a secret, which is kept) or within a ``"[REDACTED]"``
     literal, and then it holds none of ``JSON_STRUCTURE``, or it spans tokens, as ``alpha":"bravo`` does in
     ``{"alpha":"bravo"}``. A secret may also start in the opening fence line and end in the body, or start in the body
-    and end in its line end and the closing fence (``closing``).
+    and end in its line end and the closing fence (``closing``), or, when the body is shorter than it, start in the
+    opening fence line, run through the whole body, and end in the closing fence: what follows the opening fence line
+    is therefore looked at as the start of the body and the closing fence together.
 
     Returns:
         Whether some secret is spelled across tokens or across the edges of the body.
     """
     return any(
         (not JSON_STRUCTURE.isdisjoint(secret) and secret in body)
-        or _straddles(opening, body, secret)
+        or _straddles(opening, body[: len(secret) - 1] + closing, secret)
         or _straddles(body, closing, secret)
         for secret in secrets
     )

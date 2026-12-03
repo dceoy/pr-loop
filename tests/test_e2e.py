@@ -1161,8 +1161,9 @@ class TestProxyAndJsonRedaction:
             ("1,23456,7", "[1, 23456, 7]"),
             ("result\n[123", "[12345678]"),
             ("678]\n```", "[12345678]"),
+            ("result\n{}\n```", "{ }"),
         ],
-        ids=["key-and-value", "two-items", "numbers", "opening-fence", "closing-fence"],
+        ids=["key-and-value", "two-items", "numbers", "opening-fence", "closing-fence", "both-fences"],
     )
     def test_a_result_whose_rewritten_text_spells_a_secret_across_its_tokens_is_left_out_with_a_note(
         self, known: str, body: str
@@ -1170,7 +1171,8 @@ class TestProxyAndJsonRedaction:
         """A secret spelled across tokens, or across a fence line and the body, cannot be redacted string by string.
 
         No string of the block spells the secret (a number equal to one is kept, as the fence line is), but its text as
-        written again does, for example once the spaces around ``:`` are dropped. The body is stored as the note.
+        written again does, for example once the spaces around ``:`` are dropped, or once ``{ }`` is written as ``{}``
+        between the opening fence's info string and the closing fence. The body is stored as the note.
         """
         assert known not in body
         transcript = f"```json pr-loop-result\n{body}\n```\n"
