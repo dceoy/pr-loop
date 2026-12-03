@@ -1379,6 +1379,38 @@ class TestProxyAndJsonRedaction:
         assert stored == "pre\n```json pr-loop-" + e2e.TRANSCRIPT_CUT.format(limit=48)
         assert known not in stored
 
+    @pytest.mark.parametrize("deep", [False, True], ids=["number-standard-json-cannot-write", "nested-too-deeply"])
+    def test_a_secret_from_the_prose_through_the_opening_fence_into_a_note_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch, deep: bool
+    ) -> None:
+        """The note that stands for a body is checked against the prose before it, as a body is.
+
+        The body starts with ``1`` (or ``[1``), so the input spells no secret; the note that replaces it starts with
+        ``[``, which completes one from the prose through the opening fence. The prose part is redacted; the line end
+        before the fence, the fences, and the note are kept.
+        """
+        opening = "```json pr-loop-result\n"
+        known = "prefix42\n" + opening + "["
+        note = e2e.UNREDACTABLE_RESULT if deep else e2e.UNWRITABLE_RESULT
+        if deep:
+            monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        body = "[1]" if deep else "1e400"
+        stored = e2e.redact_transcript(f"prefix42\n{opening}{body}\n```\n", secrets)
+        assert stored == f"[REDACTED]\n{opening}{note}```\n"
+        assert known not in stored
+        lines = stored.splitlines()
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+
+    def test_a_note_that_spells_a_secret_with_the_opening_fence_alone_is_not_stored(self) -> None:
+        """No prose can be redacted for a secret only the opening fence and the note spell; the text is cut there."""
+        known = "result\n" + e2e.UNWRITABLE_RESULT[:12]
+        stored = e2e.redact_transcript("pre\n```json pr-loop-result\n1e400\n```\nafter\n", [known])
+        assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=e2e.MAX_SAVED_TRANSCRIPT)
+        assert known not in stored
+
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

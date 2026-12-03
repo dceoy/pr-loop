@@ -913,7 +913,9 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     fence), or that holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as
     ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
     JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
-    JSON.
+    JSON. A note is checked against the text stored before it as a body is: the prose before the block is redacted
+    where a secret runs from it through the opening fence into the note (the fence and the note are kept), and a note
+    that still spells a secret with the opening fence alone is not stored, the text being cut there.
 
     Args:
         text: The output stream.
@@ -938,7 +940,10 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
         block, value = current
         following = next(blocks, None)
         opening, closing = _opening_fence(block), text[block.end(1) : block.end()]
-        if not stored.add(_masked_edges(stored.tail(reach), prose, opening[:reach], secrets), opening):
+        leading = prose
+        masked = _masked_edges(stored.tail(reach), leading, opening[:reach], secrets)
+        if len(masked) + len(opening) > stored.room():
+            stored.add(masked, opening)
             return stored.text()
         # What is stored after the body: its line end, the closing fence, the prose up to the next block, and that
         # block's opening fence, which a secret starting in the body may reach as well.
@@ -948,26 +953,55 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
             after_fence=True,
             before_fence=following is not None,
         )
-        after = ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach]
         # What is left after the text before the block; the body (or the note for it), its line end, and the closing
         # fence must fit together, or none of them is stored.
-        room = stored.room() - len(closing) - 1
-        try:
-            written = capped_json(redact(value, secrets), room, secrets)
-        except RecursionError:
-            written, note = None, UNREDACTABLE_RESULT
-        except ValueError:  # a number that standard JSON cannot write as it decodes (``COMPACT_JSON``)
-            written, note = None, UNWRITABLE_RESULT
-        else:
-            spelled = written is not None and _spelled_across(stored.tail(reach), written, after, secrets)
-            note = UNWRITABLE_RESULT if spelled else None
+        written, note = _rewritten(
+            value,
+            stored.room() - len(masked) - len(opening) - len(closing) - 1,
+            stored.tail(reach) + _tail(masked, reach) + opening,
+            ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach],
+            secrets,
+        )
         if note is not None:
-            written = note[:-1] if len(note) - 1 <= room else None
-        if not stored.add(None if written is None else written + "\n", closing):
+            # The note starts the body as well: the prose before the block is redacted again where a secret runs from
+            # it through the opening fence into the note, and a note still spelled into a secret with what is stored
+            # before it (a fence line) is not stored; the text is cut there instead.
+            masked = _masked_edges(stored.tail(reach), leading, (opening + note)[:reach], secrets)
+            written = (
+                note[:-1]
+                if len(masked) + len(opening) + len(note) + len(closing) <= stored.room()
+                and not _spelled_across(stored.tail(reach) + _tail(masked, reach) + opening, note[:-1], "", secrets)
+                else None
+            )
+        if not stored.add(masked, opening, None if written is None else written + "\n", closing):
             return stored.text()
         current = following
     stored.add(_masked_edges(stored.tail(reach), prose, "", secrets))
     return stored.text()
+
+
+def _rewritten(
+    value: JsonValue, room: int, before: str, after: str, secrets: Sequence[str]
+) -> tuple[str | None, str | None]:
+    """Write a decoded Result body again (``capped_json``) within ``room``, or choose the note that stands for it.
+
+    ``before`` and ``after`` are the text stored around the body that a secret spanning its edges can reach
+    (``_spelled_across``).
+
+    Returns:
+        The rewritten body (``None`` when it does not fit) and no note, or no body and ``UNREDACTABLE_RESULT`` (nested
+        too deeply to redact) or ``UNWRITABLE_RESULT`` (a number standard JSON cannot write, or a secret spelled across
+        its tokens or edges).
+    """
+    try:
+        written = capped_json(redact(value, secrets), room, secrets)
+    except RecursionError:
+        return None, UNREDACTABLE_RESULT
+    except ValueError:  # a number that standard JSON cannot write as it decodes (``COMPACT_JSON``)
+        return None, UNWRITABLE_RESULT
+    if written is not None and _spelled_across(before, written, after, secrets):
+        return None, UNWRITABLE_RESULT
+    return written, None
 
 
 def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -> str:
