@@ -1467,8 +1467,30 @@ def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
     literal of its redacted value, keeping the quote it ends at for the literal that starts there; then the text as a
     whole is redacted (``redact``).
 
+    Replacing a secret in the text can make a literal that was not one before (a tab, which no literal spans, inside a
+    secret that is replaced), or end one elsewhere, so the literals of the redacted text are gone through again, and
+    each whose decoded value still holds a secret is replaced by ``REDACTED_LITERAL`` whole. That holds no quote,
+    backslash, or control character, so the literals of the text stay where they were and none of the others changes.
+
     Returns:
         The redacted text, in which no JSON string literal decodes to a value that holds a secret.
+    """
+    literals_redacted = _replaced_literals(text, lambda literal: _redacted_literal(literal, secrets))
+    redacted = cast("str", redact(literals_redacted, secrets))
+    return _replaced_literals(
+        redacted,
+        lambda literal: literal if _redacted_literal(literal, secrets) == literal else REDACTED_LITERAL,
+    )
+
+
+def _replaced_literals(text: str, replace: Callable[[str], str]) -> str:
+    """Return the text with each JSON string literal in it (``_redacted_prose``) replaced by what ``replace`` gives.
+
+    ``replace`` takes a literal and returns it or another literal; a literal that is replaced keeps the quote it ends
+    at, as the opening quote of the literal that starts there.
+
+    Returns:
+        The text, with the literals replaced.
     """
     pieces: list[str] = []
     last = 0
@@ -1477,9 +1499,9 @@ def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
         if token.group() == '"':
             if start is not None:
                 literal = text[start : token.end()]
-                redacted = _redacted_literal(literal, secrets)
-                if redacted != literal:
-                    pieces += [text[last:start], redacted[:-1]]
+                replaced = replace(literal)
+                if replaced != literal:
+                    pieces += [text[last:start], replaced[:-1]]
                     last = token.start()  # the closing quote stays, as the opening quote of the next literal
             start = token.start()
         elif token.group() == '\\"':
@@ -1487,7 +1509,7 @@ def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
         elif len(token.group()) == 1:
             start = None  # a stray backslash or a control character: no literal spans it
     pieces.append(text[last:])
-    return cast("str", redact("".join(pieces), secrets))
+    return "".join(pieces)
 
 
 def _redacted_literal(literal: str, secrets: Sequence[str]) -> str:

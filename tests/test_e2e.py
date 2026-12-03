@@ -1145,6 +1145,20 @@ class TestProxyAndJsonRedaction:
         assert spelling not in stored
         assert self.ESCAPED_WORD not in stored
 
+    def test_a_literal_made_by_redacting_the_prose_is_redacted_as_it_decodes(self) -> None:
+        r"""A literal that only replacing a secret in the prose makes is masked where it decodes to another secret.
+
+        The tab in ``\tsuffix42`` is a character no literal spans, so the text read holds no literal; once that secret
+        is replaced, the quotes around it make one that decodes to ``victim42[REDACTED]``, a secret as well.
+        """
+        known = "victim42[REDACTED]"
+        other = "\tsuffix42"
+        text = r'"victim\u0034\u0032' + other + '"'
+        stored = e2e.redact_transcript(text, e2e.collect_secrets({"a": known, "b": other}))
+        assert stored == '"[REDACTED]"'
+        assert known not in stored
+        assert known not in json.loads(stored)
+
     def test_a_nested_result_is_stored_compactly_no_longer_than_it_was_read(self) -> None:
         """A deeply nested Result of many short items is written again without indentation, so it does not grow."""
         value: JsonValue = ["s"] * 2000
