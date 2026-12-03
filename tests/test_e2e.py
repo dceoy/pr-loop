@@ -24,7 +24,8 @@ from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs, se
 from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    import re
+    from collections.abc import Callable, Iterator, Sequence
 
     from result import JsonObject, JsonValue
     from scenario import FixtureState
@@ -1007,6 +1008,36 @@ class TestProxyAndJsonRedaction:
             text = e2e.dumps_redacted(shape(["failures", "details"]), [known], kept)
             assert text == json.dumps(shape(["[REDACTED]", "details"]), indent=2)
             assert known not in text
+
+    @pytest.mark.parametrize("count", [1000, 4000])
+    def test_every_literal_that_spells_a_secret_is_found_in_one_pass_over_the_occurrences(self, count: int) -> None:
+        r"""Many strings that each spell a secret are all redacted, each occurrence and literal looked at once.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; each item holds ``Demo``, a line feed, and
+        ``Set42``, so each literal, as JSON writes it, spells the secret once. Every item is redacted, and the
+        occurrences and the literals are each read once, so the work grows with the number of items, not its square.
+        """
+        known = "Demo\\nSet42"
+        value: list[JsonValue] = ["Demo\nSet42"] * count
+        stored = e2e.dumps_redacted(value, [known], lambda _path, _is_key: False)
+        assert json.loads(stored) == ["[REDACTED]"] * count
+        assert known not in stored
+
+        text = json.dumps(value, indent=2)
+        read = {"spans": 0, "literals": 0}
+
+        def spans() -> Iterator[tuple[int, int]]:
+            for span in e2e.secret_spans(text, [known]):
+                read["spans"] += 1
+                yield span
+
+        def literals() -> Iterator[re.Match[str]]:
+            for literal in e2e.JSON_LITERAL_RE.finditer(text):
+                read["literals"] += 1
+                yield literal
+
+        assert len(list(e2e.overlapped_literals(literals(), spans()))) == count
+        assert read == {"spans": count, "literals": count}
 
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""

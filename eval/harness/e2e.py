@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import heapq
 import json
 import os
 import re
@@ -1245,6 +1246,9 @@ def dumps_redacted(
     harness's own, which stay as they are, so a secret equal to one of them cannot change the report or the summary).
     What is still spelled is then made only of those strings, numbers, and JSON punctuation.
 
+    The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
+    round takes time in proportion to the text and the occurrences, however many of them there are.
+
     Args:
         value: The redacted value to write.
         secrets: The values to redact.
@@ -1257,16 +1261,9 @@ def dumps_redacted(
     # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order.
     replaceable = [not kept(path, is_key) for path, is_key in _string_positions(value)]
     while True:
-        spans = [(start, start + len(secret)) for secret in secrets for start in _occurrences(text, secret)]
-        if not spans:
-            return text
-        hit = [
-            literal
-            for literal, may in zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)
-            if may
-            and literal.group() != REDACTED_LITERAL
-            and any(start < literal.end() and literal.start() < end for start, end in spans)
-        ]
+        literals = zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)
+        candidates = (literal for literal, may in literals if may and literal.group() != REDACTED_LITERAL)
+        hit = list(overlapped_literals(candidates, secret_spans(text, secrets)))
         if not hit:
             return text
         pieces: list[str] = []
@@ -1296,15 +1293,45 @@ def _string_positions(
             yield from _string_positions(item, (*path, key))
 
 
-def _occurrences(text: str, secret: str) -> Iterator[int]:
-    """Yield where each occurrence of ``secret`` in ``text`` starts, overlapping ones included.
+def overlapped_literals(literals: Iterable[re.Match[str]], spans: Iterable[tuple[int, int]]) -> Iterator[re.Match[str]]:
+    """Yield each literal that some span overlaps, going through the literals and the spans once each, in order.
+
+    The literals are in order and apart; the spans are in order of where they start and may overlap one another. A span
+    that ends before a literal starts ends before every later literal starts too, so it is passed over for good; and
+    when the first span left starts after a literal ends, so does every later span.
 
     Yields:
-        The start of each occurrence, in order.
+        The literals that a span overlaps, in order.
+    """
+    pending = iter(spans)
+    span = next(pending, None)
+    for literal in literals:
+        while span is not None and span[1] <= literal.start():
+            span = next(pending, None)
+        if span is None:
+            return
+        if span[0] < literal.end():
+            yield literal
+
+
+def secret_spans(text: str, secrets: Sequence[str]) -> Iterator[tuple[int, int]]:
+    """Return where each occurrence of a secret in ``text`` starts and ends, in order of where it starts.
+
+    Returns:
+        The spans of every secret's occurrences, overlapping ones included, merged into one ordered stream.
+    """
+    return heapq.merge(*(_occurrences(text, secret) for secret in secrets))
+
+
+def _occurrences(text: str, secret: str) -> Iterator[tuple[int, int]]:
+    """Yield where each occurrence of ``secret`` in ``text`` starts and ends, overlapping ones included.
+
+    Yields:
+        The start and end of each occurrence, in order.
     """
     start = text.find(secret)
     while start != -1:
-        yield start
+        yield start, start + len(secret)
         start = text.find(secret, start + 1)
 
 
