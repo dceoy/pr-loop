@@ -11,7 +11,7 @@ import sys
 import tracemalloc
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NoReturn, SupportsIndex, cast
+from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
 from urllib.parse import quote, unquote
 
 import e2e
@@ -26,9 +26,16 @@ from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry
 if TYPE_CHECKING:
     import re
     from collections.abc import Callable, Iterator, Sequence
+    from typing import Protocol
 
     from result import JsonObject, JsonValue
     from scenario import FixtureState
+
+    class PiecedText(Protocol):
+        """The pieces that the text stored from a transcript is put together from, the last one last."""
+
+        pieces: list[str]
+
 
 pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox", "agent_without_sandbox")
 SCENARIO_IDS = [s["id"] for s in load_all()]
@@ -37,21 +44,6 @@ SCENARIO_IDS = [s["id"] for s in load_all()]
 def agent_output(payload: JsonObject) -> str:
     """Return agent stdout that ends with a pr-loop-result block."""
     return f"done\n```json pr-loop-result\n{json.dumps(payload)}\n```\n"
-
-
-# Only a ``str`` is searched by ``re`` as a transcript is, so the slices made of one are counted by a subclass of it.
-class CountedText(str):  # ruff: ignore[subclass-builtin]
-    """A string that counts the slices of it that copy more than 100 characters; each slice is one as well."""
-
-    __slots__ = ()
-    long_copies: ClassVar[int] = 0
-
-    def __getitem__(self, key: SupportsIndex | slice) -> CountedText:
-        """Return the character or slice as a ``CountedText``, counting it when it is longer than 100 characters."""
-        piece = CountedText(super().__getitem__(key))
-        if len(piece) > 100:
-            CountedText.long_copies += 1
-        return piece
 
 
 def run_args(tmp_path: Path, **overrides: object) -> argparse.Namespace:
@@ -1483,18 +1475,33 @@ class TestProxyAndJsonRedaction:
         stored = e2e.redact_transcript("x" * 10_001, ["x\n[pr-loop"], limit=10_000)
         assert stored == e2e.TRANSCRIPT_CUT.format(limit=10_000)
 
-    def test_a_long_piece_cut_back_one_character_at_a_time_is_copied_once(self) -> None:
+    def test_a_long_piece_cut_back_one_character_at_a_time_is_copied_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         r"""Cutting back a long piece a character at a time does not copy what is left of it each time.
 
         An opening fence line may end with spaces, so a long one is cut at the limit, and each space left before the cut
-        note spells `` \n[pr-loop`` with it. Of the long piece, only the fence line read from the transcript and the
-        part of it that fits are copied (``CountedText``); cut back to the info string, it was copied 1,901 times.
+        note spells `` \n[pr-loop`` with it. Each look at the end of the text while it is cut back (``tail`` with an
+        ``end``) finds the same long piece as its last one, so it is not sliced again on the way; it was sliced at
+        each of the 1,978 characters cut back.
         """
-        CountedText.long_copies = 0
-        text = CountedText("```json pr-loop-result" + " " * 2_000 + "\n{}\n```\n")
+        last_pieces: list[str] = []
+        capped_text = vars(e2e)["_CappedText"]
+        tail = capped_text.tail
+
+        def recording_tail(self: PiecedText, size: int, end: int | None = None) -> str:
+            if end is not None:
+                last_pieces.append(self.pieces[-1])
+            return cast("str", tail(self, size, end))
+
+        monkeypatch.setattr(capped_text, "tail", recording_tail)
+        text = "```json pr-loop-result" + " " * 2_000 + "\n{}\n```\n"
         stored = e2e.redact_transcript(text, [" \n[pr-loop"], limit=2_000)
         assert stored == "```json pr-loop-result" + e2e.TRANSCRIPT_CUT.format(limit=2_000)
-        assert CountedText.long_copies == 2
+        long_piece = last_pieces[0]
+        assert len(long_piece) == 2_000
+        assert len(last_pieces) > 1_978
+        assert all(piece is long_piece for piece in last_pieces)
 
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
