@@ -1302,27 +1302,41 @@ class _CappedText:
         read ``prefix42X``). Each such secret is left out by cutting the text back to where the earliest one starts,
         until none is spelled across that edge; the note is kept, and it still gives the limit. Where that is inside a
         piece kept whole (``add_whole``: a Result body with its line end and closing fence), the whole piece is left
-        out, so no part of a body is stored without the rest.
+        out, so no part of a body is stored without the rest. Only where the last piece now ends is updated while the
+        text is cut back, and the piece is sliced there once, so cutting back one character at a time does not copy
+        the text each time.
         """
         note = TRANSCRIPT_CUT.format(limit=self.limit)
         reach = max((len(secret) for secret in self.secrets), default=1) - 1
-        while taken := max((_straddle(self.tail(reach), note, secret) for secret in self.secrets), default=0):
-            while taken > len(self.pieces[-1]) or (taken > 0 and len(self.pieces) - 1 in self.whole):
-                taken -= len(self.pieces.pop())
-            self.pieces[-1] = self.pieces[-1][: len(self.pieces[-1]) - max(taken, 0)]
+        end = len(self.pieces[-1])  # the text is the pieces before the last one and the first ``end`` of the last
+        while taken := max((_straddle(self.tail(reach, end), note, secret) for secret in self.secrets), default=0):
+            while taken > end or (taken > 0 and len(self.pieces) - 1 in self.whole):
+                taken -= end
+                self.pieces.pop()
+                end = len(self.pieces[-1])
+            end -= max(taken, 0)
+        self.pieces[-1] = self.pieces[-1][:end]
         self.pieces.append(note)
 
     def room(self) -> int:
         """Return how many more characters fit before the limit."""
         return self.limit - self.size
 
-    def tail(self, size: int) -> str:
-        """Return the last ``size`` characters put together so far, or all of them when there are fewer."""
+    def tail(self, size: int, end: int | None = None) -> str:
+        """Return the last ``size`` characters put together so far, or all of them when there are fewer.
+
+        With ``end``, the last piece counts only up to its first ``end`` characters, and only the part of it that is
+        returned is sliced from it.
+        """
         pieces: list[str] = []
         count = 0
-        for piece in reversed(self.pieces):
+        last = len(self.pieces) - 1
+        for index in range(last, -1, -1):
             if count >= size:
                 break
+            piece = self.pieces[index]
+            if index == last and end is not None:
+                piece = piece[max(0, end - size) : end]
             pieces.append(piece)
             count += len(piece)
         return _tail("".join(reversed(pieces)), size)

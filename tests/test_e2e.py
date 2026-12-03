@@ -11,7 +11,7 @@ import sys
 import tracemalloc
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
+from typing import TYPE_CHECKING, ClassVar, NoReturn, SupportsIndex, cast
 from urllib.parse import quote, unquote
 
 import e2e
@@ -37,6 +37,21 @@ SCENARIO_IDS = [s["id"] for s in load_all()]
 def agent_output(payload: JsonObject) -> str:
     """Return agent stdout that ends with a pr-loop-result block."""
     return f"done\n```json pr-loop-result\n{json.dumps(payload)}\n```\n"
+
+
+# Only a ``str`` is searched by ``re`` as a transcript is, so the slices made of one are counted by a subclass of it.
+class CountedText(str):  # ruff: ignore[subclass-builtin]
+    """A string that counts the slices of it that copy more than 100 characters; each slice is one as well."""
+
+    __slots__ = ()
+    long_copies: ClassVar[int] = 0
+
+    def __getitem__(self, key: SupportsIndex | slice) -> CountedText:
+        """Return the character or slice as a ``CountedText``, counting it when it is longer than 100 characters."""
+        piece = CountedText(super().__getitem__(key))
+        if len(piece) > 100:
+            CountedText.long_copies += 1
+        return piece
 
 
 def run_args(tmp_path: Path, **overrides: object) -> argparse.Namespace:
@@ -1448,6 +1463,24 @@ class TestProxyAndJsonRedaction:
         assert stored == opening + e2e.TRANSCRIPT_CUT.format(limit=35)
         assert known not in stored
         assert '{"a' not in stored
+
+    def test_the_text_is_cut_back_one_character_at_a_time_down_to_the_note(self) -> None:
+        """Each character cut back leaves another that spells the secret with the cut note, until none is left."""
+        stored = e2e.redact_transcript("x" * 10_001, ["x\n[pr-loop"], limit=10_000)
+        assert stored == e2e.TRANSCRIPT_CUT.format(limit=10_000)
+
+    def test_a_long_piece_cut_back_one_character_at_a_time_is_copied_once(self) -> None:
+        r"""Cutting back a long piece a character at a time does not copy what is left of it each time.
+
+        An opening fence line may end with spaces, so a long one is cut at the limit, and each space left before the cut
+        note spells `` \n[pr-loop`` with it. Of the long piece, only the fence line read from the transcript and the
+        part of it that fits are copied (``CountedText``); cut back to the info string, it was copied 1,901 times.
+        """
+        CountedText.long_copies = 0
+        text = CountedText("```json pr-loop-result" + " " * 2_000 + "\n{}\n```\n")
+        stored = e2e.redact_transcript(text, [" \n[pr-loop"], limit=2_000)
+        assert stored == "```json pr-loop-result" + e2e.TRANSCRIPT_CUT.format(limit=2_000)
+        assert CountedText.long_copies == 2
 
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
