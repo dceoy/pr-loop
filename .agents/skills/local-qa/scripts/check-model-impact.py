@@ -1535,7 +1535,37 @@ def closer_kind(closer: list) -> tuple[str, bool, int]:
     return (closer[1], closer[4], closer[3] if closer[1] == "~" else closer[2] % 3)
 
 
-def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- the CommonMark delimiter-stack algorithm
+def delimiter_stack(text: str, start: int, end: int, runs: list[tuple[int, str, int]]) -> list[list]:
+    """Build the delimiter stack of a link label from its emphasis runs.
+
+    Args:
+        text: The paragraph text.
+        start: The offset where the label starts.
+        end: The offset where the label ends.
+        runs: The "*", "_" and "~" runs of the label as (offset, mark, width).
+
+    Returns:
+        One [offset, mark, original width, marks left, can open, can close]
+        entry per run.
+    """
+    # [offset, mark, original width, marks left, can open, can close]
+    stack: list[list] = []
+    for offset, mark, width in runs:
+        before, after = flank_neighbours(text, start, end, offset, width, mark)
+        white_before, white_after = is_flanking_space(before), is_flanking_space(after)
+        punct_before, punct_after = is_unicode_punctuation(before), is_unicode_punctuation(after)
+        left = not white_after and (not punct_after or white_before or punct_before)
+        right = not white_before and (not punct_before or white_after or punct_after)
+        if mark == "_":
+            can_open = left and (not right or punct_before)
+            can_close = right and (not left or punct_after)
+        else:
+            can_open, can_close = left, right
+        stack.append([offset, mark, width, width, can_open, can_close])
+    return stack
+
+
+def emphasis_hidden(  # ruff: ignore[complex-structure] -- the CommonMark delimiter-stack algorithm
     text: str, start: int, end: int, runs: list[tuple[int, str, int]], hide: set[int]
 ) -> set[int]:
     """Find the emphasis marks of a link label that GFM does not display.
@@ -1555,44 +1585,57 @@ def emphasis_hidden(  # ruff: ignore[complex-structure, too-many-branches] -- th
         The offsets of the emphasis marks that are not displayed.
     """
     marks: set[int] = set()
-    # [offset, mark, original width, marks left, can open, can close]
-    stack: list[list] = []
-    for offset, mark, width in runs:
-        before, after = flank_neighbours(text, start, end, offset, width, mark)
-        white_before, white_after = is_flanking_space(before), is_flanking_space(after)
-        punct_before, punct_after = is_unicode_punctuation(before), is_unicode_punctuation(after)
-        left = not white_after and (not punct_after or white_before or punct_before)
-        right = not white_before and (not punct_before or white_after or punct_after)
-        if mark == "_":
-            can_open = left and (not right or punct_before)
-            can_close = right and (not left or punct_after)
-        else:
-            can_open, can_close = left, right
-        stack.append([offset, mark, width, width, can_open, can_close])
+    stack = delimiter_stack(text, start, end, runs)
     # As in CommonMark, a search that finds no opener for a kind of closer
     # sets the floor for the later closers of that kind, so no run of the
-    # stack is scanned twice for the same kind of closer.
+    # stack is scanned twice for the same kind of closer. The entries that
+    # still have marks are kept in a linked list (previous and next index),
+    # so a search skips the used up and the matched-over entries instead of
+    # scanning them again.
+    count = len(stack)
+    previous = list(range(-1, count - 1))
+    following = list(range(1, count + 1))
+
+    def unlink(index: int) -> None:
+        if previous[index] >= 0:
+            following[previous[index]] = following[index]
+        if following[index] < count:
+            previous[following[index]] = previous[index]
+
     floors: dict[tuple[str, bool, int], int] = {}
     for closer_index, closer in enumerate(stack):
         if not closer[5] or closer[0] in hide:
             continue
         while closer[3] > 0:
-            for opener_index in range(closer_index - 1, floors.get(closer_kind(closer), 0) - 1, -1):
+            opener_index = previous[closer_index]
+            floor = floors.get(closer_kind(closer), 0)
+            while opener_index >= floor:
                 opener = stack[opener_index]
-                if opener[1] != closer[1] or opener[3] == 0 or not opener[4]:
+                if opener[1] != closer[1] or not opener[4]:
+                    opener_index = previous[opener_index]
                     continue
                 if closer[1] == "~":
                     if opener[3] != closer[3] or closer[3] > STRONG_WIDTH:
+                        opener_index = previous[opener_index]
                         continue
                 elif (opener[5] or closer[4]) and (opener[2] + closer[2]) % 3 == 0 and (opener[2] % 3 or closer[2] % 3):
+                    opener_index = previous[opener_index]
                     continue
                 use = min(opener[3], closer[3], STRONG_WIDTH)
                 marks.update(range(opener[0] + opener[3] - use, opener[0] + opener[3]))
                 marks.update(range(closer[0] + closer[2] - closer[3], closer[0] + closer[2] - closer[3] + use))
                 opener[3] -= use
                 closer[3] -= use
-                for between in stack[opener_index + 1 : closer_index]:
-                    between[3] = 0
+                between = previous[closer_index]
+                while between > opener_index:
+                    stack[between][3] = 0
+                    between = previous[between]
+                following[opener_index] = closer_index
+                previous[closer_index] = opener_index
+                if opener[3] == 0:
+                    unlink(opener_index)
+                if closer[3] == 0:
+                    unlink(closer_index)
                 break
             else:
                 floors[closer_kind(closer)] = closer_index
