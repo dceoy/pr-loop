@@ -905,8 +905,8 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
     passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
     becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
     ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it), cut back
-    further before any secret that its last characters would spell with the note's line end (``_CappedText.cut``). A
-    block that
+    further before any secret that its last characters would spell with the note's line end (``_CappedText.cut``), and
+    before the whole of a stored body where that would cut into it. A block that
     decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
     and one whose rewritten text spells a secret across its tokens, or across its edges with the text stored around it
     (``_spelled_across``: the text before it, its fence lines, and the prose after it up to the next block's opening
@@ -977,7 +977,9 @@ def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_
                 else None
             )
         # The body, its line end, and the closing fence are one piece, left out whole if the text is cut back into it.
-        if not stored.add(masked, opening, None if written is None else written + "\n", closing):
+        if not stored.add(masked, opening) or not stored.add_whole(
+            None if written is None else written + "\n" + closing
+        ):
             return stored.text()
         current = following
     stored.add(_masked_edges(stored.tail(reach), prose, "", secrets))
@@ -1261,6 +1263,8 @@ class _CappedText:
         self.secrets = secrets
         self.pieces: list[str] = []
         self.size = 0
+        # The indices of the pieces that are kept whole or left out whole (``add_whole``).
+        self.whole: set[int] = set()
 
     def add(self, *pieces: str | None) -> bool:
         """Append pieces in order; ``None`` stands for one that is already known to pass the limit.
@@ -1277,20 +1281,35 @@ class _CappedText:
             self.size += len(piece)
         return True
 
+    def add_whole(self, piece: str | None) -> bool:
+        """Append a piece (``add``) that the caller knows to fit, and that is left out whole if the text is cut into it.
+
+        A Result body, its line end, and its closing fence are such a piece: it is stored whole or not at all, and a
+        cut (``cut``) that would end inside it ends before it instead.
+
+        Returns:
+            Whether the piece fits; ``None`` stands for one that does not, and the cut note then ends the text.
+        """
+        if piece is not None:
+            self.whole.add(len(self.pieces))
+        return self.add(piece)
+
     def cut(self) -> None:
         """End the text with ``TRANSCRIPT_CUT``, first cutting it back before any secret it would spell with the note.
 
         The text is cut at the limit, not where its own words end, so its last characters and the note's first ones
         (its line end) can spell a secret that the text as read did not (``prefix42`` and a line end, where the text
         read ``prefix42X``). Each such secret is left out by cutting the text back to where the earliest one starts,
-        until none is spelled across that edge; the note is kept, and it still gives the limit.
+        until none is spelled across that edge; the note is kept, and it still gives the limit. Where that is inside a
+        piece kept whole (``add_whole``: a Result body with its line end and closing fence), the whole piece is left
+        out, so no part of a body is stored without the rest.
         """
         note = TRANSCRIPT_CUT.format(limit=self.limit)
         reach = max((len(secret) for secret in self.secrets), default=1) - 1
         while taken := max((_straddle(self.tail(reach), note, secret) for secret in self.secrets), default=0):
-            while taken > len(self.pieces[-1]):
+            while taken > len(self.pieces[-1]) or (taken > 0 and len(self.pieces) - 1 in self.whole):
                 taken -= len(self.pieces.pop())
-            self.pieces[-1] = self.pieces[-1][: len(self.pieces[-1]) - taken]
+            self.pieces[-1] = self.pieces[-1][: len(self.pieces[-1]) - max(taken, 0)]
         self.pieces.append(note)
 
     def room(self) -> int:

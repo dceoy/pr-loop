@@ -1435,6 +1435,20 @@ class TestProxyAndJsonRedaction:
         lines = stored.splitlines()
         assert lines.index("```") == lines.index("```json pr-loop-result") + 2
 
+    def test_the_text_cut_back_into_a_result_leaves_the_whole_body_out(self) -> None:
+        """A cut that a secret spelled with the cut note moves back into a stored body leaves out all of the body.
+
+        The body, its line end, the closing fence, and the line end after it fit in 35 characters; the secret runs from
+        the end of the body to the cut note's first characters. Cut back only to where it starts, the stored text would
+        keep ``{"a`` after the opening fence and lose the closing fence.
+        """
+        opening = "```json pr-loop-result\n"
+        known = '":1}\n```\n\n['
+        stored = e2e.redact_transcript(opening + '{"a":1}\n```\nXYZ', [known], limit=35)
+        assert stored == opening + e2e.TRANSCRIPT_CUT.format(limit=35)
+        assert known not in stored
+        assert '{"a' not in stored
+
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
