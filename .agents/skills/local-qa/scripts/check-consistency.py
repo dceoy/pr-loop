@@ -6,13 +6,16 @@ workflow restate the same loop bounds, result statuses, enumerations, and
 review markers. Nothing else keeps those copies in sync, so a one-sided edit
 silently desynchronizes the spec. This script pins the canonical values and
 fails when any copy disagrees, when a required copy disappears, or when an
-unregistered snake_case term appears.
+unregistered snake_case term appears. It also checks that the TLA+ model's
+bounds (spec/PrLoop.cfg) and terminal states (spec/PrLoop.tla) match the prose.
 
 To change a canonical value, update every copy and the table below in the same
 commit. To permit a legitimate one-off mention, add a narrow entry to
 CONSTANT_ALLOWLIST or EXTERNAL_TERMS instead of loosening a pattern.
 
-Exit status: 0 when consistent, 1 when any check fails.
+--self-test runs the built-in regression fixtures for the Terminal parser.
+
+Exit status: 0 when consistent, 1 when any check fails, 2 on usage errors.
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ TRIAGE_CI_EVIDENCE = "skills/pr-feedback-triage/references/ci-evidence.md"
 TRIAGE_CI_REMEDIATION = "skills/pr-feedback-triage/references/ci-remediation.md"
 PR_LOOP = "skills/pr-loop/SKILL.md"
 REVIEW_WORKFLOW = ".github/workflows/claude-code-review.yml"
+SPEC_CFG = "spec/PrLoop.cfg"
+SPEC_TLA = "spec/PrLoop.tla"
 
 SKILLS = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
 
@@ -120,6 +125,34 @@ CONSTANTS = (
 # mentions of the same phrase with a different number.
 CONSTANT_ALLOWLIST: set[tuple[str, str, str]] = set()
 
+# TLA+ model constants in SPEC_CFG, mapped to the CONSTANTS entry whose
+# canonical prose value they must equal. MaxEnvEvents is deliberately absent:
+# it is a TLC exploration budget for environment events, not a prose bound.
+MODEL_CONSTANTS = {
+    "MaxRounds": "pr-loop review rounds per PR",
+    "MaxRestarts": "pr-feedback-triage state-change restarts per PR",
+    "MaxPasses": "pr-loop multi-PR graph passes",
+}
+MODEL_ONLY_CONSTANTS = {"MaxEnvEvents"}
+CFG_CONSTANT_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:\\\*.*)?$", re.MULTILINE)
+# The whole right-hand side of the Terminal definition: everything up to the
+# next definition, a module separator, or a section keyword at column 0.
+# Blank lines do not end a TLA+ definition, so they stay in the match, as
+# does a continuation line at column 0 (say "\cup {...}"). It is matched
+# against the module with its comments already blanked out (see
+# blank_tla_comments), so text inside a comment never starts or ends it.
+TLA_TERMINAL_RE = re.compile(
+    r"^Terminal[ \t]*==(.*?)"
+    r"(?=\n(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?[ \t]*==|-{4,}|={4,}"
+    r"|(?:CONSTANTS?|VARIABLES?|ASSUME|THEOREM|LOCAL|INSTANCE)\b)|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+# The right-hand side must be exactly one set literal of
+# plain strings. Any other expression, such as a union, a defined name, or a
+# non-string element, cannot be interpreted and fails.
+TLA_SET_LITERAL_RE = re.compile(r'\s*\{\s*((?:"[^"\\\n]*"\s*,\s*)*"[^"\\\n]*")?\s*\}\s*')
+TLA_STRING_RE = re.compile(r'"([^"\\\n]*)"')
+
 # Canonical terminal statuses returned by each skill.
 STATUSES = {
     "issue-to-pr": ("complete", "stopped", "unsupported", "blocked"),
@@ -174,6 +207,153 @@ SKILL_NAME_RE = re.compile(r"`(" + "|".join(SKILLS) + r")`")
 SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
 CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 TEXT_FENCE_RE = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def blank_tla_comments(tla: str) -> str:
+    r"""Replace every TLA+ comment with spaces, keeping newlines and offsets.
+
+    A lexical pass: block comments "(* ... *)" nest, "\*" comments run to
+    the end of the line, and comment delimiters inside a string literal are
+    string content. An unterminated block comment blanks the rest.
+
+    Args:
+        tla: The TLA+ source text.
+
+    Returns:
+        The source with every comment replaced by spaces.
+    """
+    out = list(tla)
+    i, n, depth = 0, len(tla), 0
+    while i < n:
+        pair = tla[i : i + 2]
+        if depth:
+            if pair == "(*":
+                depth += 1
+                out[i] = out[i + 1] = " "
+                i += 2
+            elif pair == "*)":
+                depth -= 1
+                out[i] = out[i + 1] = " "
+                i += 2
+            else:
+                if tla[i] != "\n":
+                    out[i] = " "
+                i += 1
+        elif pair == "(*":
+            depth = 1
+            out[i] = out[i + 1] = " "
+            i += 2
+        elif pair == "\\*":
+            end = tla.find("\n", i)
+            end = n if end == -1 else end
+            out[i:end] = " " * (end - i)
+            i = end
+        elif tla[i] == '"':
+            i += 1
+            while i < n and tla[i] not in '"\n':
+                i += 2 if tla[i] == "\\" else 1
+            i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def terminal_error(tla: str, canonical: tuple[str, ...]) -> tuple[int, str | None]:
+    """Return (line, error) for the Terminal definition in a TLA+ module.
+
+    Comments are removed lexically before the definition is located, so a
+    commented-out Terminal or definition never counts. The error is None
+    when there is exactly one definition and its whole right-hand side is
+    one set literal of exactly the canonical strings.
+    """
+    code = blank_tla_comments(tla)
+    matches = list(TLA_TERMINAL_RE.finditer(code))
+    if not matches:
+        return 0, "missing the 'Terminal == {...}' definition"
+    match = matches[0]
+    line = Checker.line_of(code, match.start())
+    if len(matches) > 1:
+        lines = ", ".join(str(Checker.line_of(code, m.start())) for m in matches)
+        return line, f"found {len(matches)} 'Terminal ==' definitions (lines {lines}); keep exactly one"
+    literal = TLA_SET_LITERAL_RE.fullmatch(match.group(1))
+    if not literal:
+        return line, (
+            f"cannot interpret 'Terminal == {' '.join(match.group(1).split())}'; "
+            'it must be a single set literal of strings such as {"success", "stopped"}'
+        )
+    terminal = TLA_STRING_RE.findall(literal.group(1) or "")
+    if set(terminal) != set(canonical) or len(terminal) != len(canonical):
+        return line, f"Terminal states {terminal} differ from pr-loop Result statuses {list(canonical)}"
+    return line, None
+
+
+# Regression fixtures for terminal_error: (name, module text, expect a pass).
+TERMINAL_OK = 'Terminal == {"success", "stopped", "unsupported"}'
+TERMINAL_FIXTURES: tuple[tuple[str, str, bool], ...] = (
+    ("canonical literal", f"{TERMINAL_OK}\nActive == {{}}\n", True),
+    ("canonical literal at end of module", f"{TERMINAL_OK}\n====\n", True),
+    ("blank line before the next definition", f"{TERMINAL_OK}\n\nActive == {{}}\n", True),
+    (
+        "comment after a blank line",
+        f"{TERMINAL_OK}\n\n(* terminal statuses *)\n\\* note\nActive == {{}}\n",
+        True,
+    ),
+    ("multi-line literal", 'Terminal ==\n    {"success",\n\n     "stopped", "unsupported"}\nX == 1\n', True),
+    ("union on the next line", f'{TERMINAL_OK}\n    \\cup {{"blocked"}}\nX == 1\n', False),
+    ("union at column 0", f'{TERMINAL_OK}\n\\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after a blank line", f'{TERMINAL_OK}\n\n    \\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after two blank lines", f'{TERMINAL_OK}\n\n\n\\cup {{"blocked"}}\nX == 1\n', False),
+    ("union after a blank line at end of module", f'{TERMINAL_OK}\n\n    \\cup {{"blocked"}}\n', False),
+    ("missing status", 'Terminal == {"success", "stopped"}\nX == 1\n', False),
+    ("duplicate status", 'Terminal == {"success", "stopped", "stopped", "unsupported"}\nX == 1\n', False),
+    ("defined name", "Terminal == Statuses\nX == 1\n", False),
+    ("missing definition", "Active == {}\n", False),
+    # Comments are removed before the definition is located.
+    (
+        "commented-out old definitions before a wrong one",
+        f'(*\n{TERMINAL_OK}\nActive == {{}}\n*)\nTerminal == {{"blocked"}}\nX == 1\n',
+        False,
+    ),
+    (
+        "column-0 definition inside a comment after the literal",
+        f"{TERMINAL_OK}\n(* note:\nActive == {{}}\nis defined below *)\nActive == {{}}\n",
+        True,
+    ),
+    (
+        "column-0 union after a comment containing a definition",
+        f'{TERMINAL_OK}\n(*\nActive == {{}}\n*)\n\\cup {{"blocked"}}\nX == 1\n',
+        False,
+    ),
+    (
+        "nested block comment",
+        f'(* outer (* inner *)\nTerminal == {{"blocked"}}\n*)\n{TERMINAL_OK}\nX == 1\n',
+        True,
+    ),
+    ("only a commented-out definition", f"(* {TERMINAL_OK} *)\nX == 1\n", False),
+    ("only a line-commented definition", f"\\* {TERMINAL_OK}\nX == 1\n", False),
+    ("comment opener inside a string", f'Note == "(* \\" \\\\*"\n{TERMINAL_OK}\nX == 1\n', True),
+    ("comment banner before the literal", f"(*****)\n(* x *)\n{TERMINAL_OK}\nX == 1\n", True),
+    ("two definitions", f"{TERMINAL_OK}\nX == 1\n{TERMINAL_OK}\n", False),
+)
+
+
+def self_test() -> int:
+    """Run the terminal-literal fixtures.
+
+    Returns:
+        The exit status: 0 when every fixture behaves as expected.
+    """
+    failures = []
+    for name, tla, ok in TERMINAL_FIXTURES:
+        _, error = terminal_error(tla, STATUSES["pr-loop"])
+        if (error is None) != ok:
+            failures.append(f"{name}: {'passed' if error is None else error}, expected {'pass' if ok else 'fail'}")
+    for failure in failures:
+        sys.stderr.write(f"consistency self-test: FAIL {failure}\n")
+    if failures:
+        return 1
+    sys.stdout.write(f"consistency self-test: OK ({len(TERMINAL_FIXTURES)} cases)\n")
+    return 0
 
 
 class Checker:
@@ -430,6 +610,45 @@ class Checker:
                 elif section != canonical:
                     self.fail(path, 0, f"Signature section differs from {canonical_path}")
 
+    # TLA+ model -----------------------------------------------------------
+
+    def check_model(self) -> None:
+        """Check the TLA+ model's config constants against the docs."""
+        cfg = self.text(SPEC_CFG)
+        section = re.search(r"^CONSTANTS\b(.*?)(?=^[A-Z]+\b|\Z)", cfg, re.MULTILINE | re.DOTALL)
+        found = {
+            m.group(1): (int(m.group(2)), self.line_of(cfg, section.start(1) + m.start()))
+            for m in CFG_CONSTANT_RE.finditer(section.group(1) if section else "")
+        }
+        prose = {const.name: const.value for const in CONSTANTS}
+        for name, prose_name in MODEL_CONSTANTS.items():
+            if name not in found:
+                self.fail(SPEC_CFG, 0, f"missing model constant {name} (prose: {prose_name})")
+                continue
+            value, line = found[name]
+            if value != prose[prose_name]:
+                self.fail(
+                    SPEC_CFG,
+                    line,
+                    f"{name} = {value}; prose canonical value of {prose_name} is {prose[prose_name]}",
+                )
+        for name in sorted(set(found) - set(MODEL_CONSTANTS) - MODEL_ONLY_CONSTANTS):
+            self.fail(
+                SPEC_CFG,
+                found[name][1],
+                f"unmapped model constant {name}; map it to a prose bound in MODEL_CONSTANTS "
+                "or declare it model-only in MODEL_ONLY_CONSTANTS",
+            )
+
+        # The raw module: self.text() strips "**", which would turn a
+        # "(*****)" comment banner into an unterminated "(*)".
+        self.text(SPEC_TLA)  # reports a missing file
+        file = self.root / SPEC_TLA
+        tla = file.read_text(encoding="utf-8") if file.is_file() else ""
+        line, error = terminal_error(tla, STATUSES["pr-loop"])
+        if error:
+            self.fail(SPEC_TLA, line, error)
+
     def run(self) -> int:
         """Run every check and report the result.
 
@@ -442,12 +661,13 @@ class Checker:
         self.check_vocabulary()
         self.check_markers()
         self.check_signatures()
+        self.check_model()
         for error in self.errors:
             sys.stderr.write(f"consistency: {error}\n")
         if self.errors:
             sys.stderr.write(f"consistency: {len(self.errors)} problem(s) found\n")
             return 1
-        sys.stdout.write(f"consistency: OK ({len(self.docs) + 1} files checked)\n")
+        sys.stdout.write(f"consistency: OK ({len(self.docs) + 3} files checked)\n")
         return 0
 
 
@@ -457,6 +677,11 @@ def main() -> int:
     Returns:
         The exit status of the checks.
     """
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    if sys.argv[1:]:
+        sys.stderr.write("usage: check-consistency.py [--self-test]\n")
+        return 2
     # .agents/skills/local-qa/scripts/check-consistency.py sits four levels below the repository root.
     return Checker(Path(__file__).resolve().parents[4]).run()
 

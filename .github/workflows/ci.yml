@@ -11,6 +11,7 @@ on:
       - opened
       - synchronize
       - reopened
+      - edited
   workflow_dispatch:
 permissions: {}
 defaults:
@@ -38,8 +39,35 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Self-test the consistency checker
+        run: python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
       - name: Check duplicated constants and result vocabulary
-        run: python3 .agents/skills/local-qa/scripts/check-consistency.py
+        run: >
+          python3 .agents/skills/local-qa/scripts/check-consistency.py
+  model-impact-declaration:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Keep these steps identical to model-impact.yml, which runs the same
+      # check for PRs whose base is not main (stacked PRs).
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Self-test the declaration checker
+        run: python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
+      - name: Require a Model-Impact declaration for prose or model changes
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >
+          python3 .agents/skills/local-qa/scripts/check-model-impact.py
+          --base "${BASE_SHA}" --head "${HEAD_SHA}"
   e2e-harness-selftest:
     permissions:
       contents: read
@@ -71,6 +99,37 @@ jobs:
         run: |
           uv run --frozen python eval/harness/e2e.py validate
           uv run --frozen pytest -v
+  tla-model-check:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TLA_TOOLS_VERSION: v1.7.4
+      TLA_TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify the pinned TLA+ tools
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_TOOLS_VERSION}/tla2tools.jar"
+          echo "${TLA_TOOLS_SHA256}  ${RUNNER_TEMP}/tla2tools.jar" | sha256sum -c -
+      - name: Check the pr-loop protocol model with TLC
+        working-directory: spec
+        run: |
+          java -version
+          # PrLoop.cfg uses the prose bounds; PrLoopBounds.cfg uses small
+          # bounds so that every bound-exhaustion stop branch is reached.
+          for cfg in PrLoop.cfg PrLoopBounds.cfg; do
+            echo "::group::TLC ${cfg}"
+            java -XX:+UseParallelGC -cp "${RUNNER_TEMP}/tla2tools.jar" tlc2.TLC \
+              -workers auto -cleanup -metadir "${RUNNER_TEMP}/tlc-states-${cfg%.cfg}" \
+              -config "${cfg}" PrLoop.tla
+            echo "::endgroup::"
+          done
   python-lint-and-scan:
     permissions:
       contents: read
@@ -95,6 +154,8 @@ jobs:
       - e2e-harness-selftest
       - python-lint-and-scan
       - python-test
+      - tla-model-check
+      - model-impact-declaration
     permissions:
       contents: write
       pull-requests: write
