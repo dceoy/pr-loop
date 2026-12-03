@@ -97,6 +97,9 @@ TAGFILTER_RE = re.compile(
 )
 BACKTICKS_RE = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset(string.punctuation)
+# The newest Unicode version whose P-category additions the table below covers.
+# A newer `unicodedata.unidata_version` may add more, so it fails the check.
+NEWER_PUNCTUATION_UNICODE_VERSION = "16.0.0"
 # The P-category characters that GitHub does not count as punctuation in the
 # emphasis flanking rules (added to Unicode after its table), as code point ranges.
 NEWER_PUNCTUATION = (
@@ -105,16 +108,20 @@ NEWER_PUNCTUATION = (
     (0xA76, 0xA76),
     (0xC77, 0xC77),
     (0xC84, 0xC84),
-    (0x1B7D, 0x1B7E),
+    (0x1B4E, 0x1B4F),
+    (0x1B7D, 0x1B7F),
     (0x2E43, 0x2E4F),
     (0x2E52, 0x2E5D),
     (0xA8FC, 0xA8FC),
+    (0x10D6E, 0x10D6E),
     (0x10EAD, 0x10EAD),
     (0x10F55, 0x10F59),
     (0x10F86, 0x10F89),
     (0x111DB, 0x111DB),
     (0x111DD, 0x111DF),
     (0x112A9, 0x112A9),
+    (0x113D4, 0x113D5),
+    (0x113D7, 0x113D8),
     (0x1144B, 0x1144F),
     (0x1145A, 0x1145B),
     (0x1145D, 0x1145D),
@@ -129,15 +136,18 @@ NEWER_PUNCTUATION = (
     (0x11A9A, 0x11A9C),
     (0x11A9E, 0x11AA2),
     (0x11B00, 0x11B09),
+    (0x11BE1, 0x11BE1),
     (0x11C41, 0x11C45),
     (0x11C70, 0x11C71),
     (0x11EF7, 0x11EF8),
     (0x11F43, 0x11F4F),
     (0x11FFF, 0x11FFF),
     (0x12FF1, 0x12FF2),
+    (0x16D6D, 0x16D6F),
     (0x16E97, 0x16E9A),
     (0x16FE2, 0x16FE2),
     (0x1DA87, 0x1DA8B),
+    (0x1E5FF, 0x1E5FF),
     (0x1E95E, 0x1E95F),
 )
 # Container markers, matched against a line whose tabs are expanded: one
@@ -1451,6 +1461,26 @@ def is_unicode_punctuation(char: str) -> bool:
     return unicodedata.category(char)[0] == "P" and not any(low <= code <= high for low, high in NEWER_PUNCTUATION)
 
 
+def unicode_table_error() -> str | None:
+    """Tell whether this Python's Unicode data is newer than `NEWER_PUNCTUATION`.
+
+    Returns:
+        A reason when `unicodedata.unidata_version` is newer than the version
+        the table was checked against, else None.
+    """
+
+    def numbers(version: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in version.split("."))
+
+    if numbers(unicodedata.unidata_version) > numbers(NEWER_PUNCTUATION_UNICODE_VERSION):
+        return (
+            f"Python's Unicode data is {unicodedata.unidata_version}, newer than "
+            f"{NEWER_PUNCTUATION_UNICODE_VERSION}, the version NEWER_PUNCTUATION was checked against: "
+            "extend the table (compare the P characters with GitHub's rendering) and raise the version"
+        )
+    return None
+
+
 def is_flanking_space(char: str) -> bool:
     """Tell whether a character is whitespace for the emphasis flanking rules.
 
@@ -2568,6 +2598,18 @@ FIXTURES: tuple[tuple[str, str, int], ...] = (
     ("emphasis closes after U+0085, which is not whitespace", "[*Model-Impact: none -- typo\u0085*](doc)\n", 0),
     ("emphasis closes after a vertical tab, which is not whitespace", "[*Model-Impact: none -- typo\v*](doc)\n", 0),
     ("emphasis closes after newer punctuation GitHub does not know", "[*Model-Impact: none -- typo\u2e43*a](doc)\n", 0),
+    ("emphasis closes after U+1B4E, added in Unicode 16.0", "[*Model-Impact: none -- typo\u1b4e*a](doc)\n", 0),
+    (
+        "duplicate of a declaration in a label closing after U+1B4E",
+        "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo\u1b4e*a](doc)\n",
+        1,
+    ),
+    ("emphasis closes after U+10D6E, added in Unicode 16.0", "[*Model-Impact: none -- typo\U00010d6e*a](doc)\n", 0),
+    (
+        "duplicate of a declaration in a label closing after U+10D6E",
+        "Model-Impact: updated -- step ↔ action\n\n[*Model-Impact: none -- typo\U00010d6e*a](doc)\n",
+        1,
+    ),
     ("emphasis stays open after punctuation GitHub knows", "[*Model-Impact: none -- typo\u2e41*a](doc)\n", 1),
     (
         "emphasis stays open after U+166D, which GitHub counts as punctuation",
@@ -3391,6 +3433,9 @@ def self_test() -> int:  # ruff: ignore[complex-structure] -- a flat sequence of
     """
     failures: list[str] = []
     sink = io.StringIO()
+    table_error = unicode_table_error()
+    if table_error:
+        failures.append(f"unicode table: {table_error}")
 
     def expect(name: str, changed: list[str], body: str, expected: int) -> None:
         got = check(changed, body, out=sink, err=sink)
@@ -3468,6 +3513,10 @@ def main() -> int:
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
 
+    table_error = unicode_table_error()
+    if table_error:
+        sys.stderr.write(f"model-impact: {table_error}\n")
+        return 1
     if args.self_test:
         return self_test()
     if args.changed_files:
