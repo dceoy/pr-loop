@@ -8,6 +8,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import e2e
 from scenario import run_bounded as real_run_bounded
@@ -37,6 +38,11 @@ def completed(
 ) -> subprocess.CompletedProcess[str]:
     """Build a finished process result."""
     return subprocess.CompletedProcess(list(cmd), returncode, stdout, stderr)
+
+
+def served_path(path: str) -> str:
+    """Return a request path as GitHub resolves it: without a ``#`` fragment, then percent-decoded."""
+    return unquote(urlsplit(path).path)
 
 
 def pr_refs(prompt: str) -> list[str]:
@@ -80,6 +86,7 @@ class FakeGh:
         self.checks_by_sha: dict[str, list[JsonObject]] = {}
         self.behind_by = 0
         self.fail_method = ""
+        self.fail_message = "boom\n"  # gh's error for a request that ``fail_path`` fails
         self.statuses_by_sha: dict[str, list[JsonObject]] = {}
         self.merge_parents: dict[str, list[str]] = {}
         self.merge_refs: dict[int, str] = {}
@@ -87,12 +94,18 @@ class FakeGh:
         self.pull_later: dict[int, JsonObject] = {}
         # What each read of a PR reports as ``mergeable``, in order; the last value stays. Opened PRs default to true.
         self.mergeable_reads: dict[int, list[bool | None]] = {}
+        # Called with the PR number and the count of its reads so far, before a read of an opened PR is answered.
+        self.on_pull_read: Callable[[int, int], None] | None = None
         self.repo_names: dict[str, str] = {}
         self.missing_repos: set[str] = set()
         self.empty_repos: set[str] = set()
         self.headless_repos: set[str] = set()
+        self.default_branch = "main"  # of every repository that is not headless
         self.moving_pulls: set[int] = set()
         self.workflows: dict[int, str] = {}  # workflow file path of the Actions run behind each check suite ID
+        # What a failed ``gh api`` names in its error, as sent: ``url`` the URL it requested, ``ref`` only the last
+        # component of the path (as GitHub names a ref that does not exist), ``""`` neither.
+        self.failed_echo = ""
 
     def __call__(
         self,
@@ -108,7 +121,14 @@ class FakeGh:
         """Serve a command from memory, or run it for real when it is local."""
         self.commands.append(list(cmd))
         if cmd[0] == "gh":
-            return self._gh(list(cmd), env or {}, input_text)
+            proc = self._gh(list(cmd), env or {}, input_text)
+            echoes = {
+                "url": f"gh: Not Found (HTTP 404) https://api.github.com{cmd[4]}\n",
+                "ref": f"gh: Reference {cmd[4].rsplit('/', 1)[1]} does not exist\n",
+            }
+            if self.failed_echo and proc.returncode:
+                return completed(cmd, 1, "", echoes[self.failed_echo])
+            return proc
         if cmd[0] == "git" and "push" in cmd:
             self.pushes.append(list(cmd))
             self._remember_push(list(cmd), cwd)
@@ -177,7 +197,9 @@ class FakeGh:
         if method == "GET" and "/git/ref/heads/" in path and repo_of_ref in self.empty_repos:
             return completed(cmd, 1, "", "HTTP 409 Git Repository is empty\n")
         if self.fail_path and self.fail_path in path and self.fail_method in {"", method}:
-            return completed(cmd, 1, "", "boom\n")
+            return completed(cmd, 1, "", self.fail_message)
+        if method == "DELETE" and "/git/refs/" in path:
+            return self._delete_ref(cmd, path)
         body = self._route(method, path, token)
         if "--paginate" in cmd:
             body = [] if self.empty_pages else [body]
@@ -228,6 +250,8 @@ class FakeGh:
             return PULL
         head, base = self.pull_branches[number]
         self.pull_reads[number] = self.pull_reads.get(number, 0) + 1
+        if self.on_pull_read:
+            self.on_pull_read(number, self.pull_reads[number])
         later = self.pull_later.get(number, {}) if self.pull_reads[number] > 1 else {}
         reads = self.mergeable_reads.get(number, [True])
         mergeable = reads.pop(0) if len(reads) > 1 else reads[0]
@@ -272,11 +296,19 @@ class FakeGh:
         full_name = self.repo_names.get(path.removeprefix("/repos/").lower(), path.removeprefix("/repos/"))
         repository: JsonObject = {"id": zlib.crc32(full_name.lower().encode()), "full_name": full_name}
         if full_name.lower() not in self.headless_repos:
-            repository["default_branch"] = "main"
+            repository["default_branch"] = self.default_branch
         return repository
 
     def _branch_ref(self, path: str, _token: str) -> JsonValue:
-        return {"ref": path.split("/git/ref/", 1)[1]}
+        return {"ref": served_path(path).split("/git/ref/", 1)[1]}
+
+    def _delete_ref(self, cmd: list[str], path: str) -> subprocess.CompletedProcess[str]:
+        """Delete the one ref that GitHub resolves the path to; a ref that does not exist is an error, as on GitHub."""
+        ref = served_path(path).split("/git/", 1)[1]
+        if not any(entry["ref"] == ref for entry in self.refs):
+            return completed(cmd, 1, "", "HTTP 422 Reference does not exist\n")
+        self.refs = [entry for entry in self.refs if entry["ref"] != ref]
+        return completed(cmd)
 
     def set_merge(self, number: int, merge: str, parents: list[str], *, ref: bool = True) -> None:
         """Expose a test-merge commit on a PR with the given ordered parents and, optionally, its merge ref."""

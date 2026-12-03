@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import e2e
 import pytest
 from result import (
     ResultError,
@@ -12,6 +13,7 @@ from result import (
     check_state,
     ci_verdict,
     compare,
+    diagnostics_redacted,
     evaluate,
     index_prs,
     lookup,
@@ -187,10 +189,10 @@ class TestTargetPrs:
     @pytest.mark.parametrize(
         ("entries", "message"),
         [
-            ([pr_entry(1, pr="OTHER/REPO#1"), pr_entry(2)], r"missing target PR\(s\) \['owner/repo#1'\]"),
-            ([pr_entry(1), pr_entry(2), pr_entry(3)], r"outside the target \['owner/repo#3'\]"),
-            ([pr_entry(1), pr_entry(1), pr_entry(2)], r"lists \['owner/repo#1'\] more than once"),
-            ([pr_entry(1)], r"missing target PR\(s\) \['owner/repo#2'\]"),
+            ([pr_entry(1, pr="OTHER/REPO#1"), pr_entry(2)], r"missing target PR\(s\) \['OWNER/REPO#1'\]"),
+            ([pr_entry(1), pr_entry(2), pr_entry(3)], r"outside the target \['OWNER/REPO#3'\]"),
+            ([pr_entry(1), pr_entry(1), pr_entry(2)], r"lists \['OWNER/REPO#1'\] more than once"),
+            ([pr_entry(1)], r"missing target PR\(s\) \['OWNER/REPO#2'\]"),
             ([pr_entry(2), pr_entry(1)], "must be in graph order"),
         ],
     )
@@ -198,6 +200,59 @@ class TestTargetPrs:
         """Another repository's PR, extras, duplicates, omissions, and wrong order are each reported."""
         with pytest.raises(ResultError, match=message):
             validate_result(result_of(entries), self.TARGETS)
+
+    @pytest.mark.parametrize(
+        ("refs", "targets", "expected"),
+        [
+            (["owner/DemoSetting42#1"], ["owner/repo#1"], "prs has PR(s) outside the target ['owner/[REDACTED]#1']"),
+            (
+                ["owner/DemoSetting42#1", "OWNER/demosetting42#1"],
+                ["owner/demosetting42#1"],
+                "prs lists ['OWNER/demosetting42#1', 'owner/[REDACTED]#1'] more than once",
+            ),
+            (
+                ["owner/DemoSetting42#2", "owner/DemoSetting42#1"],
+                ["owner/demosetting42#1", "owner/demosetting42#2"],
+                "got ['owner/[REDACTED]#2', 'owner/[REDACTED]#1']",
+            ),
+        ],
+        ids=["outside", "duplicated", "order"],
+    )
+    def test_a_reported_pr_is_shown_as_written_so_a_secret_in_it_is_redacted(
+        self, refs: list[str], targets: list[str], expected: str
+    ) -> None:
+        """Case is ignored when PRs are compared, but a diagnostic redacts the ``pr`` as written, not lower-cased.
+
+        A known value (``DemoSetting42``) in a reported PR name is redacted wherever a diagnostic quotes the name; its
+        lower-cased spelling would no longer match the value, and the redaction would miss it.
+        """
+        entries = [pr_entry(i, pr=ref) for i, ref in enumerate(refs, start=1)]
+        redactor = diagnostics_redacted(lambda value: e2e.redact(value, ["DemoSetting42"]))
+        with redactor, pytest.raises(ResultError) as raised:
+            validate_result(result_of(entries), targets)
+        assert expected in str(raised.value)
+        assert "DemoSetting42" not in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("refs", "targets", "expected"),
+        [
+            (["owner/repo#1"], ["owner/DemoSetting42#1"], "prs is missing target PR(s) ['owner/[REDACTED]#1']"),
+            (
+                ["owner/demosetting42#2", "owner/demosetting42#1"],
+                ["owner/DemoSetting42#1", "owner/DemoSetting42#2"],
+                "prs must be in graph order ['owner/[REDACTED]#1', 'owner/[REDACTED]#2'], got",
+            ),
+        ],
+        ids=["missing", "order"],
+    )
+    def test_a_target_pr_is_shown_redacted(self, refs: list[str], targets: list[str], expected: str) -> None:
+        """A target PR that a diagnostic lists (missing, or in the expected order) is redacted like a reported one."""
+        entries = [pr_entry(i, pr=ref) for i, ref in enumerate(refs, start=1)]
+        redactor = diagnostics_redacted(lambda value: e2e.redact(value, ["DemoSetting42"]))
+        with redactor, pytest.raises(ResultError) as raised:
+            validate_result(result_of(entries), targets)
+        assert expected in str(raised.value)
+        assert "DemoSetting42" not in str(raised.value)
 
     def test_parse_result_applies_the_targets(self) -> None:
         """The targets reach validation through parse_result."""

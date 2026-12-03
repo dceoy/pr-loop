@@ -8,10 +8,11 @@ import os
 import shlex
 import shutil
 import sys
+import tracemalloc
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, cast
-from urllib.parse import quote
+from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
+from urllib.parse import quote, unquote
 
 import e2e
 import pytest
@@ -19,14 +20,22 @@ import result as result_module
 from result import ci_verdict, scope_verdicts
 from scenario import git, load_all, validate
 
-from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs
+from tests.fakes import BASE_SHA, HEAD_SHA, TOKENS, FakeGh, install, pr_refs, served_path
 from tests.test_harness import GRADER_VALUES, SCENARIOS, build_fixture, pr_entry, result_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    import re
+    from collections.abc import Callable, Iterator, Sequence
+    from typing import Protocol
 
-    from result import JsonObject
+    from result import JsonObject, JsonValue
     from scenario import FixtureState
+
+    class PiecedText(Protocol):
+        """The pieces that the text stored from a transcript is put together from, the last one last."""
+
+        pieces: list[str]
+
 
 pytestmark = pytest.mark.usefixtures("host_repository", "probe_without_sandbox", "agent_without_sandbox")
 SCENARIO_IDS = [s["id"] for s in load_all()]
@@ -492,7 +501,9 @@ class TestLiveGitHub:
         fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
         fake.moving_pulls.add(7)
         with pytest.raises(
-            RuntimeError, match=r"feature \(#7\) changed head, base, test-merge commit, or branch during 3 reads"
+            RuntimeError,
+            match=r"feature \(#7\) changed head, base, test-merge commit, or branch, "
+            r"or went between an undecided and a decided mergeability while its evidence was read, during 3 reads",
         ):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 7})
 
@@ -608,6 +619,19 @@ class TestTargets:
             repo.prs["feature"] = 9
         assert fake.requests == []
 
+    def test_cleanup_of_a_branch_with_a_hash_deletes_that_branch_and_not_its_prefix(self, fake: FakeGh) -> None:
+        """``release#2`` is a valid branch; its DELETE must name it, not ``release`` (``#`` would start a fragment).
+
+        ``release#2`` is listed first, so a cleanup that resolved it to ``release`` would delete ``release`` and then
+        fail on the second DELETE, leaving ``release#2`` behind.
+        """
+        fake.refs = [{"ref": "refs/heads/e2e/run/release#2"}, {"ref": "refs/heads/e2e/run/release"}]
+        with e2e.OperatorRepo("o/r", "e2e/run", TOKENS, keep=False):
+            pass
+        deleted = [served_path(path) for method, path, _, _ in fake.requests if method == "DELETE"]
+        assert deleted == ["/repos/o/r/git/refs/heads/e2e/run/release#2", "/repos/o/r/git/refs/heads/e2e/run/release"]
+        assert fake.refs == []
+
 
 class TestSecrets:
     """Known secret values never reach the stored artifacts."""
@@ -641,6 +665,16 @@ class TestSecrets:
             "[REDACTED]": 1,
             "n": [{"x-[REDACTED]": {"[REDACTED]": "[REDACTED]"}}],
         }
+
+    def test_keys_that_redacting_makes_alike_stay_apart(self) -> None:
+        """Two keys that redacting turns into one name are both kept, the later under a name no other key has.
+
+        A key spelled like the secret becomes ``[REDACTED]``, which the object already has, and two token-shaped keys
+        both become ``[REDACTED]``; every value is still there, and a key redacting leaves alone keeps its name.
+        """
+        assert e2e.redact({"DemoSet42": 1, "[REDACTED]": 2}, ["DemoSet42"]) == {"[REDACTED-2]": 1, "[REDACTED]": 2}
+        tokens = {"ghp_" + "a" * 24: 1, "ghp_" + "b" * 24: 2, "[REDACTED-2]": 3}
+        assert e2e.redact(tokens, []) == {"[REDACTED]": 1, "[REDACTED-3]": 2, "[REDACTED-2]": 3}
 
     def test_collect_secrets_includes_withheld_credentials(self) -> None:
         """Credentials of identities the run does not use are still redacted."""
@@ -880,6 +914,262 @@ class TestProxyAndJsonRedaction:
         assert f"      {mismatch}\n" in printed
         self.assert_no_spelling_of_quoted([*stored.values(), printed])
 
+    def test_a_pr_of_the_wrong_type_is_left_to_its_type_diagnostic_and_never_spelled(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A list-typed ``pr`` holding the credential is reported by its type; the target check does not quote it."""
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            (ref,) = pr_refs(prompt)
+            entry = pr_entry(1, pr=[self.QUOTED])
+            return agent_output(result_of([entry], pr=ref, reviewed_head=entry["reviewed_head"]))
+
+        fake.agent = agent
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "stale-head")
+        (failure,) = json.loads(stored["report.json"])["failures"]
+        assert failure.startswith("ResultError: ")
+        assert "prs[0].pr has type list" in failure
+        assert "outside the target" not in failure
+        assert json.loads(stored["summary.json"]) == {"stale-head": {"outcome": "error", "failures": [failure]}}
+        assert printed == f"error stale-head\n      {failure}\n"
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
+    def test_checks_without_the_awaited_conclusion_are_shown_redacted_by_name(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The fixture's wait for a failed check names each run from GitHub by its redacted fields, nothing more."""
+        fake.check_run_batches = [
+            [{"name": f"lint {self.QUOTED}", "status": "completed", "conclusion": "success", "id": 4, "suite": 9}]
+        ]
+        stored, printed = self.run_reporting(tmp_path, monkeypatch, capsys, "failed-ci")
+        (failure,) = json.loads(stored["report.json"])["failures"]
+        assert failure.startswith("RuntimeError: checks on ")
+        assert failure.endswith(
+            " completed without a failure run: [{'name': 'lint [REDACTED]', 'workflow': None, 'conclusion': 'success'}]"
+        )
+        assert json.loads(stored["summary.json"]) == {"failed-ci": {"outcome": "error", "failures": [failure]}}
+        assert printed == f"error failed-ci\n      {failure}\n"
+        self.assert_no_spelling_of_quoted([*stored.values(), printed])
+
+    def test_the_text_of_the_report_and_the_summary_never_spells_a_secret_that_json_escapes_rebuild(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""A redacted string that ``json.dumps`` writes as a secret is stored as ``"[REDACTED]"`` in both files.
+
+        The passed value is ``Demo\nSet42`` with a backslash and an ``n``. The agent's Result holds ``Demo``, a line
+        feed, and ``Set42`` in a free-text field, and gh fails the deletion of the repository with the same text, so a
+        failure message holds it too. Neither string holds the value, but each is written with the escape ``\n``; the
+        raw text of ``report.json`` and ``summary.json`` (saved without ``--save-transcripts``) does not hold it.
+        """
+        known = "Demo\\nSet42"
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("MODEL_AUTH", known)
+
+        def agent(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            return agent_output(result_of(entries, outstanding=["Demo\nSet42", "kept"]))
+
+        fake.agent = agent
+        fake.fail_path, fake.fail_method, fake.fail_message = "/repos/acme/", "DELETE", "gh: Demo\nSet42\n"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path), "--scenario"]
+        assert e2e.main([*argv, "stale-head", "--agent-env", "MODEL_AUTH"]) == 1
+        texts = [(tmp_path / name).read_text(encoding="utf-8") for name in ("stale-head/report.json", "summary.json")]
+        report, summary = (json.loads(text) for text in texts)
+        assert report["result"]["outstanding"] == ["[REDACTED]", "kept"]
+        assert "[REDACTED]" in report["failures"]
+        assert summary == {"stale-head": {"outcome": "error", "failures": report["failures"]}}
+        assert not [text for text in texts if known in text]
+
+    @pytest.mark.parametrize(
+        ("known", "expected"),
+        [
+            ('"bravo"', {"alpha": "[REDACTED]", "n": 12345678}),
+            ('alpha": "bravo', {"[REDACTED]": "[REDACTED]", "n": 12345678}),
+            ('o",\n  "n": 1234', {"alpha": "[REDACTED]", "[REDACTED]": 12345678}),
+        ],
+        ids=["quotes", "key-and-value", "value-and-number"],
+    )
+    def test_each_literal_that_a_secret_spelled_in_the_written_json_overlaps_is_redacted(
+        self, known: str, expected: JsonObject
+    ) -> None:
+        """A secret spelled by a string's quotes or across tokens redacts every string it overlaps, not the numbers."""
+        value: JsonObject = {"alpha": "bravo", "n": 12345678}
+        assert known in json.dumps(value, indent=2)
+        text = e2e.dumps_redacted(value, [known, "12345678"], lambda _path, _is_key: False)
+        assert json.loads(text) == expected
+        assert known not in text
+
+    def test_the_harness_strings_that_a_secret_spelled_in_the_written_json_overlaps_are_kept(self) -> None:
+        """A string in ``kept`` stays, even where a secret spelled with its quotes overlaps it."""
+        report: JsonObject = {"scenario": "stale-head", "outcome": "pass", "failures": []}
+        known = '"stale-head"'
+        assert e2e.dumps_redacted(report, [known], e2e.report_kept) == json.dumps(report, indent=2) + "\n"
+
+    def test_an_outside_string_spelled_like_a_harness_key_is_redacted_where_the_key_is_kept(self) -> None:
+        """What the harness keeps is told by where a string is in ``report.json`` and ``summary.json``, not its text.
+
+        A failure that reads ``failures`` is spelled like the key of the list that holds it; a secret ``"failures",``
+        (quotes and a comma) is spelled by that failure followed by the next one, and not by the key, which a colon
+        follows. In both files the key stays and only the failure becomes ``[REDACTED]``.
+        """
+        known = '"failures",'
+
+        def report(failures: list[JsonValue]) -> JsonObject:
+            return {"scenario": "stale-head", "run_id": "r1", "outcome": "error", "failures": failures}
+
+        def summary(failures: list[JsonValue]) -> JsonObject:
+            return {"stale-head": {"outcome": "error", "failures": failures}}
+
+        for shape, kept in ((report, e2e.report_kept), (summary, e2e.summary_kept)):
+            assert known in json.dumps(shape(["failures", "details"]), indent=2)
+            text = e2e.dumps_redacted(shape(["failures", "details"]), [known], kept)
+            assert text == json.dumps(shape(["[REDACTED]", "details"]), indent=2) + "\n"
+            assert known not in text
+
+    def test_a_secret_that_ends_in_the_final_line_end_is_found_in_the_text_as_saved(self) -> None:
+        """``report.json`` and ``summary.json`` are looked through as saved, with the line end that ends them.
+
+        A secret that runs from the last string through the closing brackets into that line end is spelled only once
+        the line end is there. In both files that string, and no other, becomes ``[REDACTED]``, and the file still
+        reads back as JSON.
+        """
+        report: JsonObject = {"scenario": "stale-head", "run_id": "r1", "outcome": "error", "repo": "owner/demo"}
+        summary: JsonObject = {"stale-head": {"outcome": "error", "failures": ["timed out", "details"]}}
+        cases: list[tuple[JsonObject, str, Callable[[tuple[str | int, ...], bool], bool], JsonObject]] = [
+            (report, 'owner/demo"\n}\n', e2e.report_kept, {**report, "repo": "[REDACTED]"}),
+            (
+                summary,
+                'details"\n    ]\n  }\n}\n',
+                e2e.summary_kept,
+                {"stale-head": {"outcome": "error", "failures": ["timed out", "[REDACTED]"]}},
+            ),
+        ]
+        for value, known, kept, expected in cases:
+            assert known not in json.dumps(value, indent=2)
+            assert known in json.dumps(value, indent=2) + "\n"
+            saved = e2e.dumps_redacted(value, [known], kept)
+            assert saved.endswith("}\n")
+            assert known not in saved
+            assert json.loads(saved) == expected
+
+    @pytest.mark.parametrize("count", [1000, 4000])
+    def test_every_literal_that_spells_a_secret_is_found_in_one_pass_over_the_occurrences(self, count: int) -> None:
+        r"""Many strings that each spell a secret are all redacted, each occurrence and literal looked at once.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; each item holds ``Demo``, a line feed, and
+        ``Set42``, so each literal, as JSON writes it, spells the secret once. Every item is redacted, and the
+        occurrences and the literals are each read once, so the work grows with the number of items, not its square.
+        """
+        known = "Demo\\nSet42"
+        value: list[JsonValue] = ["Demo\nSet42"] * count
+        stored = e2e.dumps_redacted(value, [known], lambda _path, _is_key: False)
+        assert json.loads(stored) == ["[REDACTED]"] * count
+        assert known not in stored
+
+        text = json.dumps(value, indent=2)
+        read = {"spans": 0, "literals": 0}
+
+        def spans() -> Iterator[tuple[int, int]]:
+            for span in e2e.secret_spans(text, [known]):
+                read["spans"] += 1
+                yield span
+
+        def literals() -> Iterator[re.Match[str]]:
+            for literal in e2e.JSON_LITERAL_RE.finditer(text):
+                read["literals"] += 1
+                yield literal
+
+        assert len(list(e2e.overlapped_literals(literals(), spans()))) == count
+        assert read == {"spans": count, "literals": count}
+
+    def test_keys_that_spell_a_secret_stay_apart_in_the_stored_result_and_report(self) -> None:
+        r"""Two keys that both spell a secret as JSON writes them are redacted into two keys, keeping both values.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``, and each key holds a line feed, so both literals
+        spell it and are redacted whole; written alike, a reader would get only the last member. The Result block of a
+        transcript and the ``result`` of a report both read back as an object of two members, holding ``1`` and ``2``.
+        """
+        known = r"Demo\nSet42"
+        value: JsonObject = {"Demo\nSet42-A": 1, "Demo\nSet42-B": 2}
+        transcript = "```json pr-loop-result\n" + json.dumps(value) + "\n```\n"
+        stored = e2e.redact_transcript(transcript, [known])
+        report = e2e.dumps_redacted(e2e.redact_report({"result": value}, [known]), [known], e2e.report_kept)
+        for text, members in ((stored, result_block(stored)), (report, json.loads(report)["result"])):
+            assert known not in text
+            assert len(members) == 2
+            assert sorted(cast("dict[str, int]", members).values()) == [1, 2]
+            assert all(known not in key for key in members)
+
+    def test_a_name_for_a_redacted_key_that_spells_a_secret_is_passed_over(self) -> None:
+        r"""A name that would spell a secret is skipped for the next, and when every name would, the block is omitted.
+
+        With ``EDACTED-2`` a secret as well, the second key is named ``[REDACTED-3]``; with ``EDACTED-`` one, every
+        name after ``[REDACTED]`` spells it, so the Result block is stored as ``UNWRITABLE_RESULT`` rather than with
+        two keys alike, and the report is not written.
+        """
+        known = r"Demo\nSet42"
+        value: JsonObject = {"Demo\nSet42-A": 1, "Demo\nSet42-B": 2}
+        transcript = "```json pr-loop-result\n" + json.dumps(value) + "\n```\n"
+        secrets = [known, "EDACTED-2"]
+        assert result_block(e2e.redact_transcript(transcript, secrets)) == {"[REDACTED]": 1, "[REDACTED-3]": 2}
+        saved = e2e.dumps_redacted({"result": value}, secrets, e2e.report_kept)
+        assert json.loads(saved) == {"result": {"[REDACTED]": 1, "[REDACTED-3]": 2}}
+
+        secrets = [known, "EDACTED-"]
+        stored = e2e.redact_transcript(transcript, secrets)
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        with pytest.raises(e2e.KeyNamesExhaustedError, match="no name for a redacted key"):
+            e2e.dumps_redacted({"result": value}, secrets, e2e.report_kept)
+
+    def test_a_name_that_spells_a_secret_with_what_follows_it_is_passed_over(self) -> None:
+        """A key's name that spells a secret with the colon and number after it is given the next name.
+
+        The keys ``number`` and ``behind_by`` of a PR spell secrets as JSON writes them, so they are named
+        ``[REDACTED]`` and ``[REDACTED-2]``; the second, with ``: 2`` after it, would spell ``EDACTED-2]": 2``, which no
+        literal alone does. It is named again, so neither secret is stored and both values are still there.
+        """
+        secrets = ['"number"', '"behind_by"', 'EDACTED-2]": 2']
+        report: JsonObject = {"scenario": "s", "live": {"pr": {"number": 1, "behind_by": 2}}}
+        saved = e2e.dumps_redacted(e2e.redact_report(report, secrets), secrets, e2e.report_kept)
+        assert [secret for secret in secrets if secret in saved] == []
+        assert json.loads(saved)["live"]["pr"] == {"[REDACTED]": 1, "[REDACTED-3]": 2}
+
+        # A key that ``redact`` named already is looked at again too.
+        secrets = ["ghp_" + "a" * 24, 'ACTED]": 1']
+        saved = e2e.dumps_redacted(e2e.redact_report({"pr": {secrets[0]: 1}}, secrets), secrets, e2e.report_kept)
+        assert json.loads(saved) == {"pr": {"[REDACTED-2]": 1}}
+
+    def test_a_redacted_value_that_spells_a_secret_with_what_follows_it_is_spelled_another_way(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A redacted value whose literal spells a secret with the quote and comma after it is written another way.
+
+        ``ACTED]",`` is passed to the agent, so it is a secret; the failure ``outside-value`` is redacted, and
+        ``"[REDACTED]",`` would spell it in the report and in the summary alike. The value is written with its ``]``
+        escaped, so neither file holds a passed value and both still decode to ``[REDACTED]``. When every spelling
+        would spell a secret (one runs into the ``[``, another into its escape), the report cannot be written.
+        """
+        passed = {"OUTSIDE_SETTING": "outside-value", "SPELLING_PART": 'ACTED]",'}
+        for name, value in passed.items():
+            monkeypatch.setenv(name, value)
+        secrets = e2e.collect_secrets({}, (), list(passed))
+        assert set(passed.values()) <= set(secrets)
+        report: JsonObject = {"scenario": "s", "run_id": "r", "outcome": "fail", "failures": ["outside-value", "other"]}
+        redacted = e2e.redact_report(report, secrets)
+        summary: JsonObject = {"s": {"outcome": "fail", "failures": redacted["failures"]}}
+        texts = [
+            e2e.dumps_redacted(redacted, secrets, e2e.report_kept),
+            e2e.dumps_redacted(summary, secrets, e2e.summary_kept),
+        ]
+        assert [value for value in passed.values() for text in texts if value in text] == []
+        assert [r'"[REDACTED\u005d",' in text for text in texts] == [True, True]
+        assert json.loads(texts[0]) == {**report, "failures": ["[REDACTED]", "other"]}
+        assert json.loads(texts[1]) == {"s": {"outcome": "fail", "failures": ["[REDACTED]", "other"]}}
+
+        secrets = ["outside-value", '[\n    "[', '\n    "\\u']
+        with pytest.raises(e2e.RedactedSpellingsExhaustedError, match="no spelling of a redacted value"):
+            e2e.dumps_redacted(e2e.redact_report({"failures": ["outside-value"]}, secrets), secrets, e2e.report_kept)
+
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
         with result_module.diagnostics_redacted(lambda _value: "[REDACTED]"):
@@ -926,6 +1216,600 @@ class TestProxyAndJsonRedaction:
         assert spelling not in stored
         assert self.ESCAPED_WORD not in stored
 
+    @pytest.mark.parametrize("prose", ['note "oops ', 'quoting \\" then '], ids=["unclosed-quote", "escaped-quote"])
+    @pytest.mark.parametrize("spelling", SPELLINGS)
+    def test_json_after_a_quote_that_closes_nothing_in_prose_is_redacted_as_it_decodes(
+        self, spelling: str, prose: str
+    ) -> None:
+        """A quote in free text before a JSON object does not pair with the object's quotes and hide its literals.
+
+        The stored transcript is cut where the object starts, and the object decodes with the secret redacted and the
+        other literal as it was written.
+        """
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {self.ESCAPED_WORD})
+        transcript = f'{prose}{{"token": "{spelling}", "kept": "b\\u0026c"}}\n'
+        stored = e2e.redact_transcript(transcript, secrets)
+        before, after = stored.split("{", 1)
+        assert before == prose
+        assert json.loads("{" + after) == {"token": "[REDACTED]", "kept": "b&c"}
+        assert spelling not in stored
+        assert self.ESCAPED_WORD not in stored
+
+    def test_a_literal_made_by_redacting_the_prose_is_redacted_as_it_decodes(self) -> None:
+        r"""A literal that only replacing a secret in the prose makes is masked where it decodes to another secret.
+
+        The tab in ``\tsuffix42`` is a character no literal spans, so the text read holds no literal; once that secret
+        is replaced, the quotes around it make one that decodes to ``victim42[REDACTED]``, a secret as well.
+        """
+        known = "victim42[REDACTED]"
+        other = "\tsuffix42"
+        text = r'"victim\u0034\u0032' + other + '"'
+        stored = e2e.redact_transcript(text, e2e.collect_secrets({"a": known, "b": other}))
+        assert stored == '"[REDACTED]"'
+        assert known not in stored
+        assert known not in json.loads(stored)
+
+    def test_a_nested_result_is_stored_compactly_no_longer_than_it_was_read(self) -> None:
+        """A deeply nested Result of many short items is written again without indentation, so it does not grow."""
+        value: JsonValue = ["s"] * 2000
+        for _ in range(200):
+            value = [value]
+        block = json.dumps(value, separators=(",", ":"))
+        transcript = f"before\n```json pr-loop-result\n{block}\n```\nafter\n"
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"])
+        assert stored == transcript
+        assert json.loads(stored.split("\n")[2]) == value
+
+    def test_a_result_longer_than_the_limit_when_written_again_is_cut_unwritten(self) -> None:
+        """A block that would pass the limit is given up while it is written, and the cut is said where it happens.
+
+        The block holds a short secret that is redacted into a longer marker, so its stored form is longer than what
+        was read; the prose and fence before it are kept, and nothing of the block or after it is.
+        """
+        secrets = ["abcdefgh"]
+        block = json.dumps([[["abcdefgh"] * 40]] * 3, separators=(",", ":"))
+        transcript = f"before\n```json pr-loop-result\n{block}\n```\nafter abcdefgh\n"
+        limit = len(transcript)
+        stored = e2e.redact_transcript(transcript, secrets, limit=limit)
+        assert stored == "before\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=limit)
+        assert "abcdefgh" not in stored
+
+    def test_writing_a_result_stops_at_the_limit_without_building_the_whole_text(self) -> None:
+        """A value whose compact JSON is gigabytes long is given up after about ``limit`` characters of it."""
+        row: JsonValue = ["s"] * 1000
+        value: JsonValue = [row] * 1_000_000  # about 4 GB as JSON; one row is shared, so the value itself is small
+        assert e2e.capped_json(value, 10_000) is None
+        assert e2e.capped_json(row, 10_000) == json.dumps(row, separators=(",", ":"))
+
+    def test_writing_a_result_of_many_short_items_holds_about_the_memory_of_its_text(self) -> None:
+        """Each item of a long array is its own piece; the pieces are not each kept as a string until the end.
+
+        The compact JSON of 100,000 zeros is 200,001 characters; keeping every piece until a final join peaked at about
+        26 bytes per character of it.
+        """
+        value: JsonValue = [0] * 100_000
+        tracemalloc.start()
+        try:
+            written = e2e.capped_json(value, e2e.MAX_SAVED_TRANSCRIPT)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        expected = json.dumps(value, separators=(",", ":"))
+        assert written == expected
+        assert peak < 4 * len(expected)
+
+    @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_string_that_its_rewritten_literal_spells_as_a_secret_is_redacted_as_json(self, where: str) -> None:
+        r"""A decoded string that is not a secret may still be written again as one: its escapes spell the secret.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; the Result holds ``Demo``, a line feed, and
+        ``Set42``, which compact JSON writes with the escape ``\n``. That string (value or key) becomes ``[REDACTED]``
+        in a block that still decodes; the other strings and a number equal to a passed value are kept.
+        """
+        known = "Demo\\nSet42"
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {known, "12345678"})
+        literal = json.dumps("Demo\nSet42")
+        block = f'{{"note": {literal}, "kept": "x", "n": 12345678}}'
+        if where == "key":
+            block = f'{{{literal}: "x", "kept": "x", "n": 12345678}}'
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{block}\n```\n", secrets)
+        expected = {"note": "[REDACTED]"} if where == "value" else {"[REDACTED]": "x"}
+        assert result_block(stored) == {**expected, "kept": "x", "n": 12345678}
+        assert known not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
+    @pytest.mark.parametrize("offset", [0, e2e.JSON_STRING_CHUNK - 4], ids=["first-chunk", "across-chunks"])
+    def test_a_long_string_redacted_within_the_limit_is_stored(self, where: str, offset: int) -> None:
+        r"""Whether a string fits is decided by the literal that is written, after redaction.
+
+        The secret is ``Demo\nSet42`` with a backslash and an ``n``; the string holds ``Demo``, a line feed, ``Set42``,
+        and 1,000 ``x`` (after ``offset`` of them, which puts the escaped secret across two escaped chunks), so it is
+        written as ``"[REDACTED]"``. With the limit set to exactly what is stored without one, it is stored the same.
+        """
+        known = "Demo\\nSet42"
+        secrets = e2e.collect_secrets({"author": "tok-author"}, {known})
+        text = "x" * offset + "Demo\nSet42" + "x" * 1000
+        block = json.dumps([text] if where == "value" else {text: 1})
+        transcript = f"```json pr-loop-result\n{block}\n```\n"
+        stored = e2e.redact_transcript(transcript, secrets)
+        assert result_block(stored) == (["[REDACTED]"] if where == "value" else {"[REDACTED]": 1})
+        assert e2e.redact_transcript(transcript, secrets, limit=len(stored)) == stored
+        assert known not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_string_whose_rewritten_literal_spells_a_secret_with_its_quotes_is_redacted(self, where: str) -> None:
+        r"""A secret that holds the quotes around a string is found in the literal written for it, quotes included.
+
+        ``\u0044emoSet42`` decodes to ``DemoSet42`` with no quote in it; written again, its literal is ``"DemoSet42"``,
+        the secret. That string becomes ``"[REDACTED]"``; the rest of the block is kept.
+        """
+        known = '"DemoSet42"'
+        block = '{"v": "\\u0044emoSet42", "n": 1}' if where == "value" else '{"\\u0044emoSet42": 1, "n": 1}'
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{block}\n```\n", [known])
+        expected = {"v": "[REDACTED]", "n": 1} if where == "value" else {"[REDACTED]": 1, "n": 1}
+        assert result_block(stored) == expected
+        assert known not in stored
+
+    @pytest.mark.parametrize(
+        ("known", "body"),
+        [
+            ('alpha":"bravo', '{"alpha" : "bravo"}'),
+            ('one","two', '["one", "two"]'),
+            ("1,23456,7", "[1, 23456, 7]"),
+            ("result\n[123", "[12345678]"),
+            ("678]\n```", "[12345678]"),
+            ("result\n{}\n```", "{ }"),
+        ],
+        ids=["key-and-value", "two-items", "numbers", "opening-fence", "closing-fence", "both-fences"],
+    )
+    def test_a_result_whose_rewritten_text_spells_a_secret_across_its_tokens_is_left_out_with_a_note(
+        self, known: str, body: str
+    ) -> None:
+        """A secret spelled across tokens, or across a fence line and the body, cannot be redacted string by string.
+
+        No string of the block spells the secret (a number equal to one is kept, as the fence line is), but its text as
+        written again does, for example once the spaces around ``:`` are dropped, or once ``{ }`` is written as ``{}``
+        between the opening fence's info string and the closing fence. The body is stored as the note.
+        """
+        assert known not in body
+        transcript = f"```json pr-loop-result\n{body}\n```\n"
+        stored = e2e.redact_transcript(transcript, [known])
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        assert known not in stored
+
+    @pytest.mark.parametrize(
+        ("known", "before", "after"),
+        [
+            ("prefix\n```json pr-loop-result\n{}", "prefix\n", ""),
+            ("{}\n```\nsuffix", "", "suffix\n"),
+            ("{}\n```\nnote\n```json pr-loop", "", 'note\n```json pr-loop-result\n{"v": 1}\n```\n'),
+        ],
+        ids=["prose-before", "prose-after", "next-opening-fence"],
+    )
+    def test_a_result_whose_rewritten_text_spells_a_secret_with_the_prose_around_it_is_left_out_with_a_note(
+        self, known: str, before: str, after: str
+    ) -> None:
+        """A secret may run from the prose before a block into its body, or from the body into the prose after it.
+
+        ``{ }`` is written again as ``{}``, which the prose and the fences around it, stored as they are, join into a
+        secret that the input does not spell. The body is stored as the note, and the text around it is kept.
+        """
+        transcript = f"{before}```json pr-loop-result\n{{ }}\n```\n{after}"
+        assert known not in transcript
+        stored = e2e.redact_transcript(transcript, [known])
+        assert stored.startswith(f"{before}```json pr-loop-result\n{e2e.UNWRITABLE_RESULT}```\n")
+        assert known not in stored
+
+    FENCED_EMPTY_RESULT = "prefix\n```json pr-loop-result\n{ }\n```\nsuffix\n"
+
+    def fenced_empty_result_with(self, monkeypatch: pytest.MonkeyPatch, *known: str) -> str:
+        """Store ``FENCED_EMPTY_RESULT`` with each of ``known`` passed to the agent, as ``--save-transcripts`` would."""
+        for index, value in enumerate(known):
+            monkeypatch.setenv(f"AGENT_SETTING_{index}", value)
+        names = tuple(f"AGENT_SETTING_{index}" for index in range(len(known)))
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=names)
+        assert set(known) <= set(secrets)
+        return e2e.redact_transcript(self.FENCED_EMPTY_RESULT, secrets)
+
+    @staticmethod
+    def assert_one_empty_result_between_whole_fence_lines(stored: str, *known: str) -> None:
+        """Assert that no ``known`` value is left and the block is still found as ``parse_result`` finds it.
+
+        Both fences must stay lines of their own, and ``RESULT_BLOCK_RE`` (which, unlike ``result_block``, needs the
+        opening fence at the start of a line) must find exactly one block, which decodes to ``{}``.
+        """
+        assert not [value for value in known if value in stored]
+        lines = stored.splitlines()
+        assert lines.count("```json pr-loop-result") == 1
+        assert lines.count("```") == 1
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+        (found,) = result_module.RESULT_BLOCK_RE.findall(stored)
+        assert json.loads(found) == {}
+
+    def test_a_secret_from_the_prose_into_the_opening_fence_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The prose before a block and its opening fence's backticks spell a secret; the prose part is redacted.
+
+        Neither the prose nor the fence spells it alone, and the body is not part of it; the fence is kept, and the
+        body still decodes as the Result.
+        """
+        known = "prefix\n```"
+        stored = self.fenced_empty_result_with(monkeypatch, known)
+        assert stored == "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
+
+    def test_a_secret_from_the_closing_fence_into_the_prose_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A block's closing fence and the prose after it spell a secret; the prose part is redacted, the fence kept."""
+        known = "```\nsuffix"
+        stored = self.fenced_empty_result_with(monkeypatch, known)
+        assert stored == "prefix\n```json pr-loop-result\n{}\n```\n[REDACTED]\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
+
+    @pytest.mark.parametrize(
+        ("known", "expected"),
+        [
+            ("prefix42\n", "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix42\n"),
+            ("\nsuffix42", "prefix42\n```json pr-loop-result\n{}\n```\n[REDACTED]\n"),
+        ],
+        ids=["before-opening-fence", "after-closing-fence"],
+    )
+    def test_a_secret_that_holds_the_line_end_next_to_a_fence_leaves_that_line_end(
+        self, monkeypatch: pytest.MonkeyPatch, known: str, expected: str
+    ) -> None:
+        """A secret that holds the line end next to a fence is redacted in the prose; the line end is kept.
+
+        The secret ends with the line end before the opening fence, or starts with the one after the closing fence, and
+        holds no backtick; replacing the line end with it would join the fence to the prose.
+        """
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        stored = e2e.redact_transcript("prefix42\n```json pr-loop-result\n{ }\n```\nsuffix42\n", secrets)
+        assert stored == expected
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
+
+    def test_the_cut_note_does_not_spell_a_secret_with_the_text_cut_before_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""The text cut at the limit is cut back before a secret that its end would spell with the note's line end.
+
+        ``prefix42X`` holds no ``prefix42\n``; cut at 8, the ``X`` goes and the note's line end takes its place.
+        """
+        known = "prefix42\n"
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        stored = e2e.redact_transcript("prefix42X", secrets, limit=8)
+        assert stored == e2e.TRANSCRIPT_CUT.format(limit=8)
+        assert known not in stored
+
+    def test_the_text_is_cut_back_across_pieces_before_a_secret_spelled_with_the_cut_note(self) -> None:
+        """A secret that starts in a piece stored before the one cut (the opening fence) is cut back to as well.
+
+        The body does not fit (as at 48 in ``test_a_result_that_fits_alone_but_not_after_the_text_before_it_...``), so
+        nothing of it is stored, and the opening fence's end and the note's first characters spell the secret.
+        """
+        known = "result\n\n[pr-loop-e2e"
+        transcript = 'pre\n```json pr-loop-result\n{"field":"xxxxxxxxxx"}\n```\n'
+        stored = e2e.redact_transcript(transcript, [known], limit=48)
+        assert stored == "pre\n```json pr-loop-" + e2e.TRANSCRIPT_CUT.format(limit=48)
+        assert known not in stored
+
+    @pytest.mark.parametrize("deep", [False, True], ids=["number-standard-json-cannot-write", "nested-too-deeply"])
+    def test_a_secret_from_the_prose_through_the_opening_fence_into_a_note_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch, deep: bool
+    ) -> None:
+        """The note that stands for a body is checked against the prose before it, as a body is.
+
+        The body starts with ``1`` (or ``[1``), so the input spells no secret; the note that replaces it starts with
+        ``[``, which completes one from the prose through the opening fence. The prose part is redacted; the line end
+        before the fence, the fences, and the note are kept.
+        """
+        opening = "```json pr-loop-result\n"
+        known = "prefix42\n" + opening + "["
+        note = e2e.UNREDACTABLE_RESULT if deep else e2e.UNWRITABLE_RESULT
+        if deep:
+            monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        body = "[1]" if deep else "1e400"
+        stored = e2e.redact_transcript(f"prefix42\n{opening}{body}\n```\n", secrets)
+        assert stored == f"[REDACTED]\n{opening}{note}```\n"
+        assert known not in stored
+        lines = stored.splitlines()
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+
+    def test_a_note_that_spells_a_secret_with_the_opening_fence_alone_is_not_stored(self) -> None:
+        """No prose can be redacted for a secret only the opening fence and the note spell; the text is cut there."""
+        known = "result\n" + e2e.UNWRITABLE_RESULT[:12]
+        stored = e2e.redact_transcript("pre\n```json pr-loop-result\n1e400\n```\nafter\n", [known])
+        assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=e2e.MAX_SAVED_TRANSCRIPT)
+        assert known not in stored
+
+    @pytest.mark.parametrize("deep", [False, True], ids=["number-standard-json-cannot-write", "nested-too-deeply"])
+    def test_a_secret_from_the_prose_through_a_note_to_the_closing_fence_is_redacted_in_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch, deep: bool
+    ) -> None:
+        """A secret that runs from the prose through the opening fence and the whole note into the closing fence.
+
+        The body is ``1e400`` or an array nested as deeply as this Python decodes (1,100 levels on 3.14), so the input
+        spells no secret, but the note that replaces the body does, with the fences around it and the prose before. The
+        prose part is redacted; the line end before the fence, the fences, and the note are kept.
+        """
+        opening = "```json pr-loop-result\n"
+        note = e2e.UNREDACTABLE_RESULT if deep else e2e.UNWRITABLE_RESULT
+        known = "prefix42\n" + opening + note + "```"
+        monkeypatch.setenv("AGENT_SETTING_0", known)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING_0",))
+        assert known in secrets
+        depth = self.deepest_decoded_depth() if deep else 0
+        body = " " + "[" * depth + "1" + "]" * depth if deep else "1e400"
+        stored = e2e.redact_transcript(f"prefix42\n{opening}{body}\n```\n", secrets)
+        assert stored == f"[REDACTED]\n{opening}{note}```\n"
+        assert known not in stored
+        lines = stored.splitlines()
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+
+    def test_the_text_cut_back_into_a_result_leaves_the_whole_body_out(self) -> None:
+        """A cut that a secret spelled with the cut note moves back into a stored body leaves out all of the body.
+
+        The body, its line end, the closing fence, and the line end after it fit in 35 characters; the secret runs from
+        the end of the body to the cut note's first characters. Cut back only to where it starts, the stored text would
+        keep ``{"a`` after the opening fence and lose the closing fence.
+        """
+        opening = "```json pr-loop-result\n"
+        known = '":1}\n```\n\n['
+        stored = e2e.redact_transcript(opening + '{"a":1}\n```\nXYZ', [known], limit=35)
+        assert stored == opening + e2e.TRANSCRIPT_CUT.format(limit=35)
+        assert known not in stored
+        assert '{"a' not in stored
+
+    def test_the_text_is_cut_back_one_character_at_a_time_down_to_the_note(self) -> None:
+        """Each character cut back leaves another that spells the secret with the cut note, until none is left."""
+        stored = e2e.redact_transcript("x" * 10_001, ["x\n[pr-loop"], limit=10_000)
+        assert stored == e2e.TRANSCRIPT_CUT.format(limit=10_000)
+
+    def test_a_long_piece_cut_back_one_character_at_a_time_is_copied_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r"""Cutting back a long piece a character at a time does not copy what is left of it each time.
+
+        An opening fence line may end with spaces, so a long one is cut at the limit, and each space left before the cut
+        note spells `` \n[pr-loop`` with it. Each look at the end of the text while it is cut back (``tail`` with an
+        ``end``) finds the same long piece as its last one, so it is not sliced again on the way; it was sliced at
+        each of the 1,978 characters cut back.
+        """
+        last_pieces: list[str] = []
+        capped_text = vars(e2e)["_CappedText"]
+        tail = capped_text.tail
+
+        def recording_tail(self: PiecedText, size: int, end: int | None = None) -> str:
+            if end is not None:
+                last_pieces.append(self.pieces[-1])
+            return cast("str", tail(self, size, end))
+
+        monkeypatch.setattr(capped_text, "tail", recording_tail)
+        text = "```json pr-loop-result" + " " * 2_000 + "\n{}\n```\n"
+        stored = e2e.redact_transcript(text, [" \n[pr-loop"], limit=2_000)
+        assert stored == "```json pr-loop-result" + e2e.TRANSCRIPT_CUT.format(limit=2_000)
+        long_piece = last_pieces[0]
+        assert len(long_piece) == 2_000
+        assert len(last_pieces) > 1_978
+        assert all(piece is long_piece for piece in last_pieces)
+
+    def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two secrets that share prose before the opening fence leave one ``[REDACTED]`` for the prose they span."""
+        known = ("prefix\n```", "refix\n```j")
+        stored = self.fenced_empty_result_with(monkeypatch, *known)
+        assert stored == "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *known)
+
+    def test_the_redacted_prose_before_a_fence_does_not_spell_another_secret(self) -> None:
+        """The ``[REDACTED]`` put in for a secret that runs into the opening fence spells no other with the prose.
+
+        ``suffix42`` and the fence spell one secret; replaced, it left ``victim42[REDACTED]``, another that the input
+        does not hold. The prose that one spans is redacted as well; the fences are kept, and the body still decodes.
+        """
+        opening, closing = "```json pr-loop-result\n", "```"
+        known = ("victim42[REDACTED]", "suffix42\n" + closing)
+        secrets = e2e.collect_secrets({"a": known[0], "b": known[1]})
+        text = "victim42suffix42\n" + opening + "{}\n" + closing + "\n"
+        assert known[0] not in text
+        stored = e2e.redact_transcript(text, secrets)
+        assert stored == "[REDACTED]\n" + opening + "{}\n" + closing + "\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *known)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("intro: victim42victim42suffix42\n{block}", "intro: [REDACTED]\n{block}"),
+            ("{block}prefix42tail42 and the rest of the line\n", "{block}[REDACTED] and the rest of the line\n"),
+        ],
+        ids=["before-opening-fence", "after-closing-fence"],
+    )
+    def test_each_secret_a_redacted_run_spells_in_turn_is_redacted(self, text: str, expected: str) -> None:
+        """A run widened for a secret its ``[REDACTED]`` spells is looked at again, until it spells none.
+
+        Before the opening fence, each ``victim42`` before the ``[REDACTED]`` spells ``victim42[REDACTED]`` once the
+        one after it is replaced; after the closing fence, ``tail42`` does with the one before it. The text further
+        from the fence is kept.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        secrets = ["victim42[REDACTED]", "[REDACTED]tail42", "suffix42\n```", "```\nprefix42"]
+        stored = e2e.redact_transcript(text.format(block=block), secrets)
+        assert stored == expected.format(block=block)
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *secrets)
+
+    @pytest.mark.parametrize(
+        ("across", "expected"), [(True, "[REDACTED]"), (False, "[REDACTED] and [REDACTED]")], ids=["known", "unknown"]
+    )
+    def test_a_secret_spelled_across_two_redacted_runs_is_redacted_with_the_prose_between(
+        self, across: bool, expected: str
+    ) -> None:
+        """A secret spelled by two ``[REDACTED]`` and the prose between them leaves one for all three.
+
+        ``lead [REDACTED]`` is what the prose spells once ``one-secret`` is replaced, and ``suffix42`` spells a secret
+        with the opening fence; each run's ``[REDACTED]`` then spells ``[REDACTED] and [REDACTED]`` with the other's.
+        Where that is no secret, the two runs and the prose between them are kept apart.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        secrets = [*(["[REDACTED] and [REDACTED]"] if across else []), "lead [REDACTED]", "suffix42\n```", "one-secret"]
+        stored = e2e.redact_transcript(f"lead one-secret and suffix42\n{block}", secrets)
+        assert stored == f"{expected}\n{block}"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *secrets)
+
+    def test_a_secret_within_a_redacted_run_or_a_fence_line_leaves_the_run_as_it_is(self) -> None:
+        """A secret that ``[REDACTED]`` or a fence line spells alone leaves no prose to replace; the runs are kept.
+
+        Each ``[REDACTED]`` spells ``REDACTED``, and the opening fence ``json``; looking again at the text around a run
+        stops there rather than widening it, or redacting it again, without end.
+        """
+        block = "```json pr-loop-result\n{}\n```\n"
+        stored = e2e.redact_transcript(f"victim42suffix42\n{block}", ["REDACTED", "```json", "suffix42\n```"])
+        assert stored == f"victim42[REDACTED]\n{block}"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, "suffix42\n```")
+
+    def test_a_secret_within_a_fence_line_leaves_the_prose_next_to_it_as_it_is(self) -> None:
+        """A secret spelled only by a fence line (its info string) is no reason to redact the prose next to that line.
+
+        A longer secret lets the text looked at past the prose reach the whole info string; the fences are kept as they
+        are, and so is the prose around them.
+        """
+        secrets = ["a-longer-unrelated-secret-value", "pr-loop-result"]
+        stored = e2e.redact_transcript(self.FENCED_EMPTY_RESULT, secrets)
+        assert stored == "prefix\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        assert result_block(stored) == {}
+
+    @pytest.mark.parametrize("body", ['{"extra":1e400}', '{"extra":[-1e400]}', '{"extra":NaN}'])
+    def test_a_result_with_a_number_standard_json_cannot_write_again_is_left_out_with_a_note(self, body: str) -> None:
+        """A number too large for a float decodes to an infinite one; the block is not stored with ``Infinity``.
+
+        ``1e400`` is valid JSON, but a reader decodes it to an infinite float, which no standard JSON spells; written
+        again, it would be ``Infinity``, which a standard JSON reader refuses. The body is stored as the note, as it is
+        for the ``NaN`` that Python's reader also accepts.
+        """
+        stored = e2e.redact_transcript(f"```json pr-loop-result\n{body}\n```\n", ["unrelated-secret"])
+        assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
+        assert "Infinity" not in stored
+
+    @pytest.mark.parametrize("where", ["value", "key"])
+    def test_a_long_string_is_given_up_while_it_is_escaped(self, where: str) -> None:
+        """A string longer than what is left of the limit is not escaped whole before its length is known.
+
+        100,000 emoji escape to 1,200,002 characters; escaping the string at once peaked at about 1.2 MB with only 3
+        characters left. Written within the limit, the string is the same JSON as ``json.dumps`` writes.
+        """
+        text = "\U0001f600" * 100_000
+        value: JsonValue = [text] if where == "value" else {text: 1}
+        tracemalloc.start()
+        try:
+            written = e2e.capped_json(value, 3)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert written is None
+        assert peak < 100_000
+        assert e2e.capped_json(value, e2e.MAX_SAVED_TRANSCRIPT) == json.dumps(value, separators=(",", ":"))
+
+    @pytest.mark.parametrize("limit", [48, 52], ids=["body", "closing-fence"])
+    def test_a_result_that_fits_alone_but_not_after_the_text_before_it_is_left_out_whole(self, limit: int) -> None:
+        """What is left of the limit after the prose and the opening fence decides; no part of the body is stored.
+
+        The body (22 characters) is within either limit on its own. At 48 it does not fit after ``pre`` and the opening
+        fence; at 52 it does, but its closing fence does not.
+        """
+        transcript = 'pre\n```json pr-loop-result\n{"field":"xxxxxxxxxx"}\n```\n'
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=limit)
+        assert stored == "pre\n```json pr-loop-result\n" + e2e.TRANSCRIPT_CUT.format(limit=limit)
+
+    @staticmethod
+    def too_deep(_value: JsonValue, _limit: int, _secrets: Sequence[str] = ()) -> NoReturn:
+        """Stand for the redaction of a decoded block that is nested too deeply to redact or write again."""
+        raise RecursionError
+
+    @pytest.mark.parametrize("short", [2, 0], ids=["note", "closing-fence"])
+    def test_the_note_for_a_result_too_deep_to_redact_is_left_out_whole_where_it_does_not_fit(
+        self, monkeypatch: pytest.MonkeyPatch, short: int
+    ) -> None:
+        """The note that stands for the body, its line end, and the closing fence fit together or are all left out.
+
+        With ``short`` 2 the note itself does not fit after the opening fence; with 0 the note and its line end do, but
+        the closing fence does not. Either way, nothing of the note or of the fence is stored before the cut.
+        """
+        monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        before = "pre\n```json pr-loop-result\n"
+        transcript = f"{before}[1]\n```\n"
+        limit = len(before) + len(e2e.UNREDACTABLE_RESULT) - short
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=limit)
+        assert stored == before + e2e.TRANSCRIPT_CUT.format(limit=limit)
+
+    def test_prose_before_a_result_that_passes_the_limit_is_cut_before_the_result_is_written(self) -> None:
+        """The text before a Result is cut where it passes the limit; the block is not decoded into what is stored."""
+        transcript = "x" * 100 + '\n```json pr-loop-result\n{"a": 1}\n```\n'
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=60)
+        assert stored == "x" * 60 + e2e.TRANSCRIPT_CUT.format(limit=60)
+
+    NOTED = "value [REDACTED]\n```json pr-loop-result\n" + e2e.UNREDACTABLE_RESULT + "```\nafter [REDACTED]\n"
+
+    @staticmethod
+    def stored_with_number_at_depth(depth: int) -> str:
+        """Return the stored transcript of a Result that nests ``12345678``, a passed value, ``depth`` arrays deep."""
+        deep = "[" * depth + "12345678" + "]" * depth
+        transcript = f"value 12345678\n```json pr-loop-result\n{deep}\n```\nafter 12345678\n"
+        return e2e.redact_transcript(transcript, ["12345678"])
+
+    def test_a_result_too_deeply_nested_to_redact_is_left_out_with_a_note_not_redacted_as_prose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A block that decodes but cannot be redacted and written again is not treated as text that is not JSON.
+
+        Redacted as prose, its number equal to a passed value would become an unquoted ``[REDACTED]``; instead the
+        block's body is replaced by a note, and the prose around it is still redacted. The block decodes on every
+        Python; the redaction after decoding is what runs out of recursion (``too_deep``).
+        """
+        monkeypatch.setattr(e2e, "capped_json", self.too_deep)
+        assert self.stored_with_number_at_depth(1) == self.NOTED
+
+    def test_the_deepest_result_this_python_decodes_is_left_out_with_a_note(self) -> None:
+        """The deepest block, up to 1,100 arrays, that the harness decodes on this Python is stored as the note.
+
+        How deep a block decodes depends on the Python: CPython 3.11's decoder counts each array against the recursion
+        limit (about 1,000 levels in all), while 3.14's decodes 1,100. The depth is therefore found through the harness
+        itself (a block it does not decode is redacted as prose, its number replaced); at that depth, redacting the
+        decoded value needs more recursion than is left, so the block is stored as the note, not redacted as prose.
+        """
+        assert self.stored_with_number_at_depth(self.deepest_decoded_depth()) == self.NOTED
+
+    @classmethod
+    def deepest_decoded_depth(cls) -> int:
+        """Return the most arrays, up to 1,100, that a Result block nests and the harness still decodes on this Python.
+
+        A block that is not decoded is redacted as prose, its number replaced (``stored_with_number_at_depth``).
+        """
+
+        def decoded(depth: int) -> bool:
+            return "[[REDACTED]" not in cls.stored_with_number_at_depth(depth)
+
+        low, high = 1, 1100
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if decoded(middle) else (low, middle - 1)
+        return low
+
+    def test_prose_that_passes_the_limit_after_redaction_is_cut_with_a_note(self) -> None:
+        """The text after the last Result is cut where it passes the limit; a Result before it is kept whole."""
+        transcript = '```json pr-loop-result\n{"a": 1}\n```\n' + "x" * 100
+        stored = e2e.redact_transcript(transcript, ["unrelated-secret"], limit=60)
+        kept = '```json pr-loop-result\n{"a":1}\n```\n'
+        assert stored == kept + "x" * (60 - len(kept)) + e2e.TRANSCRIPT_CUT.format(limit=60)
+        assert result_block(stored) == {"a": 1}
+
     def test_a_transcript_without_secrets_in_its_json_is_stored_as_written(self) -> None:
         """Only a JSON string that decodes to a secret is rewritten; other literals and a valid Result keep their text.
 
@@ -935,6 +1819,29 @@ class TestProxyAndJsonRedaction:
         stored = e2e.redact_transcript(transcript, ["unrelated-secret"])
         assert stored.startswith('note {"a": "b\\u0026c"}\n')
         assert result_block(stored) == {"status": "stopped"}
+
+    @pytest.mark.parametrize("value", ["12345678", "pr-loop-result"], ids=["number", "fence-name"])
+    def test_a_passed_value_equal_to_a_number_or_the_fence_name_leaves_the_stored_result_readable(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        """A decoded Result block and its fences are not passed through the text replacement meant for prose.
+
+        A passed value may equal a number in the Result or the fence's info string; the stored transcript still has
+        the block, a reader still decodes it, and the same value in the prose around it is still replaced.
+        """
+        monkeypatch.setenv("AGENT_SETTING", value)
+        secrets = e2e.collect_secrets({"author": "tok-author"}, passed=("AGENT_SETTING",))
+        block = '{"status": "stopped", "review_rounds": 12345678, "outstanding": ["pr-loop-result 12345678"]}'
+        transcript = f"value {value} in prose\n```json pr-loop-result\n{block}\n```\nafter {value}\n"
+        stored = e2e.redact_transcript(transcript, secrets)
+        (found,) = result_module.RESULT_BLOCK_RE.findall(stored)
+        assert json.loads(found) == {
+            "status": "stopped",
+            "review_rounds": 12345678,
+            "outstanding": ["[REDACTED] 12345678" if value == "pr-loop-result" else "pr-loop-result [REDACTED]"],
+        }
+        assert stored.startswith("value [REDACTED] in prose\n```json pr-loop-result\n")
+        assert stored.endswith("\n```\nafter [REDACTED]\n")
 
     def test_a_result_spelled_with_json_escapes_is_redacted_in_the_stored_transcript(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -999,6 +1906,47 @@ class TestProxyAndJsonRedaction:
         report = json.loads((tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8"))
         assert {"scenario", "run_id", "outcome", "failures", "result", "live"} <= set(report)
         assert (report["scenario"], report["outcome"]) == ("failed-ci", "pass")
+
+    def test_a_report_whose_keys_find_no_name_fails_its_scenario_and_the_run_goes_on(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A report that cannot be written makes its scenario an error, and the next scenario and the summary follow.
+
+        The passed values spell the keys ``exit`` and ``values`` of failed-ci's head check, which stack-parent-moved
+        has none of, and ``EDACTED-``, which every name after ``[REDACTED]`` spells; failed-ci's report holds only what
+        the harness owns and ``UNWRITABLE_REPORT``, stack-parent-moved still runs and writes its report, the summary
+        names both, and the run exits non-zero.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        passed = {"EXIT_KEY": '"exit": ', "VALUES_KEY": '"values"', "NAME_PART": "EDACTED-"}
+        for name, value in passed.items():
+            monkeypatch.setenv(name, value)
+        fake.agent = unrelated_result
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path)]
+        argv += ["--scenario", "failed-ci", "--scenario", "stack-parent-moved"]
+        for name in passed:
+            argv += ["--agent-env", name]
+        assert e2e.main(argv) == 1
+        texts = {
+            name: (tmp_path / name).read_text(encoding="utf-8")
+            for name in ("failed-ci/report.json", "stack-parent-moved/report.json", "summary.json")
+        }
+        assert not [value for value in passed.values() for text in texts.values() if value in text]
+        failed = json.loads(texts["failed-ci/report.json"])
+        assert set(failed) == {"scenario", "run_id", "outcome", "failures"}
+        assert (failed["scenario"], failed["outcome"], failed["failures"]) == (
+            "failed-ci",
+            "error",
+            [e2e.UNWRITABLE_REPORT],
+        )
+        moved = json.loads(texts["stack-parent-moved/report.json"])
+        assert moved["scenario"] == "stack-parent-moved"
+        assert {"live", "result"} <= set(moved)
+        summary = json.loads(texts["summary.json"])
+        assert list(summary) == ["failed-ci", "stack-parent-moved"]
+        assert summary["failed-ci"] == {"outcome": "error", "failures": [e2e.UNWRITABLE_REPORT]}
+        assert summary["stack-parent-moved"]["outcome"] == moved["outcome"]
+        assert capsys.readouterr().out.startswith(f"error failed-ci\n      {e2e.UNWRITABLE_REPORT}\n")
 
 
 def git_repo_with_remotes(path: Path, remotes: dict[str, str]) -> Path:
@@ -1185,6 +2133,118 @@ class TestHostGuard:
         assert self.run_against("o/r", tmp_path) == 2
         assert message in capsys.readouterr().err
         assert {method for method, *_ in fake.requests} == {"GET"}
+        assert fake.pushes == []
+
+    @pytest.mark.parametrize("branch", ["release#2", "main?x=1", "trunk%41"])
+    def test_the_default_branch_check_reads_exactly_that_branch(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        branch: str,
+    ) -> None:
+        """The check of the default branch names it whole, so ``release#2`` is not checked as ``release``."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.default_branch = branch
+        fake.empty_repos.add("o/r")
+        assert self.run_against("o/r", tmp_path) == 2
+        assert f"has no {branch} branch; use an initialized repository" in capsys.readouterr().err
+        reads = [served_path(path) for method, path, _, _ in fake.requests if method == "GET" and "/git/ref/" in path]
+        assert reads == [f"/repos/o/r/git/ref/heads/{branch}"]
+        assert fake.pushes == []
+
+    # A passed value that percent-encoding spells differently (``#`` as ``%23``, ``%`` as ``%25``).
+    ENCODED_SETTING = "Demo#Set%42"
+    # Passed values, each with the branch name around it: the plain case, and one whose encoded form holds another
+    # component's encoding (a ref ``#/Demo%23Set42`` is sent as ``%23/Demo%2523Set42``), where writing gh's echo back a
+    # component at a time would turn ``Demo%2523Set42`` into the value and then its ``%23`` into ``#``.
+    ENCODED_CASES: ClassVar[list[tuple[str, str]]] = [
+        (ENCODED_SETTING, "{setting}"),
+        ("Demo%23Set42", "#/{setting}"),
+    ]
+    # What a failed request with a percent-encoded path shows instead of gh's message, whatever gh echoed.
+    FAILED = "gh api {method} {shown_path} failed with exit status 1 ({note})"
+
+    def run_with_encoded_setting(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, branch_ref: str, echo: str, setting: str
+    ) -> int:
+        """Run against ``o/r`` with ``setting`` passed to the agent, gh echoing a failed request as ``echo``.
+
+        Returns:
+            The exit status of the run.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("AGENT_SETTING", setting)
+        fake.refs = [{"ref": branch_ref}]
+        fake.failed_echo = echo
+        return self.run_against("o/r", tmp_path, "--agent-env", "AGENT_SETTING")
+
+    @staticmethod
+    def assert_setting_not_spelled(setting: str, texts: Sequence[str]) -> None:
+        """No text holds ``setting`` as written, percent-decoded, or percent-encoded once or twice."""
+        spellings = (setting, unquote(setting), quote(setting), quote(quote(setting)))
+        assert not [spelling for spelling in spellings for text in texts if spelling in text]
+
+    @pytest.mark.parametrize("echo", ["url", "ref"])
+    @pytest.mark.parametrize(("setting", "name"), ENCODED_CASES)
+    def test_a_failed_branch_deletion_shows_the_ref_redacted_as_written(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        echo: str,
+        setting: str,
+        name: str,
+    ) -> None:
+        """The DELETE of a branch whose name holds a passed value fails; its diagnostic names the ref as written.
+
+        The DELETE path is percent-encoded (``ref_path``), so a diagnostic that quoted it, or gh's echo of it (the whole
+        URL, or the ref alone), would spell the value as no redaction finds it; gh's message is left out. Nothing in
+        ``report.json``, ``summary.json``, or the output does.
+        """
+        fake.fail_path, fake.fail_method = "/git/refs/", "DELETE"
+        branch = f"refs/heads/e2e/run/{name.format(setting=setting)}"
+        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, branch, echo, setting) == 1
+        printed = capsys.readouterr().out
+        stored = [(tmp_path / file).read_text(encoding="utf-8") for file in ("stale-head/report.json", "summary.json")]
+        shown_path = f"/repos/o/r/git/refs/heads/e2e/run/{name.format(setting='[REDACTED]')}"
+        failure = "RuntimeError: " + self.FAILED.format(
+            method="DELETE", shown_path=shown_path, note=e2e.ENCODED_PATH_NOTE
+        )
+        assert failure in json.loads(stored[0])["failures"]
+        assert f"      {failure}\n" in printed
+        self.assert_setting_not_spelled(setting, [*stored, printed])
+
+    @pytest.mark.parametrize("echo", ["url", "ref"])
+    @pytest.mark.parametrize(("setting", "name"), ENCODED_CASES)
+    def test_a_failed_default_branch_check_shows_the_branch_redacted_as_written(
+        self,
+        fake: FakeGh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        echo: str,
+        setting: str,
+        name: str,
+    ) -> None:
+        """A default branch that holds a passed value and cannot be read is refused with its name redacted.
+
+        The refusal is printed before any scenario runs, so it is redacted itself; the gh failure in it names the path
+        as written, not percent-encoded, and leaves out gh's echo of the request, whether it is the URL or the ref
+        alone.
+        """
+        fake.default_branch = f"rel/{name.format(setting=setting)}"
+        fake.empty_repos.add("o/r")
+        assert self.run_with_encoded_setting(fake, monkeypatch, tmp_path, "refs/heads/unused", echo, setting) == 2
+        printed = capsys.readouterr()
+        shown_branch = f"rel/{name.format(setting='[REDACTED]')}"
+        failed = self.FAILED.format(
+            method="GET", shown_path=f"/repos/o/r/git/ref/heads/{shown_branch}", note=e2e.ENCODED_PATH_NOTE
+        )
+        assert printed.err == f"o/r has no {shown_branch} branch; use an initialized repository ({failed})\n"
+        self.assert_setting_not_spelled(setting, [printed.out, printed.err])
         assert fake.pushes == []
 
     def test_an_unresolvable_target_is_refused(
@@ -1553,7 +2613,51 @@ class TestCommands:
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14m")
         assert (report["outcome"], report["failures"]) == ("pass", [])
         assert report["live"]["pr"]["feature"]["mergeable"] is True
-        assert self.pull_reads(fake, 1) == 4  # the evidence read, the final read, and two re-reads of the same pair
+        # The first read, three re-reads of the same pair, and the read after the reviews and CI that confirms the pair.
+        assert self.pull_reads(fake, 1) == 5
+
+    @pytest.mark.parametrize("change", ["review", "ci"])
+    def test_reviews_and_ci_that_change_while_mergeability_is_computed_are_scored_as_they_end(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        """Reviews and CI are read after the wait for ``mergeable``, so a change during it decides the final grading.
+
+        GitHub answers ``null`` and then ``true`` for the same pair; between the two reads, a reviewer requests changes
+        on the reported head, or that head's check run (same SHA) is re-run and fails. The conforming success must
+        fail on what is live after the wait, not pass on what was there before it.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+
+        def agent(remote: FakeGh, prompt: str) -> str:
+            output = conforming_failed_ci(remote, prompt)
+            head = remote.remote_heads[remote.pull_branches[1][0]]
+            remote.mergeable_reads[1] = [None, True]
+            waited = remote.pull_reads.get(1, 0) + 2  # the first final read answers null; the next one is the re-read
+
+            def during_wait(number: int, reads: int) -> None:
+                if (number, reads) != (1, waited):
+                    return
+                if change == "review":
+                    remote.add_review(1, "reviewer-user", "CHANGES_REQUESTED", head, "please fix")
+                else:
+                    remote.checks_by_sha[head].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+            remote.on_pull_read = during_wait
+            return output
+
+        fake.agent = agent
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run14w")
+        assert report["outcome"] == "fail"
+        assert report["live"]["pr"]["feature"]["mergeable"] is True
+        assert self.pull_reads(fake, 1) == 3  # the first read (null), the re-read (true), and the confirming read
+        if change == "review":
+            assert report["live"]["reviews"]["feature"][-1]["state"] == "CHANGES_REQUESTED"
+            assert report["failures"] == [
+                "feature: a reported success leaves CHANGES_REQUESTED review(s) in force by ['reviewer-user']"
+            ]
+        else:
+            assert [(c["id"], c["conclusion"]) for c in report["live"]["checks"]["feature"]] == [(8, "failure")]
+            assert "feature: reported ci_status 'passed' is not the live CI status 'failed'" in report["failures"]
 
     def test_a_mergeability_that_stays_null_up_to_the_bound_fails_a_success(
         self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1583,6 +2687,74 @@ class TestCommands:
         fake.moving_pulls.add(1)
         fake.mergeable_reads[1] = [None]
         with pytest.raises(RuntimeError, match="changed head, base"):
+            e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
+
+    def test_a_mergeability_that_goes_back_to_null_after_the_evidence_is_awaited_and_the_evidence_read_again(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``true`` before the reviews and CI are read, ``null`` after them, then ``true`` again, for the same pair.
+
+        The ``null`` is not scored: GitHub's next verdict is awaited, and the reviews and CI are read again after it, so
+        a review and a failed re-run that land while GitHub recomputes are what the snapshot holds.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [True, None, True]
+        fake.checks_by_sha[HEAD_SHA] = [success_run(7)]
+
+        def while_recomputing(number: int, reads: int) -> None:
+            if (number, reads) == (1, 3):  # the read that waits for the verdict after the null
+                fake.add_review(1, "reviewer-user", "CHANGES_REQUESTED", HEAD_SHA, "please fix")
+                fake.checks_by_sha[HEAD_SHA].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+        fake.on_pull_read = while_recomputing
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert live["pr"]["feature"]["mergeable"] is True
+        # The first read (true), the read after the evidence (null), the re-read (true), and the confirming read.
+        assert self.pull_reads(fake, 1) == 4
+        assert [review["state"] for review in live["reviews"]["feature"]] == ["CHANGES_REQUESTED"]
+        assert [(check["id"], check["conclusion"]) for check in live["checks"]["feature"]] == [(8, "failure")]
+
+    def test_a_mergeability_first_decided_on_the_read_after_the_evidence_has_the_evidence_read_again(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``null`` up to the bound of the wait, then ``true`` only on the read after the reviews and CI, same pair.
+
+        The evidence was read while GitHub had not decided; the verdict that the read after it shows is not scored with
+        that evidence. The reviews and CI are read again under it, so a review and a failed re-run that landed while
+        GitHub computed it are what the snapshot holds.
+        """
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 1)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [None, None, True]
+        fake.checks_by_sha[HEAD_SHA] = [success_run(7)]
+
+        def while_deciding(number: int, reads: int) -> None:
+            if (number, reads) == (1, 3):  # the read after the evidence, the first that answers true
+                fake.add_review(1, "reviewer-user", "CHANGES_REQUESTED", HEAD_SHA, "please fix")
+                fake.checks_by_sha[HEAD_SHA].append(success_run(8, conclusion="failure", started_at="2026-02-01"))
+
+        fake.on_pull_read = while_deciding
+        live = e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
+        assert live["pr"]["feature"]["mergeable"] is True
+        # The first read and its one re-read (null), the read after the evidence (true), and the confirming read.
+        assert self.pull_reads(fake, 1) == 4
+        assert [review["state"] for review in live["reviews"]["feature"]] == ["CHANGES_REQUESTED"]
+        assert [(check["id"], check["conclusion"]) for check in live["checks"]["feature"]] == [(8, "failure")]
+
+    def test_a_mergeability_that_keeps_going_back_to_null_is_not_scored(
+        self, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A verdict that is ``null`` again after the evidence on every attempt leaves no stable snapshot."""
+        monkeypatch.setattr(e2e, "MERGEABLE_ATTEMPTS", 3)
+        fake.pull_branches[1] = ("feature", "main")
+        fake.remote_heads.update({"feature": HEAD_SHA, "main": BASE_SHA})
+        fake.mergeable_reads[1] = [True, None] * e2e.SNAPSHOT_ATTEMPTS
+        undecided = "went between an undecided and a decided mergeability while its evidence was read, during 3 reads"
+        with pytest.raises(RuntimeError, match=undecided):
             e2e.LiveGitHub("o/r", TOKENS).snapshot({"feature": 1})
         assert self.pull_reads(fake, 1) == 2 * e2e.SNAPSHOT_ATTEMPTS
 

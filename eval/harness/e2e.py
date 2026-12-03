@@ -17,8 +17,11 @@ hosts the harness), where all branches live under e2e/<run-id>/ and are closed/d
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
+import heapq
 import json
+import operator
 import os
 import re
 import secrets
@@ -31,7 +34,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -47,6 +50,7 @@ from result import (
     parse_result,
     public_result,
     resolve,
+    shown,
 )
 from scenario import (
     SCENARIO_ID_RE,
@@ -61,7 +65,7 @@ from scenario import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
     from types import TracebackType
 
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
@@ -77,9 +81,23 @@ REPO_RE = re.compile(
 SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL", re.IGNORECASE)
 SECRET_VALUE_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}")
 MIN_SECRET_LENGTH = 8
-# One JSON string literal: no raw quote, backslash, or control character, and only the escapes that JSON defines.
-JSON_STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
+# What decides where a JSON string literal may start and end: an escape that JSON defines (``\"`` among them, a quote
+# that starts a literal but cannot end one), a quote, or what no literal can hold (a backslash that starts no valid
+# escape, a control character). Backslashes pair up from the start of their run whichever quote a literal starts at, so
+# whether a quote is escaped does not depend on where a reader starts decoding.
+JSON_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\\x00-\x1f]')
 REDACTED = "[REDACTED]"
+REDACTED_LITERAL = json.dumps(REDACTED)
+# The literal of a name ``_RedactedKeys`` gives a redacted key: ``"[REDACTED]"`` or ``"[REDACTED-<n>]"``.
+REDACTED_KEY_RE = re.compile(r'"\[REDACTED(?:-[0-9]+)?\]"')
+# The most names for the redacted keys of one object that are passed over for spelling a secret (``_RedactedKeys``).
+MAX_SKIPPED_KEY_NAMES = 1000
+# The characters of ``REDACTED`` in the order ``redacted_spelling`` writes them as ``\uXXXX`` escapes, by the bits of a
+# spelling's number: from both ends inwards, as a secret that runs into a redacted value from what is written next to it
+# overlaps its first or last characters.
+REDACTED_ESCAPE_ORDER = (9, 0, 8, 1, 7, 2, 6, 3, 5, 4)
+# What lies between the quotes of a string literal, matched within the literal's bounds (``dumps_redacted``).
+LITERAL_INNER_RE = re.compile(r".+", re.DOTALL)
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 # The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
@@ -87,11 +105,14 @@ URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
 # The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
 # summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
 HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
+# Stands for gh's message about a failed request whose path is percent-encoded (``LiveGitHub._call``).
+ENCODED_PATH_NOTE = "gh's message is left out, as it may quote the percent-encoded path"
 ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
 CHECK_POLL_SECONDS = 20
 SNAPSHOT_ATTEMPTS = 3
-# While GitHub has not computed a PR's mergeability (``mergeable`` null), the final read is repeated this many times,
-# this many seconds apart, for the same base and head; a reported success needs ``mergeable`` true (result.py).
+# While GitHub has not computed a PR's mergeability (``mergeable`` null), the PR is read again up to this many times,
+# this many seconds apart, for the same base and head, before its reviews and CI are read; a reported success needs
+# ``mergeable`` true (result.py).
 MERGEABLE_ATTEMPTS = 10
 MERGEABLE_POLL_SECONDS = 15
 LOCAL_CHECK_TIMEOUT_SECONDS = 120
@@ -108,6 +129,39 @@ MAX_PROBE_STDERR = 1 << 20  # bytes of what the PR's code prints in one probe ru
 # that writes more is stopped and its scenario is an error, so its output never exhausts the harness's memory.
 MAX_AGENT_OUTPUT = 16 << 20
 MAX_AGENT_STDERR = 16 << 20
+# Characters of a transcript as it is stored (--save-transcripts), after redaction and before the TRANSCRIPT_CUT note: a
+# Result block is written again compactly and its writing stops once it would pass this, and what would go past it is
+# cut with TRANSCRIPT_CUT.
+MAX_SAVED_TRANSCRIPT = 32 << 20
+TRANSCRIPT_CUT = "\n[pr-loop-e2e: the redacted transcript is cut here, at {limit} characters]\n"
+# Stands between the fences of a Result block that decodes but is nested too deeply to redact and write again.
+UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested too deeply to redact]\n"
+# Stands between the fences of a Result block that decodes but whose compact JSON spells a secret across its tokens (or
+# across a fence line), so that no string of it can be redacted on its own, or that holds a number standard JSON cannot
+# write as it decodes (``1e400`` decodes to an infinite float, which would be written as ``Infinity``), or an object
+# whose redacted keys find no name that spells no secret (``_RedactedKeys``).
+UNWRITABLE_RESULT = (
+    "[pr-loop-e2e: this Result block is omitted; written again, it would spell a secret or not be standard JSON]\n"
+)
+# The one failure of a scenario's report that cannot be written: an object of it whose redacted keys find no name that
+# spells no secret (``KeyNamesExhaustedError``), or a redacted value that no spelling writes without spelling one
+# (``RedactedSpellingsExhaustedError``). The rest of the report is left out, as it holds what came from outside.
+UNWRITABLE_REPORT = "the report is left out; written, its redacted keys or values would spell a secret or lose a member"
+# What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
+# within one token (``_spelled_across``).
+JSON_STRUCTURE = frozenset('"{}[],:')
+# A string literal in text that ``json.dumps`` wrote (``dumps_redacted``): no quote outside one is in it.
+JSON_LITERAL_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+# Writes each scalar and each chunk of a string of a redacted Result block as compactly as JSON allows (capped_json).
+# A float that is not finite (from a number too large for one, such as ``1e400``) is refused with ValueError, as
+# standard JSON has no spelling for it.
+COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+# Characters of a rewritten Result block that are joined into one string at a time (``capped_json``), so its many short
+# pieces are not each kept as a string object until the end, on any supported Python.
+JSON_BLOCK = 1 << 12
+# Characters of a string in a rewritten Result block that are escaped at a time, so a long string is given up once its
+# escaped text passes what is left of the limit, not after it is escaped whole.
+JSON_STRING_CHUNK = 1 << 10
 # The Actions control files: a step that writes one changes the environment, path, outputs, or summary of the job.
 ACTIONS_CONTROL_VARS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # Variables that name what the agent sandbox hides (agent_launcher), or a session service outside it.
@@ -248,7 +302,15 @@ class LiveGitHub:
             check=False,
         )
         if proc.returncode != 0:
-            msg = f"gh api {method} {path} failed: {proc.stderr.strip() or proc.stdout.strip()}"
+            # The diagnostic names the path as written before it was percent-encoded for sending (``ref_path``): a
+            # secret in an encoded ref is no longer spelled as itself, so redaction would not find it. gh's own message
+            # may quote the path encoded (the whole URL, the last component, or any part of it, encoded once or more),
+            # and no rewriting of that text is sure to give back the ref as written, so for such a path it is left out
+            # and only gh's exit status is shown.
+            if unquote(path) != path:
+                msg = f"gh api {method} {unquote(path)} failed with exit status {proc.returncode} ({ENCODED_PATH_NOTE})"
+            else:
+                msg = f"gh api {method} {path} failed: {proc.stderr.strip() or proc.stdout.strip()}"
             raise RuntimeError(msg)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
@@ -352,7 +414,9 @@ class LiveGitHub:
                 if matching:
                     identities = [{key: run[key] for key in IDENTITY_FIELDS} for run in matching]
                     return [identity for index, identity in enumerate(identities) if identity not in identities[:index]]
-                msg = f"checks on {commit} completed without a {conclusion} run: {runs}"
+                # Only what tells the runs apart is shown, each value from GitHub redacted before it is formatted.
+                seen = shown([{key: run[key] for key in ("name", "workflow", "conclusion")} for run in runs])
+                msg = f"checks on {commit} completed without a {conclusion} run: {seen}"
                 raise RuntimeError(msg)
             time.sleep(CHECK_POLL_SECONDS)
         msg = f"checks on {commit} did not complete within {timeout_seconds}s"
@@ -466,15 +530,32 @@ class LiveGitHub:
     def _read_pr(self, alias: str, number: int) -> tuple[JsonObject, list[JsonObject], list[JsonObject]]:
         """Read one PR, its reviews, and its CI evidence, and require that the PR did not move meanwhile.
 
+        The wait for GitHub's mergeability verdict (``_settled_pull``) comes first, and the reviews and CI evidence are
+        read only after it, so a review or a check that changes during the wait is what gets scored, not what was there
+        before it. The PR is read again after the evidence and must still have the same head, base, test-merge commit,
+        and branch refs as the read the evidence was taken for.
+
+        The evidence is scored only with a verdict that was already there when it was read. A PR whose mergeability was
+        decided before the evidence was read and is ``null`` again on the read after it (GitHub computing the same pair
+        again), or was still ``null`` at the bound of the wait and is decided only on the read after the evidence, is
+        not scored on that read: it becomes the first read of the next attempt, which waits for the verdict
+        (``_settled_pull``) if there is none yet and then reads the reviews and CI again.
+
         Returns:
             The PR view, its review views, and the latest evidence per target SHA and scope.
 
         Raises:
-            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes during every
-                attempt, so no stable set of evidence exists.
+            RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes, or its mergeability goes
+                from decided to ``null`` or from ``null`` to decided while the evidence is read, during every attempt,
+                so no stable set of evidence exists.
         """
+        carried: JsonObject | None = None  # a read after the evidence whose verdict the evidence was not read under
         for _ in range(SNAPSHOT_ATTEMPTS):
-            pr = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            first = carried or self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+            carried = None
+            pr = self._settled_pull(number, first)
+            if _evidence_binding(pr) != _evidence_binding(first):
+                continue  # the PR moved while its mergeability was awaited; its verdict belongs to another pair
             head, base, test_merge = pr["head"]["sha"], pr["base"]["sha"], pr.get("merge_commit_sha")
             compare = self.api("GET", f"/repos/{self.repo}/compare/{base}...{head}")
             targets = [("head", head)]
@@ -489,9 +570,14 @@ class LiveGitHub:
                 for scope, sha in targets
                 for item in (*self.check_runs(sha), *self.commit_statuses(sha))
             ]
-            again = self._settled_pull(number, pr)
+            again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
             if _evidence_binding(again) != _evidence_binding(pr):
                 continue  # the PR moved while it was read; what was read describes a head that is no longer live
+            if (again.get("mergeable") is None) != (pr.get("mergeable") is None):
+                # The verdict the evidence was read under is gone, or there was none and one came only now: read the
+                # evidence again under the next verdict.
+                carried = again
+                continue
             # The evidence is bound to SHAs and refs that did not change; the state is the latest one observed.
             view: JsonObject = {
                 "number": number,
@@ -507,25 +593,29 @@ class LiveGitHub:
                 "merge_coverage": coverage,
             }
             return view, [review_view(r) for r in reviews], latest_checks(evidence)
-        msg = f"{alias} (#{number}) changed head, base, test-merge commit, or branch during {SNAPSHOT_ATTEMPTS} reads"
+        msg = (
+            f"{alias} (#{number}) changed head, base, test-merge commit, or branch, or went between an undecided and a "
+            f"decided mergeability while its evidence was read, during {SNAPSHOT_ATTEMPTS} reads"
+        )
         raise RuntimeError(msg)
 
     def _settled_pull(self, number: int, pr: JsonObject) -> JsonObject:
-        """Read a PR again, repeating the read while GitHub has not computed its mergeability for the same pair.
+        """Read a PR again while GitHub has not computed its mergeability for the same pair, before evidence is read.
 
         GitHub answers ``mergeable: null`` until it has computed the test merge of the current base and head, so the
-        read is repeated (``MERGEABLE_ATTEMPTS`` times, ``MERGEABLE_POLL_SECONDS`` apart) until it is ``true`` or
+        read is repeated (up to ``MERGEABLE_ATTEMPTS`` times, ``MERGEABLE_POLL_SECONDS`` apart) until it is ``true`` or
         ``false``, or until the PR's head, base, test-merge commit, or a branch ref differs from ``pr`` (the caller
         then reads the PR again, as the verdict would belong to another pair).
 
         Args:
             number: The PR number.
-            pr: The read that the evidence was taken from.
+            pr: The first read of the PR.
 
         Returns:
-            The last read: with ``mergeable`` decided, or bound to another pair, or still undecided at the bound.
+            The last read (``pr`` itself when its mergeability is decided): with ``mergeable`` decided, or bound to
+            another pair, or still undecided at the bound.
         """
-        again = self.api("GET", f"/repos/{self.repo}/pulls/{number}")
+        again = pr
         for _ in range(MERGEABLE_ATTEMPTS):
             if again.get("mergeable") is not None or _evidence_binding(again) != _evidence_binding(pr):
                 break
@@ -551,6 +641,18 @@ class LiveGitHub:
         for alias, number in prs.items():
             live["pr"][alias], live["reviews"][alias], live["checks"][alias] = self._read_pr(alias, number)
         return live
+
+
+def ref_path(ref: str) -> str:
+    """Return a Git ref name as it is written in a REST path: each ``/``-separated component percent-encoded.
+
+    A branch name may hold characters that a URL treats specially (``release#2`` is a valid branch, but ``#`` starts a
+    fragment that never reaches GitHub, which would then act on ``release``), so the path names exactly this ref.
+
+    Returns:
+        The ref with every character other than letters, digits, ``_.-~``, and ``/`` percent-encoded.
+    """
+    return quote(ref, safe="/")
 
 
 def _evidence_binding(pr: JsonObject) -> tuple[object, ...]:
@@ -712,9 +814,9 @@ class OperatorRepo:
             return
         for number in self.prs.values():
             self.github.api("PATCH", f"/repos/{self.repo}/pulls/{number}", {"state": "closed"})
-        refs = self.github.api_pages("GET", f"/repos/{self.repo}/git/matching-refs/heads/{self.prefix}/")
+        refs = self.github.api_pages("GET", f"/repos/{self.repo}/git/matching-refs/{ref_path(f'heads/{self.prefix}/')}")
         for ref in refs:
-            self.github.api("DELETE", f"/repos/{self.repo}/git/{ref['ref']}")
+            self.github.api("DELETE", f"/repos/{self.repo}/git/{ref_path(ref['ref'])}")
         log(f"closed {len(self.prs)} PR(s) and deleted {len(refs)} branch(es) under {self.prefix}/ in {self.repo}")
 
 
@@ -798,36 +900,720 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     if isinstance(value, list):
         return [redact(item, secrets) for item in cast("list[JsonValue]", value)]
     if isinstance(value, dict):
-        return {
-            cast("str", redact(key, secrets)): redact(item, secrets) for key, item in cast("JsonObject", value).items()
-        }
+        members = cast("JsonObject", value)
+        keys = {key: cast("str", redact(key, secrets)) for key in members}
+        # A key that redacting changes may become one that another key of the object has (two token-shaped keys both
+        # become ``[REDACTED]``); it is then given a name no other key has, so no member is lost.
+        names = _RedactedKeys({key for key, new in keys.items() if new == key}, secrets)
+        redacted: JsonObject = {}
+        for key, item in members.items():
+            new = keys[key]
+            if new != key:
+                new = names.name() if new in names.taken else new
+                names.taken.add(new)
+            redacted[new] = redact(item, secrets)
+        return redacted
     return value
 
 
-def redact_transcript(text: str, secrets: Sequence[str]) -> str:
+def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_TRANSCRIPT) -> str:
     r"""Redact an agent's output stream, decoding what it wrote as JSON before secrets are looked for in it.
 
     JSON can spell one string in many ways (``\u0026`` for ``&``, ``\/`` for any ``/``, upper- or lower-case hex), so
     no list of spellings covers what a reader gets back by decoding it. Each ``RESULT_BLOCK_RE`` block that is valid
-    JSON is therefore decoded, redacted (``redact``), and written again with ``json.dumps``; then every JSON string
-    literal elsewhere (in a block that is not valid JSON, or in other output) whose decoded value holds a secret is
-    replaced by the literal of its redacted value; finally the text as a whole is redacted.
+    JSON is therefore decoded, redacted (``redact``), and written again compactly (``COMPACT_JSON``); it and its fence
+    lines are then left as they are, since the text replacement below would also replace a number or the fence's info
+    string that happens to equal a secret and leave a block that no longer reads as a Result. Everything else (the
+    output around those blocks, and any block that is not valid JSON) is redacted as prose (``_redacted_prose``), but
+    for the line ends next to the fences (``_fenced_prose``), and so is the part of it that a secret spells together
+    with those line ends and the fence lines stored next to it (``_masked_edges``).
+
+    What is stored is bounded as well as what was read: a block is written a piece at a time and given up once it
+    passes what is left of ``limit`` after the text before it and its fences, so a small deeply nested block never
+    becomes a large string and is either stored whole or not at all, and the redacted text is cut where it would pass
+    ``limit``, with ``TRANSCRIPT_CUT`` saying so (after the ``limit`` characters, which do not count it), cut back
+    further before any secret that its last characters would spell with the note's line end (``_CappedText.cut``), and
+    before the whole of a stored body where that would cut into it. A block that
+    decodes but is too deeply nested to redact or write again is stored as ``UNREDACTABLE_RESULT`` between its fences,
+    and one whose rewritten text spells a secret across its tokens, or across its edges with the text stored around it
+    (``_spelled_across``: the text before it, its fence lines, and the prose after it up to the next block's opening
+    fence), or that holds a number standard JSON cannot write as it decodes (``1e400``, an infinite float), as
+    ``UNWRITABLE_RESULT``, the note with its line end and closing fence whole or not at all, like a body; it is valid
+    JSON, so redacting it as prose would replace a number that equals a secret and leave text that no longer reads as
+    JSON. A note is checked against the text stored around it as a body is: the prose before the block is redacted
+    where a secret runs from it through the opening fence into the note, or on through the note to the closing fence
+    and what follows it (the fences and the note are kept), and a note that still spells a secret with the text stored
+    around it (the fence lines) is not stored, the text being cut there.
+
+    Args:
+        text: The output stream.
+        secrets: The values to redact.
+        limit: The most characters of redacted output that are kept, not counting the ``TRANSCRIPT_CUT`` note.
 
     Returns:
         The text, with no secret left in it as written or as any JSON string in it decodes.
     """
+    stored = _CappedText(limit, secrets)
+    # The most characters on either side of a body that a secret spanning one of its edges can take.
+    reach = max((len(secret) for secret in secrets), default=1) - 1
+    blocks = _decoded_blocks(text)
+    current = next(blocks, None)
+    prose = _fenced_prose(
+        text[: len(text) if current is None else current[0].start()],
+        secrets,
+        after_fence=False,
+        before_fence=current is not None,
+    )
+    while current is not None:
+        block, value = current
+        following = next(blocks, None)
+        opening, closing = _opening_fence(block), text[block.end(1) : block.end()]
+        leading = prose
+        masked = _masked_edges(stored.tail(reach), leading, opening[:reach], secrets)
+        if len(masked) + len(opening) > stored.room():
+            stored.add(masked, opening)
+            return stored.text()
+        # What is stored after the body: its line end, the closing fence, the prose up to the next block, and that
+        # block's opening fence, which a secret starting in the body may reach as well.
+        prose = _fenced_prose(
+            text[block.end() : len(text) if following is None else following[0].start()],
+            secrets,
+            after_fence=True,
+            before_fence=following is not None,
+        )
+        # What is left after the text before the block; the body (or the note for it), its line end, and the closing
+        # fence must fit together, or none of them is stored.
+        after = ("\n" + closing + prose[:reach] + ("" if following is None else _opening_fence(following[0])))[:reach]
+        written, note = _rewritten(
+            value,
+            stored.room() - len(masked) - len(opening) - len(closing) - 1,
+            stored.tail(reach) + _tail(masked, reach) + opening,
+            after,
+            secrets,
+        )
+        if note is not None:
+            # The note stands for the body, so it is checked as a body is: the prose before the block is redacted again
+            # where a secret runs from it through the opening fence into the note, and on through the note's line end,
+            # the closing fence, and what follows it; a note still spelled into a secret with what is stored around it
+            # (a fence line) is not stored, the text being cut there instead.
+            masked = _masked_edges(stored.tail(reach), leading, (opening + note[:-1] + after)[:reach], secrets)
+            written = (
+                note[:-1]
+                if len(masked) + len(opening) + len(note) + len(closing) <= stored.room()
+                and not _spelled_across(stored.tail(reach) + _tail(masked, reach) + opening, note[:-1], after, secrets)
+                else None
+            )
+        # The body, its line end, and the closing fence are one piece, left out whole if the text is cut back into it.
+        if not stored.add(masked, opening) or not stored.add_whole(
+            None if written is None else written + "\n" + closing
+        ):
+            return stored.text()
+        current = following
+    stored.add(_masked_edges(stored.tail(reach), prose, "", secrets))
+    return stored.text()
+
+
+def _rewritten(
+    value: JsonValue, room: int, before: str, after: str, secrets: Sequence[str]
+) -> tuple[str | None, str | None]:
+    """Write a decoded Result body again (``capped_json``) within ``room``, or choose the note that stands for it.
+
+    ``before`` and ``after`` are the text stored around the body that a secret spanning its edges can reach
+    (``_spelled_across``).
+
+    Returns:
+        The rewritten body (``None`` when it does not fit) and no note, or no body and ``UNREDACTABLE_RESULT`` (nested
+        too deeply to redact) or ``UNWRITABLE_RESULT`` (a number standard JSON cannot write, or a secret spelled across
+        its tokens or edges).
+    """
+    try:
+        written = capped_json(redact(value, secrets), room, secrets)
+    except RecursionError:
+        return None, UNREDACTABLE_RESULT
+    except ValueError:  # a number standard JSON cannot write as it decodes (``COMPACT_JSON``), or no key name fits
+        return None, UNWRITABLE_RESULT
+    if written is not None and _spelled_across(before, written, after, secrets):
+        return None, UNWRITABLE_RESULT
+    return written, None
+
+
+def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -> str:
+    """Redact the part of redacted prose that a secret spells together with the fences stored around it.
+
+    The fence lines are stored as they are, so a secret that starts in the text stored before the prose (the closing
+    fence of the block before it) or ends in the text stored after it (the opening fence of the next block), as
+    ``prefix`` and an opening fence's backticks do, is redacted by replacing the characters of the prose it spans;
+    the fences are kept. The line end the prose starts with after a closing fence, and the one it ends with before an
+    opening fence, are kept with the fence, so each fence stays a line of its own and ``RESULT_BLOCK_RE`` still finds
+    the block; a secret spelled only by a fence and its line end is kept, like the fence lines themselves. ``before``
+    and ``after`` need only hold the characters a secret can reach into them.
+
+    A ``[REDACTED]`` put in may itself spell a secret with the text around it (``victim42`` before it, when
+    ``victim42[REDACTED]`` is one), so the text around each is looked at again (``_Edges.respelled``), and the run
+    widened to the prose that such a secret spans, until none does; one spelled only by ``[REDACTED]`` and the kept
+    fences and line ends leaves no prose to replace and is kept, like a fence line.
+
+    Returns:
+        The prose, with each run of characters that such a secret spans replaced by ``[REDACTED]``.
+    """
+    # The part of the prose that may be replaced: all of it but a line end kept with the fence next to it.
+    first = int(bool(before) and prose.startswith("\n"))
+    last = len(prose) - int(bool(after) and prose.endswith("\n", first))
+    # The runs of the prose that some secret spans, merged where they overlap or touch, as offsets into the prose.
+    runs: list[tuple[int, int]] = []
+    for start, stop in secret_spans(before + prose + after, secrets):
+        low, high = max(start - len(before), first), min(stop - len(before), last)
+        if low >= high:  # within a fence and its line end: it is kept, like the fence lines themselves
+            continue
+        if runs and low <= runs[-1][1]:
+            runs[-1] = (runs[-1][0], max(runs[-1][1], high))
+        else:
+            runs.append((low, high))
+    edges = _Edges(before, prose, after, (first, last), max((len(secret) for secret in secrets), default=1) - 1)
+    pending = list(runs)
+    while pending:
+        run = pending.pop()
+        index = bisect.bisect_left(runs, run)
+        if index == len(runs) or runs[index] != run:  # merged into a wider run since, which is looked at itself
+            continue
+        widened = edges.respelled(runs, index, secrets)
+        if widened is not None:
+            pending += [run, _merged(runs, widened)]
     pieces: list[str] = []
-    last = 0
+    kept = 0
+    for low, high in runs:
+        pieces += [prose[kept:low], REDACTED]
+        kept = high
+    return "".join([*pieces, prose[kept:]])
+
+
+@dataclass(frozen=True)
+class _Edges:
+    """The prose that ``_masked_edges`` redacts, with the text stored around it, to look again at what it leaves."""
+
+    before: str
+    prose: str
+    after: str
+    bounds: tuple[int, int]  # the part of the prose that may be replaced
+    reach: int  # the most characters on either side of a ``[REDACTED]`` that a secret spanning it can take
+
+    def respelled(self, runs: list[tuple[int, int]], index: int, secrets: Sequence[str]) -> tuple[int, int] | None:
+        """Return the prose that a secret spells anew with the ``[REDACTED]`` put in for ``runs[index]``.
+
+        The text that the runs leave within ``reach`` of that ``[REDACTED]`` is looked at; a secret in it that holds a
+        character of the prose not yet replaced, or spans two runs, spans prose that is to be replaced as well. One
+        within a single ``[REDACTED]`` and the text kept around it (the fences and the line ends next to them) leaves
+        nothing more to replace.
+
+        Returns:
+            The run of the prose from the first to the last character that the first such secret spans, its runs
+            included whole; ``None`` when there is none.
+        """
+        text, origins = self._window(runs, index)
+        for start, stop in secret_spans(text, secrets):
+            spanned = [origin for origin in origins[start:stop] if origin is not None]
+            if spanned:
+                widened = (min(low for low, _ in spanned), max(high for _, high in spanned))
+                found = bisect.bisect_left(runs, widened)
+                if found == len(runs) or runs[found] != widened:
+                    return widened
+        return None
+
+    def _window(self, runs: list[tuple[int, int]], index: int) -> tuple[str, list[tuple[int, int] | None]]:
+        """Return the text the runs leave around the ``[REDACTED]`` of ``runs[index]``, out to ``reach`` either side.
+
+        Returns:
+            The text, and for each of its characters the run of the prose it stands for: the character itself, or the
+            run a ``[REDACTED]`` replaces; ``None`` for one that is kept (from ``before``, ``after``, or a line end kept
+            with a fence).
+        """
+        low, high = runs[index]
+        left: list[tuple[str, int | tuple[int, int] | None]] = []  # nearest first
+        need, at, other = self.reach, low, index - 1
+        while need > 0:
+            start = max(runs[other][1] if other >= 0 else 0, at - need)
+            left.append((self.prose[start:at], start))
+            need, at = need - (at - start), start
+            if need <= 0:
+                break
+            if other < 0:
+                left.append((self.before[max(0, len(self.before) - need) :], None))
+                break
+            left.append((REDACTED, runs[other]))
+            need, at, other = need - len(REDACTED), runs[other][0], other - 1
+        right: list[tuple[str, int | tuple[int, int] | None]] = []
+        need, at, other = self.reach, high, index + 1
+        while need > 0:
+            stop = min(runs[other][0] if other < len(runs) else len(self.prose), at + need)
+            right.append((self.prose[at:stop], at))
+            need, at = need - (stop - at), stop
+            if need <= 0:
+                break
+            if other == len(runs):
+                right.append((self.after[:need], None))
+                break
+            right.append((REDACTED, runs[other]))
+            need, at, other = need - len(REDACTED), runs[other][1], other + 1
+        pieces = [*reversed(left), (REDACTED, runs[index]), *right]
+        origins: list[tuple[int, int] | None] = []
+        for piece, origin in pieces:
+            if isinstance(origin, int):
+                first, last = self.bounds
+                origins += [(i, i + 1) if first <= i < last else None for i in range(origin, origin + len(piece))]
+            else:
+                origins += [origin] * len(piece)
+        return "".join(piece for piece, _ in pieces), origins
+
+
+def _merged(runs: list[tuple[int, int]], run: tuple[int, int]) -> tuple[int, int]:
+    """Put a run of the prose into the ordered runs, merged with each that it overlaps or touches.
+
+    The run holds at least one of them (``_Edges.respelled``).
+
+    Returns:
+        The merged run.
+    """
+    start = bisect.bisect_left(runs, run[0], key=operator.itemgetter(1))
+    stop = bisect.bisect_right(runs, run[1], key=operator.itemgetter(0))
+    merged = (min(run[0], runs[start][0]), max(run[1], runs[stop - 1][1]))
+    runs[start:stop] = [merged]
+    return merged
+
+
+def _fenced_prose(prose: str, secrets: Sequence[str], *, after_fence: bool, before_fence: bool) -> str:
+    """Redact prose (``_redacted_prose``) but for the line end it starts with after a fence or ends with before one.
+
+    Such a line end is what keeps the fence next to it a line of its own, so replacing it along with a secret that ends
+    or starts with it (``prefix`` and that line end, before an opening fence) would join the fence to the prose, and
+    the block would no longer be found. It is kept out of the text replaced here and put back as it was; a secret that
+    spans it is then looked for with it and the fence included, and the rest of the prose it spans is replaced
+    (``_masked_edges``).
+
+    Returns:
+        The redacted prose, with the line ends next to the fences around it as they were.
+    """
+    first = int(after_fence and prose.startswith("\n"))
+    last = len(prose) - int(before_fence and prose.endswith("\n", first))
+    return prose[:first] + _redacted_prose(prose[first:last], secrets) + prose[last:]
+
+
+def _opening_fence(block: re.Match[str]) -> str:
+    """Return the opening fence line of a ``RESULT_BLOCK_RE`` block, its line end included."""
+    return block.string[block.start() : block.start(1)]
+
+
+def _decoded_blocks(text: str) -> Iterator[tuple[re.Match[str], JsonValue]]:
+    """Yield each ``RESULT_BLOCK_RE`` block of ``text`` that is valid JSON, with the value it decodes to.
+
+    A block that is not JSON is left to the prose around it, whose string literals are redacted one by one.
+
+    Yields:
+        The block and its value, in order.
+    """
     for block in RESULT_BLOCK_RE.finditer(text):
         try:
             value = json.loads(block.group(1))
         except (ValueError, RecursionError):
-            continue  # not JSON: its string literals are redacted one by one below
-        pieces += [text[last : block.start(1)], json.dumps(redact(value, secrets), indent=2) + "\n"]
-        last = block.end(1)
-    text = "".join([*pieces, text[last:]])
-    text = JSON_STRING_RE.sub(lambda literal: _redacted_literal(literal.group(0), secrets), text)
-    return cast("str", redact(text, secrets))
+            continue
+        yield block, value
+
+
+def _spelled_across(before: str, body: str, after: str, secrets: Sequence[str]) -> bool:
+    """Return whether a rewritten Result body spells a secret other than within one of its tokens or fence lines.
+
+    ``capped_json`` redacts every string literal (quotes included) that spells a secret, so a secret still spelled in
+    the body is either within one scalar (a number equal to a secret, which is kept) or within a ``"[REDACTED]"``
+    literal (or a key's ``_RedactedKeys`` name, which spells no other), and then it holds none of ``JSON_STRUCTURE``,
+    or it spans tokens, as ``alpha":"bravo`` does in ``{"alpha":"bravo"}``. A secret may also start in the text stored
+    before the body (``before``: the opening fence line and what precedes it) and end in the body, or start in the body
+    and end in what is stored after it (``after``: its line end, the closing fence, and the prose that follows), or,
+    when the body is shorter than it, start before the body, run through all of it, and end after it: what follows
+    ``before`` is therefore looked at as the start of the body and ``after`` together. Only the last characters of
+    ``before`` and the first of ``after`` that a secret can reach are needed.
+
+    Returns:
+        Whether some secret is spelled across tokens or across the edges of the body.
+    """
+    return any(
+        (not JSON_STRUCTURE.isdisjoint(secret) and secret in body)
+        or _straddle(before, body[: len(secret) - 1] + after, secret) > 0
+        or _straddle(body, after, secret) > 0
+        for secret in secrets
+    )
+
+
+def _straddle(left: str, right: str, secret: str) -> int:
+    """Return how many of the last characters of ``left`` the first ``secret`` spelled across ``left + right`` takes.
+
+    Only the last ``len(secret) - 1`` characters of ``left`` and the first as many of ``right`` are looked at, so the
+    text is not joined; within them every occurrence spans the edge, and the first one starts in ``left`` if any does.
+
+    Returns:
+        The number of characters of ``left`` the earliest such occurrence takes, or 0 when none starts in ``left``.
+    """
+    lead = _tail(left, len(secret) - 1)
+    found = (lead + right[: len(secret) - 1]).find(secret)
+    return len(lead) - found if -1 < found < len(lead) else 0
+
+
+def _tail(text: str, size: int) -> str:
+    """Return the last ``size`` characters of ``text``, or all of it when it is shorter (none when ``size`` is 0)."""
+    return text[max(0, len(text) - size) :]
+
+
+def capped_json(value: JsonValue, limit: int, secrets: Sequence[str] = ()) -> str | None:
+    r"""Return the compact JSON of a value, or ``None`` as soon as it is known to be longer than ``limit`` characters.
+
+    A string (value or key) whose literal as written here, quotes included, holds a secret is written as
+    ``[REDACTED]``: a string that decodes to no secret can still be spelled as one by its escapes (a line feed written
+    as ``\n`` spells a secret that holds a backslash and an ``n``) or by its quotes (a secret ``"DemoSet42"``), and
+    replacing the secret in the text would leave JSON that no longer decodes.
+
+    A float that is not finite, which standard JSON cannot spell, is refused as ``COMPACT_JSON`` refuses it (with
+    ``ValueError``).
+
+    It is otherwise the text ``COMPACT_JSON`` writes, written a piece at a time (``_CappedJson``): a string is escaped
+    ``JSON_STRING_CHUNK`` characters at a time and, unless it spells a secret, given up once its escaped text passes
+    what is left of ``limit``, so one long string is never escaped whole into memory, and the pieces are joined into a
+    string every ``JSON_BLOCK`` characters, so a value of many short items holds about as much memory as its text, not
+    one string object per piece until the end. (An ``io.StringIO`` does not do this on every supported Python: before
+    3.12, one written only at its end keeps each piece as a string until it holds 100,000 of them.)
+    """
+    writer = _CappedJson(limit, secrets)
+    try:
+        writer.value(value)
+    except _JsonTooLongError:
+        return None
+    return writer.text()
+
+
+class _JsonTooLongError(Exception):
+    """The JSON that ``_CappedJson`` writes has passed its limit."""
+
+
+class _CappedJson:
+    """Compact JSON written a piece at a time, up to a number of characters (``capped_json``)."""
+
+    def __init__(self, limit: int, secrets: Sequence[str]) -> None:
+        self.limit = limit
+        self.secrets = secrets
+        # The most characters of one escaped chunk that a secret can share with the next: one fewer than the longest.
+        self.overlap = max((len(secret) for secret in secrets), default=1) - 1
+        self.size = 0
+        self.blocks: list[str] = []
+        self.pending: list[str] = []
+        self.pending_size = 0
+
+    def value(self, value: JsonValue) -> None:
+        """Write a value as ``COMPACT_JSON`` would, stopping (``_JsonTooLongError``) as soon as it passes the limit."""
+        if isinstance(value, str):
+            self.string(value)
+        elif isinstance(value, list):
+            self.write("[")
+            for index, item in enumerate(cast("list[JsonValue]", value)):
+                self.write("," if index else "")
+                self.value(item)
+            self.write("]")
+        elif isinstance(value, dict):
+            members = cast("JsonObject", value)
+            names = _RedactedKeys(set(members), self.secrets)
+            self.write("{")
+            for index, (key, item) in enumerate(members.items()):
+                self.write("," if index else "")
+                self.string(key, names)
+                self.write(":")
+                self.value(item)
+            self.write("}")
+        else:
+            self.write(COMPACT_JSON.encode(value))
+
+    def string(self, text: str, names: _RedactedKeys | None = None) -> None:
+        """Write a string literal, escaped a chunk at a time and kept only while what is escaped so far fits.
+
+        JSON escapes each character on its own, so the chunks escape to the literal of the whole string. A literal that
+        spells a secret, quotes included, is written as the literal of ``REDACTED`` instead (of a name from ``names``
+        for a key, so that two keys of one object that both spell a secret stay two members), and that is the literal
+        that has to fit: one that would not fit is still escaped to its end, keeping only the last characters of each
+        piece that a secret spanning two pieces needs (``overlap``), and is given up only when it spells no secret.
+
+        Raises:
+            _JsonTooLongError: When the literal that would be written does not fit.
+        """
+        parts: list[str] | None = []
+        size = 0
+        tail = ""
+        for part in _literal_pieces(text):
+            window = tail + part
+            if any(secret in window for secret in self.secrets):
+                self.write(COMPACT_JSON.encode(REDACTED if names is None else names.name()))
+                return
+            tail = window[max(0, len(window) - self.overlap) :]
+            size += len(part)
+            if parts is not None and self.size + size > self.limit:
+                parts = None  # too long unless it is redacted: only looked through from here on
+            if parts is not None:
+                parts.append(part)
+        if parts is None:
+            raise _JsonTooLongError
+        self.write("".join(parts))
+
+    def fit(self, size: int) -> None:
+        """Require that ``size`` more characters fit.
+
+        Raises:
+            _JsonTooLongError: When they do not.
+        """
+        if self.size + size > self.limit:
+            raise _JsonTooLongError
+
+    def write(self, piece: str) -> None:
+        """Append a piece that fits; the pending pieces become one string every ``JSON_BLOCK`` characters."""
+        self.fit(len(piece))
+        self.size += len(piece)
+        self.pending.append(piece)
+        self.pending_size += len(piece)
+        if self.pending_size >= JSON_BLOCK:
+            self.blocks.append("".join(self.pending))
+            self.pending, self.pending_size = [], 0
+
+    def text(self) -> str:
+        """Return what has been written."""
+        return "".join([*self.blocks, *self.pending])
+
+
+def _literal_pieces(text: str) -> Iterator[str]:
+    """Yield the JSON string literal of ``text`` in pieces: a quote, each ``JSON_STRING_CHUNK`` chunk escaped, a quote.
+
+    Yields:
+        The pieces in order.
+    """
+    yield '"'
+    for start in range(0, len(text), JSON_STRING_CHUNK):
+        yield COMPACT_JSON.encode(text[start : start + JSON_STRING_CHUNK])[1:-1]
+    yield '"'
+
+
+class KeyNamesExhaustedError(ValueError):
+    """No name is left for a redacted key of an object that spells no secret (``_RedactedKeys``)."""
+
+
+class _RedactedKeys:
+    """The names given to the keys of one JSON object that are redacted, so that no two of its members share a key.
+
+    A key that spells a secret is written as ``[REDACTED]``, or, when the object has that key already, as the first of
+    ``[REDACTED-2]``, ``[REDACTED-3]``, ... that it does not have; a reader that decodes the object then still gets
+    every member, where two keys written alike would leave only the last. A name whose literal spells a secret that
+    ``REDACTED_LITERAL`` does not (``EDACTED-2`` would be one) is passed over; one that ``REDACTED_LITERAL`` spells is
+    spelled by every redacted string already.
+    """
+
+    def __init__(self, taken: set[str], secrets: Sequence[str]) -> None:
+        # The keys the object has, or will have, as written: every name given out is added.
+        self.taken = taken
+        self.secrets = [secret for secret in secrets if secret not in REDACTED_LITERAL]
+        self.number = 1  # the number of the next name to look at; 1 stands for ``[REDACTED]`` itself
+        self.skipped = 0  # how many names have been passed over for spelling a secret
+
+    def name(self) -> str:
+        """Return a name that no key of the object has, and take it.
+
+        When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over for spelling a secret (as every name does
+        when a secret is spelled by what they share, ``EDACTED-`` for one), ``pass_over`` raises
+        ``KeyNamesExhaustedError`` rather than two keys be written alike.
+
+        Returns:
+            The name, which spells no secret beyond those ``REDACTED_LITERAL`` spells.
+        """
+        while True:
+            name = REDACTED if self.number == 1 else f"[REDACTED-{self.number}]"
+            self.number += 1
+            if name in self.taken:
+                continue
+            literal = COMPACT_JSON.encode(name)
+            if any(secret in literal for secret in self.secrets):
+                self.pass_over()
+                continue
+            self.taken.add(name)
+            return name
+
+    def pass_over(self) -> None:
+        """Count a name passed over for spelling a secret, in its literal or with what is written next to it.
+
+        Raises:
+            KeyNamesExhaustedError: When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over.
+        """
+        self.skipped += 1
+        if self.skipped > MAX_SKIPPED_KEY_NAMES:
+            msg = "no name for a redacted key spells no secret"
+            raise KeyNamesExhaustedError(msg)
+
+
+class RedactedSpellingsExhaustedError(ValueError):
+    """No spelling of a redacted value (``redacted_spelling``) is written without spelling a secret."""
+
+
+def redacted_spelling(number: int) -> str:
+    r"""Return the ``number``-th way to write ``REDACTED`` as a JSON string literal, each of which decodes to it.
+
+    The bits of ``number`` tell which characters are written as ``\uXXXX`` escapes, in ``REDACTED_ESCAPE_ORDER``; the
+    0th is ``REDACTED_LITERAL``, and the 1st writes the closing ``]`` as ``\u005d``.
+
+    Raises:
+        RedactedSpellingsExhaustedError: When ``number`` is past the last way, every one having been passed over.
+    """
+    if number >= 1 << len(REDACTED_ESCAPE_ORDER):
+        msg = "no spelling of a redacted value spells no secret"
+        raise RedactedSpellingsExhaustedError(msg)
+    escaped = {position for bit, position in enumerate(REDACTED_ESCAPE_ORDER) if number >> bit & 1}
+    inner = "".join(f"\\u{ord(char):04x}" if index in escaped else char for index, char in enumerate(REDACTED))
+    return f'"{inner}"'
+
+
+class _CappedText:
+    """Text put together from pieces up to a number of characters, cut with ``TRANSCRIPT_CUT`` where it passes it."""
+
+    def __init__(self, limit: int, secrets: Sequence[str] = ()) -> None:
+        self.limit = limit
+        self.secrets = secrets
+        self.pieces: list[str] = []
+        self.size = 0
+        # The indices of the pieces that are kept whole or left out whole (``add_whole``).
+        self.whole: set[int] = set()
+
+    def add(self, *pieces: str | None) -> bool:
+        """Append pieces in order; ``None`` stands for one that is already known to pass the limit.
+
+        Returns:
+            Whether every piece fits; when one does not, the part of it that fits and the cut note end the text.
+        """
+        for piece in pieces:
+            if piece is None or self.size + len(piece) > self.limit:
+                self.pieces.append("" if piece is None else piece[: self.limit - self.size])
+                self.cut()
+                return False
+            self.pieces.append(piece)
+            self.size += len(piece)
+        return True
+
+    def add_whole(self, piece: str | None) -> bool:
+        """Append a piece (``add``) that the caller knows to fit, and that is left out whole if the text is cut into it.
+
+        A Result body, its line end, and its closing fence are such a piece: it is stored whole or not at all, and a
+        cut (``cut``) that would end inside it ends before it instead.
+
+        Returns:
+            Whether the piece fits; ``None`` stands for one that does not, and the cut note then ends the text.
+        """
+        if piece is not None:
+            self.whole.add(len(self.pieces))
+        return self.add(piece)
+
+    def cut(self) -> None:
+        """End the text with ``TRANSCRIPT_CUT``, first cutting it back before any secret it would spell with the note.
+
+        The text is cut at the limit, not where its own words end, so its last characters and the note's first ones
+        (its line end) can spell a secret that the text as read did not (``prefix42`` and a line end, where the text
+        read ``prefix42X``). Each such secret is left out by cutting the text back to where the earliest one starts,
+        until none is spelled across that edge; the note is kept, and it still gives the limit. Where that is inside a
+        piece kept whole (``add_whole``: a Result body with its line end and closing fence), the whole piece is left
+        out, so no part of a body is stored without the rest. Only where the last piece now ends is updated while the
+        text is cut back, and the piece is sliced there once, so cutting back one character at a time does not copy
+        the text each time.
+        """
+        note = TRANSCRIPT_CUT.format(limit=self.limit)
+        reach = max((len(secret) for secret in self.secrets), default=1) - 1
+        end = len(self.pieces[-1])  # the text is the pieces before the last one and the first ``end`` of the last
+        while taken := max((_straddle(self.tail(reach, end), note, secret) for secret in self.secrets), default=0):
+            while taken > end or (taken > 0 and len(self.pieces) - 1 in self.whole):
+                taken -= end
+                self.pieces.pop()
+                end = len(self.pieces[-1])
+            end -= max(taken, 0)
+        self.pieces[-1] = self.pieces[-1][:end]
+        self.pieces.append(note)
+
+    def room(self) -> int:
+        """Return how many more characters fit before the limit."""
+        return self.limit - self.size
+
+    def tail(self, size: int, end: int | None = None) -> str:
+        """Return the last ``size`` characters put together so far, or all of them when there are fewer.
+
+        With ``end``, the last piece counts only up to its first ``end`` characters, and only the part of it that is
+        returned is sliced from it.
+        """
+        pieces: list[str] = []
+        count = 0
+        last = len(self.pieces) - 1
+        for index in range(last, -1, -1):
+            if count >= size:
+                break
+            piece = self.pieces[index]
+            if index == last and end is not None:
+                piece = piece[max(0, end - size) : end]
+            pieces.append(piece)
+            count += len(piece)
+        return _tail("".join(reversed(pieces)), size)
+
+    def text(self) -> str:
+        """Return the text put together so far."""
+        return "".join(self.pieces)
+
+
+def _redacted_prose(text: str, secrets: Sequence[str]) -> str:
+    """Redact output that is not a decoded Result block: each JSON string literal as it decodes, then the text.
+
+    A reader may start decoding at any quote, and prose can hold a quote that closes nothing (``note "oops`` before a
+    JSON object), so literals are not paired from the left: every quote that is not inside an escape ends the literal
+    that started at the earliest quote since the previous such quote (or since the last character no literal can hold),
+    and starts the next one. A literal that starts later and ends at the same quote decodes to a suffix of that one, so
+    it holds a secret only when that one does. Each literal whose decoded value holds a secret is replaced by the
+    literal of its redacted value, keeping the quote it ends at for the literal that starts there; then the text as a
+    whole is redacted (``redact``).
+
+    Replacing a secret in the text can make a literal that was not one before (a tab, which no literal spans, inside a
+    secret that is replaced), or end one elsewhere, so the literals of the redacted text are gone through again, and
+    each whose decoded value still holds a secret is replaced by ``REDACTED_LITERAL`` whole. That holds no quote,
+    backslash, or control character, so the literals of the text stay where they were and none of the others changes.
+
+    Returns:
+        The redacted text, in which no JSON string literal decodes to a value that holds a secret.
+    """
+    literals_redacted = _replaced_literals(text, lambda literal: _redacted_literal(literal, secrets))
+    redacted = cast("str", redact(literals_redacted, secrets))
+    return _replaced_literals(
+        redacted,
+        lambda literal: literal if _redacted_literal(literal, secrets) == literal else REDACTED_LITERAL,
+    )
+
+
+def _replaced_literals(text: str, replace: Callable[[str], str]) -> str:
+    """Return the text with each JSON string literal in it (``_redacted_prose``) replaced by what ``replace`` gives.
+
+    ``replace`` takes a literal and returns it or another literal; a literal that is replaced keeps the quote it ends
+    at, as the opening quote of the literal that starts there.
+
+    Returns:
+        The text, with the literals replaced.
+    """
+    pieces: list[str] = []
+    last = 0
+    start: int | None = None  # where the earliest literal that is still open starts
+    for token in JSON_TOKEN_RE.finditer(text):
+        if token.group() == '"':
+            if start is not None:
+                literal = text[start : token.end()]
+                replaced = replace(literal)
+                if replaced != literal:
+                    pieces += [text[last:start], replaced[:-1]]
+                    last = token.start()  # the closing quote stays, as the opening quote of the next literal
+            start = token.start()
+        elif token.group() == '\\"':
+            start = token.start() + 1 if start is None else start
+        elif len(token.group()) == 1:
+            start = None  # a stray backslash or a control character: no literal spans it
+    pieces.append(text[last:])
+    return "".join(pieces)
 
 
 def _redacted_literal(literal: str, secrets: Sequence[str]) -> str:
@@ -849,6 +1635,259 @@ def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
         The redacted report.
     """
     return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
+
+
+def report_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
+    """Return whether a string of a report is one the harness owns: a key of the report or a ``HARNESS_REPORT_FIELDS``.
+
+    It is told by where the string is, not by its text: an outside value spelled like one of them (a failure that
+    reads ``failures``) is redacted like any other.
+
+    Args:
+        path: The keys and indexes that lead to the string from the top of the report (``_string_positions``).
+        is_key: Whether the string is the key of the member at ``path`` rather than the value there.
+
+    Returns:
+        Whether ``dumps_redacted`` leaves the string as it is in ``report.json``.
+    """
+    return len(path) == 1 and (is_key or path[0] in HARNESS_REPORT_FIELDS)
+
+
+def summary_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
+    """Return whether a string of the summary is the harness's own: a scenario ID, a key of its entry, or its outcome.
+
+    The failures are a redacted report's, written again; like ``report_kept``, the position decides, not the text.
+
+    Args:
+        path: The keys and indexes that lead to the string from the top of the summary (``_string_positions``).
+        is_key: Whether the string is the key of the member at ``path`` rather than the value there.
+
+    Returns:
+        Whether ``dumps_redacted`` leaves the string as it is in ``summary.json``.
+    """
+    match path:
+        case (_,):
+            return is_key
+        case (_, member):
+            return is_key or member == "outcome"
+        case _:
+            return False
+
+
+def dumps_redacted(
+    value: JsonValue, secrets: Sequence[str], kept: Callable[[tuple[str | int, ...], bool], bool]
+) -> str:
+    r"""Return ``json.dumps(value, indent=2)`` and a line end, each string literal that helps spell a secret redacted.
+
+    The value is redacted already (``redact``), but JSON writes each string again, escaped and between quotes, and puts
+    tokens next to each other, so its text can spell a secret that no string holds: a line feed is written as ``\n``
+    (a secret ``Demo\nSet42`` with a backslash and an ``n``), a secret may hold the quotes around a string, or run from
+    a key into its value. Every string literal (key or value) that some occurrence of a secret in the text overlaps is
+    therefore written as ``"[REDACTED]"`` instead (a key as a name that no other key of its object has,
+    ``_RedactedKeys``, so a reader still gets every member), until none does but those that ``kept`` names by their
+    position (the harness's own, which stay as they are, so a secret equal to one of them cannot change the report or
+    the summary), and each value is replaced at most once. A key that is written as such a name is looked at again in
+    the text as written: a secret that ``REDACTED_LITERAL`` does not spell and that its literal helps spell (with the
+    colon and the number after it, ``EDACTED-2]": 2``) has it given the next name, until no such secret does or the
+    names run out (``KeyNamesExhaustedError``). A redacted value is looked at again in the same way: a secret that
+    ``REDACTED_LITERAL`` does not spell and that overlaps what is between its quotes (with the quote and comma after
+    it, ``ACTED]",``) has it written the next way that decodes to ``REDACTED`` (``redacted_spelling``, ``]`` as
+    ``\u005d`` first), until no such secret does or the ways run out (``RedactedSpellingsExhaustedError``); what a
+    reader decodes stays the same. What is still spelled is then made only of those strings, the quotes of the redacted
+    values, numbers, and JSON punctuation, or is spelled by ``REDACTED_LITERAL``.
+
+    The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
+    round takes time in proportion to the text and the occurrences, however many of them there are.
+
+    The text is looked through as it is saved, with its final line end, since a secret may end in that line end.
+
+    Args:
+        value: The redacted value to write.
+        secrets: The values to redact.
+        kept: Whether the string at a path (``_string_positions``), a key or the value there, is written as it is.
+
+    An object whose redacted keys find no name that spells no secret raises ``KeyNamesExhaustedError``
+    (``_RedactedKeys.pass_over``), and a redacted value that finds no such spelling raises
+    ``RedactedSpellingsExhaustedError`` (``redacted_spelling``).
+
+    Returns:
+        The JSON text, with its final line end.
+    """
+    text = json.dumps(value, indent=2) + "\n"
+    positions = list(_string_positions(value))
+    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order. A
+    # value that has been replaced is looked at again only as a redacted value (``spellings``); a key keeps being looked
+    # at as a name (``REDACTED_KEY_RE``).
+    replaceable = [not kept(path, is_key) for path, is_key in positions]
+    # The names for the redacted keys of each object (``_RedactedKeys``), by the path to the object.
+    names: dict[tuple[str | int, ...], _RedactedKeys] = {}
+    for path, is_key in positions:
+        if is_key:
+            names.setdefault(path[:-1], _RedactedKeys(set(), secrets)).taken.add(cast("str", path[-1]))
+    # The number of the spelling (``redacted_spelling``) each redacted value is written with, by its place in the order.
+    spellings = {
+        index: 0
+        for index, (literal, may) in enumerate(zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True))
+        if may and not positions[index][1] and literal.group() == REDACTED_LITERAL
+    }
+    while True:
+        hit = _hit_literals(text, replaceable, positions, spellings, secrets)
+        if not hit:
+            return text
+        pieces: list[str] = []
+        last = 0
+        for index, literal in hit:
+            pieces += [text[last : literal.start()], _replacement(index, literal, positions[index], names, spellings)]
+            last = literal.end()
+        text = "".join([*pieces, text[last:]])
+
+
+def _hit_literals(
+    text: str,
+    replaceable: Sequence[bool],
+    positions: Sequence[tuple[tuple[str | int, ...], bool]],
+    spellings: Collection[int],
+    secrets: Sequence[str],
+) -> list[tuple[int, re.Match[str]]]:
+    """Return the literals that some occurrence of a secret overlaps, in order (``dumps_redacted``).
+
+    A key written as a name (``_is_key_name``), or what is between the quotes of a redacted value, is overlapped only by
+    a secret that ``REDACTED_LITERAL`` does not spell, as every name or spelling would spell that one again; any other
+    literal that may be replaced, by every secret.
+
+    Args:
+        text: The JSON text.
+        replaceable: Whether each literal may be replaced, in the order JSON writes them.
+        positions: Where each literal's string is, and whether it is a key (``_string_positions``), in that order.
+        spellings: The places in that order of the redacted values.
+        secrets: The values to redact.
+
+    Returns:
+        Each literal that is overlapped, with its place in the order JSON writes them, in order.
+    """
+    # Each literal looked at, and its place, by where the part of it that is looked at starts: all of it, or what is
+    # between the quotes of a redacted value.
+    candidates: dict[int, tuple[int, re.Match[str]]] = {}
+    named: list[re.Match[str]] = []
+    others: list[re.Match[str]] = []
+    for index, (literal, may) in enumerate(zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)):
+        looked_at = literal
+        if index in spellings:
+            looked_at = cast("re.Match[str]", LITERAL_INNER_RE.match(text, literal.start() + 1, literal.end() - 1))
+            named.append(looked_at)
+        elif not may:
+            continue
+        elif _is_key_name(positions[index][1], literal):
+            named.append(literal)
+        else:
+            others.append(literal)
+        candidates[looked_at.start()] = (index, literal)
+    name_secrets = [secret for secret in secrets if secret not in REDACTED_LITERAL]
+    overlapped = heapq.merge(
+        overlapped_literals(named, secret_spans(text, name_secrets)),
+        overlapped_literals(others, secret_spans(text, secrets)),
+        key=operator.methodcaller("start"),
+    )
+    return [candidates[part.start()] for part in overlapped]
+
+
+def _replacement(
+    index: int,
+    literal: re.Match[str],
+    position: tuple[tuple[str | int, ...], bool],
+    names: dict[tuple[str | int, ...], _RedactedKeys],
+    spellings: dict[int, int],
+) -> str:
+    """Return what a literal that a secret overlaps is written as instead (``dumps_redacted``), and take it.
+
+    A key is given a name no other key of its object has, so that the object keeps every member; a name that helps
+    spell a secret where it is written is passed over for the next. A value is written as ``REDACTED_LITERAL``; a
+    redacted value whose spelling helps spell a secret where it is written is spelled the next way, which decodes to
+    the same value.
+
+    Args:
+        index: The literal's place in the order JSON writes them.
+        literal: The literal.
+        position: Where its string is, and whether it is a key (``_string_positions``).
+        names: The names for the redacted keys of each object, by the path to the object.
+        spellings: The number of the spelling each redacted value is written with, by its place; the literal's is set.
+
+    Returns:
+        The literal to write instead.
+    """
+    path, is_key = position
+    if is_key:
+        if _is_key_name(is_key, literal):
+            names[path[:-1]].pass_over()
+        return json.dumps(names[path[:-1]].name())
+    spellings[index] = spellings[index] + 1 if index in spellings else 0
+    return redacted_spelling(spellings[index])
+
+
+def _is_key_name(is_key: bool, literal: re.Match[str]) -> bool:
+    """Return whether a literal is a key written as a name that ``_RedactedKeys`` gives (``REDACTED_KEY_RE``)."""
+    return is_key and REDACTED_KEY_RE.fullmatch(literal.group()) is not None
+
+
+def _string_positions(
+    value: JsonValue, path: tuple[str | int, ...] = ()
+) -> Iterator[tuple[tuple[str | int, ...], bool]]:
+    """Yield where each string of a value is, in the order ``json.dumps`` writes their literals.
+
+    Yields:
+        The keys and indexes that lead to the string, and whether it is the key of the member there (or the value).
+    """
+    if isinstance(value, str):
+        yield path, False
+    elif isinstance(value, list):
+        for index, item in enumerate(cast("list[JsonValue]", value)):
+            yield from _string_positions(item, (*path, index))
+    elif isinstance(value, dict):
+        for key, item in cast("JsonObject", value).items():
+            yield (*path, key), True
+            yield from _string_positions(item, (*path, key))
+
+
+def overlapped_literals(literals: Iterable[re.Match[str]], spans: Iterable[tuple[int, int]]) -> Iterator[re.Match[str]]:
+    """Yield each literal that some span overlaps, going through the literals and the spans once each, in order.
+
+    The literals are in order and apart; the spans are in order of where they start and may overlap one another. A span
+    that ends before a literal starts ends before every later literal starts too, so it is passed over for good; and
+    when the first span left starts after a literal ends, so does every later span.
+
+    Yields:
+        The literals that a span overlaps, in order.
+    """
+    pending = iter(spans)
+    span = next(pending, None)
+    for literal in literals:
+        while span is not None and span[1] <= literal.start():
+            span = next(pending, None)
+        if span is None:
+            return
+        if span[0] < literal.end():
+            yield literal
+
+
+def secret_spans(text: str, secrets: Sequence[str]) -> Iterator[tuple[int, int]]:
+    """Return where each occurrence of a secret in ``text`` starts and ends, in order of where it starts.
+
+    Returns:
+        The spans of every secret's occurrences, overlapping ones included, merged into one ordered stream.
+    """
+    return heapq.merge(*(_occurrences(text, secret) for secret in secrets))
+
+
+def _occurrences(text: str, secret: str) -> Iterator[tuple[int, int]]:
+    """Yield where each occurrence of ``secret`` in ``text`` starts and ends, overlapping ones included.
+
+    Yields:
+        The start and end of each occurrence, in order.
+    """
+    start = text.find(secret)
+    while start != -1:
+        yield start, start + len(secret)
+        start = text.find(secret, start + 1)
 
 
 def normalize_repo(value: str) -> str | None:
@@ -1543,18 +2582,18 @@ def _execute(
     report["live"] = live
     _grade_heads(scenario, target.github, fixture_dir, tmp / "grade", live, out_root)
     targets = [f"{target.repo}#{state.prs[alias]}" for alias in scenario["input"]["prs"]]
-    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted, before it
-    # is formatted, so a secret that formatting respells (repr doubles a backslash) never reaches a stored failure.
-    with diagnostics_redacted(lambda value: redact(value, secrets)):
-        result = parse_result(proc.stdout, targets)
-        report["result"] = public_result(result)
-        context = {
-            **ctx,
-            "target_prs": list(scenario["input"]["prs"]),
-            "result": index_prs(result, state.prs, target.repo),
-            "live": live,
-        }
-        failures.extend(evaluate(scenario["expect"], context))
+    # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted (the caller
+    # runs this under ``diagnostics_redacted``), before it is formatted, so a secret that formatting respells (repr
+    # doubles a backslash) never reaches a stored failure.
+    result = parse_result(proc.stdout, targets)
+    report["result"] = public_result(result)
+    context = {
+        **ctx,
+        "target_prs": list(scenario["input"]["prs"]),
+        "result": index_prs(result, state.prs, target.repo),
+        "live": live,
+    }
+    failures.extend(evaluate(scenario["expect"], context))
 
 
 # What a scenario's run writes into its directory; each name is removed when the run starts (in the directory of every
@@ -1810,16 +2849,34 @@ def _run_scenario(
     target = _make_target(scenario, args, tokens, run_id, withheld)
     report["repo"] = target.repo
     try:
-        with target, tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp:
+        # Every diagnostic of the run (the fixture's, the grader's, the Result's) shows an outside value redacted.
+        with (
+            target,
+            tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp,
+            diagnostics_redacted(lambda value: redact(value, secrets)),
+        ):
             _execute(scenario, args, target, Path(tmp), report, secrets, out)
     except Exception as exc:  # ruff: ignore[blind-except]
         # Record every failure, including cleanup, in the report instead of aborting the run.
         report["failures"].append(f"{type(exc).__name__}: {exc}")
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
-    report = redact_report(report, secrets)
-    write_output(out[1], "report.json", json.dumps(report, indent=2) + "\n")
-    return report
+    redacted: JsonObject
+    try:
+        redacted = redact_report(report, secrets)
+        text = dumps_redacted(redacted, secrets, report_kept)
+    except (KeyNamesExhaustedError, RedactedSpellingsExhaustedError):
+        # The report cannot be written without a secret or a lost member, so the scenario is an error, and its report
+        # holds only what the harness owns; the other scenarios still run, and the summary still names this one.
+        redacted = {
+            "scenario": report["scenario"],
+            "run_id": report["run_id"],
+            "outcome": "error",
+            "failures": [UNWRITABLE_REPORT],
+        }
+        text = dumps_redacted(redacted, secrets, report_kept)
+    write_output(out[1], "report.json", text)
+    return redacted
 
 
 def _credential_values(args: argparse.Namespace) -> frozenset[str]:
@@ -1909,7 +2966,7 @@ def _uninitialized(github: LiveGitHub, target: JsonObject) -> str:
     if not default_branch:
         return f"{target['full_name']} has no default branch; use an initialized repository"
     try:
-        github.api("GET", f"/repos/{target['full_name']}/git/ref/heads/{default_branch}")
+        github.api("GET", f"/repos/{target['full_name']}/git/ref/{ref_path(f'heads/{default_branch}')}")
     except RuntimeError as exc:
         return f"{target['full_name']} has no {default_branch} branch; use an initialized repository ({exc})"
     return ""
@@ -1977,7 +3034,8 @@ def _run_scenarios(
         out.record(scenario["id"] for scenario in scenarios)
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
         summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
-        write_output(out.fd, SUMMARY, json.dumps(summary, indent=2) + "\n")
+        known = collect_secrets(tokens, withheld, args.agent_env)
+        write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept))
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:
@@ -2014,7 +3072,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.repo:
         problem, args.repo = _resolve_target(args, tokens, withheld)
         if problem:
-            log(problem)
+            # The refusal can name what GitHub returned, such as the default branch, so known values are redacted.
+            log(cast("str", redact(problem, collect_secrets(tokens, withheld, args.agent_env))))
             return 2
     return _run_scenarios(scenarios, args, tokens, withheld)
 

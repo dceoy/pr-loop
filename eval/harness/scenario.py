@@ -546,6 +546,8 @@ def _check_push(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject
 
 def _check_open_pr(where: str, op: JsonObject, scope: _Scope, _scenario: JsonObject) -> list[str]:
     problems = [] if {op["head"], op["base"]} <= scope.pushed else [f"{where}: open_pr branches must be pushed first"]
+    if op["head"] == op["base"]:
+        problems.append(f"{where}: open_pr head and base are both {op['head']!r}; a PR needs two different branches")
     if op["alias"] in scope.aliases:
         problems.append(f"{where}: PR alias {op['alias']!r} is already defined")
     scope.aliases.add(op["alias"])
