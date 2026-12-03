@@ -1292,6 +1292,21 @@ class TestProxyAndJsonRedaction:
         assert set(known) <= set(secrets)
         return e2e.redact_transcript(self.FENCED_EMPTY_RESULT, secrets)
 
+    @staticmethod
+    def assert_one_empty_result_between_whole_fence_lines(stored: str, *known: str) -> None:
+        """Assert that no ``known`` value is left and the block is still found as ``parse_result`` finds it.
+
+        Both fences must stay lines of their own, and ``RESULT_BLOCK_RE`` (which, unlike ``result_block``, needs the
+        opening fence at the start of a line) must find exactly one block, which decodes to ``{}``.
+        """
+        assert not [value for value in known if value in stored]
+        lines = stored.splitlines()
+        assert lines.count("```json pr-loop-result") == 1
+        assert lines.count("```") == 1
+        assert lines.index("```") == lines.index("```json pr-loop-result") + 2
+        (found,) = result_module.RESULT_BLOCK_RE.findall(stored)
+        assert json.loads(found) == {}
+
     def test_a_secret_from_the_prose_into_the_opening_fence_is_redacted_in_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1302,9 +1317,8 @@ class TestProxyAndJsonRedaction:
         """
         known = "prefix\n```"
         stored = self.fenced_empty_result_with(monkeypatch, known)
-        assert known not in stored
-        assert stored == "[REDACTED]```json pr-loop-result\n{}\n```\nsuffix\n"
-        assert result_block(stored) == {}
+        assert stored == "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
 
     def test_a_secret_from_the_closing_fence_into_the_prose_is_redacted_in_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1312,17 +1326,17 @@ class TestProxyAndJsonRedaction:
         """A block's closing fence and the prose after it spell a secret; the prose part is redacted, the fence kept."""
         known = "```\nsuffix"
         stored = self.fenced_empty_result_with(monkeypatch, known)
-        assert known not in stored
-        assert stored == "prefix\n```json pr-loop-result\n{}\n```[REDACTED]\n"
-        assert result_block(stored) == {}
+        assert stored == "prefix\n```json pr-loop-result\n{}\n```\n[REDACTED]\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, known)
 
     def test_overlapping_secrets_across_a_fence_are_redacted_as_one_run_of_the_prose(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Two secrets that share prose before the opening fence leave one ``[REDACTED]`` for the prose they span."""
-        stored = self.fenced_empty_result_with(monkeypatch, "prefix\n```", "refix\n```j")
-        assert stored == "[REDACTED]```json pr-loop-result\n{}\n```\nsuffix\n"
-        assert result_block(stored) == {}
+        known = ("prefix\n```", "refix\n```j")
+        stored = self.fenced_empty_result_with(monkeypatch, *known)
+        assert stored == "[REDACTED]\n```json pr-loop-result\n{}\n```\nsuffix\n"
+        self.assert_one_empty_result_between_whole_fence_lines(stored, *known)
 
     def test_a_secret_within_a_fence_line_leaves_the_prose_next_to_it_as_it_is(self) -> None:
         """A secret spelled only by a fence line (its info string) is no reason to redact the prose next to that line.

@@ -963,16 +963,22 @@ def _masked_edges(before: str, prose: str, after: str, secrets: Sequence[str]) -
     The fence lines are stored as they are, so a secret that starts in the text stored before the prose (the closing
     fence of the block before it) or ends in the text stored after it (the opening fence of the next block), as
     ``prefix`` and an opening fence's backticks do, is redacted by replacing the characters of the prose it spans;
-    the fences are kept. ``before`` and ``after`` need only hold the characters a secret can reach into them.
+    the fences are kept. The line end the prose starts with after a closing fence, and the one it ends with before an
+    opening fence, are kept with the fence, so each fence stays a line of its own and ``RESULT_BLOCK_RE`` still finds
+    the block; a secret spelled only by a fence and its line end is kept, like the fence lines themselves. ``before``
+    and ``after`` need only hold the characters a secret can reach into them.
 
     Returns:
         The prose, with each run of characters that such a secret spans replaced by ``[REDACTED]``.
     """
+    # The part of the prose that may be replaced: all of it but a line end kept with the fence next to it.
+    first = int(bool(before) and prose.startswith("\n"))
+    last = len(prose) - int(bool(after) and prose.endswith("\n", first))
     # The runs of the prose that some secret spans, merged where they overlap or touch, as offsets into the prose.
     runs: list[tuple[int, int]] = []
-    for first, stop in secret_spans(before + prose + after, secrets):
-        low, high = max(first - len(before), 0), min(stop - len(before), len(prose))
-        if low >= high:  # within a fence: it is kept, like the fence lines themselves
+    for start, stop in secret_spans(before + prose + after, secrets):
+        low, high = max(start - len(before), first), min(stop - len(before), last)
+        if low >= high:  # within a fence and its line end: it is kept, like the fence lines themselves
             continue
         if runs and low <= runs[-1][1]:
             runs[-1] = (runs[-1][0], max(runs[-1][1], high))
