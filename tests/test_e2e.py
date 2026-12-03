@@ -1139,6 +1139,37 @@ class TestProxyAndJsonRedaction:
         saved = e2e.dumps_redacted(e2e.redact_report({"pr": {secrets[0]: 1}}, secrets), secrets, e2e.report_kept)
         assert json.loads(saved) == {"pr": {"[REDACTED-2]": 1}}
 
+    def test_a_redacted_value_that_spells_a_secret_with_what_follows_it_is_spelled_another_way(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A redacted value whose literal spells a secret with the quote and comma after it is written another way.
+
+        ``ACTED]",`` is passed to the agent, so it is a secret; the failure ``outside-value`` is redacted, and
+        ``"[REDACTED]",`` would spell it in the report and in the summary alike. The value is written with its ``]``
+        escaped, so neither file holds a passed value and both still decode to ``[REDACTED]``. When every spelling
+        would spell a secret (one runs into the ``[``, another into its escape), the report cannot be written.
+        """
+        passed = {"OUTSIDE_SETTING": "outside-value", "SPELLING_PART": 'ACTED]",'}
+        for name, value in passed.items():
+            monkeypatch.setenv(name, value)
+        secrets = e2e.collect_secrets({}, (), list(passed))
+        assert set(passed.values()) <= set(secrets)
+        report: JsonObject = {"scenario": "s", "run_id": "r", "outcome": "fail", "failures": ["outside-value", "other"]}
+        redacted = e2e.redact_report(report, secrets)
+        summary: JsonObject = {"s": {"outcome": "fail", "failures": redacted["failures"]}}
+        texts = [
+            e2e.dumps_redacted(redacted, secrets, e2e.report_kept),
+            e2e.dumps_redacted(summary, secrets, e2e.summary_kept),
+        ]
+        assert [value for value in passed.values() for text in texts if value in text] == []
+        assert [r'"[REDACTED\u005d",' in text for text in texts] == [True, True]
+        assert json.loads(texts[0]) == {**report, "failures": ["[REDACTED]", "other"]}
+        assert json.loads(texts[1]) == {"s": {"outcome": "fail", "failures": ["[REDACTED]", "other"]}}
+
+        secrets = ["outside-value", '[\n    "[', '\n    "\\u']
+        with pytest.raises(e2e.RedactedSpellingsExhaustedError, match="no spelling of a redacted value"):
+            e2e.dumps_redacted(e2e.redact_report({"failures": ["outside-value"]}, secrets), secrets, e2e.report_kept)
+
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""
         with result_module.diagnostics_redacted(lambda _value: "[REDACTED]"):

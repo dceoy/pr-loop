@@ -92,6 +92,12 @@ REDACTED_LITERAL = json.dumps(REDACTED)
 REDACTED_KEY_RE = re.compile(r'"\[REDACTED(?:-[0-9]+)?\]"')
 # The most names for the redacted keys of one object that are passed over for spelling a secret (``_RedactedKeys``).
 MAX_SKIPPED_KEY_NAMES = 1000
+# The characters of ``REDACTED`` in the order ``redacted_spelling`` writes them as ``\uXXXX`` escapes, by the bits of a
+# spelling's number: from both ends inwards, as a secret that runs into a redacted value from what is written next to it
+# overlaps its first or last characters.
+REDACTED_ESCAPE_ORDER = (9, 0, 8, 1, 7, 2, 6, 3, 5, 4)
+# What lies between the quotes of a string literal, matched within the literal's bounds (``dumps_redacted``).
+LITERAL_INNER_RE = re.compile(r".+", re.DOTALL)
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 # The user information of a URL (with or without a scheme): everything before the last ``@`` of its authority.
@@ -138,8 +144,9 @@ UNWRITABLE_RESULT = (
     "[pr-loop-e2e: this Result block is omitted; written again, it would spell a secret or not be standard JSON]\n"
 )
 # The one failure of a scenario's report that cannot be written: an object of it whose redacted keys find no name that
-# spells no secret (``KeyNamesExhaustedError``). The rest of the report is left out, as it holds what came from outside.
-UNWRITABLE_REPORT = "the report is left out; written, its redacted keys would spell a secret or lose a member"
+# spells no secret (``KeyNamesExhaustedError``), or a redacted value that no spelling writes without spelling one
+# (``RedactedSpellingsExhaustedError``). The rest of the report is left out, as it holds what came from outside.
+UNWRITABLE_REPORT = "the report is left out; written, its redacted keys or values would spell a secret or lose a member"
 # What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
 # within one token (``_spelled_across``).
 JSON_STRUCTURE = frozenset('"{}[],:')
@@ -1441,6 +1448,27 @@ class _RedactedKeys:
             raise KeyNamesExhaustedError(msg)
 
 
+class RedactedSpellingsExhaustedError(ValueError):
+    """No spelling of a redacted value (``redacted_spelling``) is written without spelling a secret."""
+
+
+def redacted_spelling(number: int) -> str:
+    r"""Return the ``number``-th way to write ``REDACTED`` as a JSON string literal, each of which decodes to it.
+
+    The bits of ``number`` tell which characters are written as ``\uXXXX`` escapes, in ``REDACTED_ESCAPE_ORDER``; the
+    0th is ``REDACTED_LITERAL``, and the 1st writes the closing ``]`` as ``\u005d``.
+
+    Raises:
+        RedactedSpellingsExhaustedError: When ``number`` is past the last way, every one having been passed over.
+    """
+    if number >= 1 << len(REDACTED_ESCAPE_ORDER):
+        msg = "no spelling of a redacted value spells no secret"
+        raise RedactedSpellingsExhaustedError(msg)
+    escaped = {position for bit, position in enumerate(REDACTED_ESCAPE_ORDER) if number >> bit & 1}
+    inner = "".join(f"\\u{ord(char):04x}" if index in escaped else char for index, char in enumerate(REDACTED))
+    return f'"{inner}"'
+
+
 class _CappedText:
     """Text put together from pieces up to a number of characters, cut with ``TRANSCRIPT_CUT`` where it passes it."""
 
@@ -1661,7 +1689,11 @@ def dumps_redacted(
     the summary), and each value is replaced at most once. A key that is written as such a name is looked at again in
     the text as written: a secret that ``REDACTED_LITERAL`` does not spell and that its literal helps spell (with the
     colon and the number after it, ``EDACTED-2]": 2``) has it given the next name, until no such secret does or the
-    names run out (``KeyNamesExhaustedError``). What is still spelled is then made only of those strings, the redacted
+    names run out (``KeyNamesExhaustedError``). A redacted value is looked at again in the same way: a secret that
+    ``REDACTED_LITERAL`` does not spell and that overlaps what is between its quotes (with the quote and comma after
+    it, ``ACTED]",``) has it written the next way that decodes to ``REDACTED`` (``redacted_spelling``, ``]`` as
+    ``\u005d`` first), until no such secret does or the ways run out (``RedactedSpellingsExhaustedError``); what a
+    reader decodes stays the same. What is still spelled is then made only of those strings, the quotes of the redacted
     values, numbers, and JSON punctuation, or is spelled by ``REDACTED_LITERAL``.
 
     The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
@@ -1675,7 +1707,8 @@ def dumps_redacted(
         kept: Whether the string at a path (``_string_positions``), a key or the value there, is written as it is.
 
     An object whose redacted keys find no name that spells no secret raises ``KeyNamesExhaustedError``
-    (``_RedactedKeys.pass_over``).
+    (``_RedactedKeys.pass_over``), and a redacted value that finds no such spelling raises
+    ``RedactedSpellingsExhaustedError`` (``redacted_spelling``).
 
     Returns:
         The JSON text, with its final line end.
@@ -1683,68 +1716,112 @@ def dumps_redacted(
     text = json.dumps(value, indent=2) + "\n"
     positions = list(_string_positions(value))
     # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order. A
-    # value that has been replaced is not replaced again; a key keeps being looked at as a name (``REDACTED_KEY_RE``).
+    # value that has been replaced is looked at again only as a redacted value (``spellings``); a key keeps being looked
+    # at as a name (``REDACTED_KEY_RE``).
     replaceable = [not kept(path, is_key) for path, is_key in positions]
     # The names for the redacted keys of each object (``_RedactedKeys``), by the path to the object.
     names: dict[tuple[str | int, ...], _RedactedKeys] = {}
     for path, is_key in positions:
         if is_key:
             names.setdefault(path[:-1], _RedactedKeys(set(), secrets)).taken.add(cast("str", path[-1]))
+    # The number of the spelling (``redacted_spelling``) each redacted value is written with, by its place in the order.
+    spellings = {
+        index: 0
+        for index, (literal, may) in enumerate(zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True))
+        if may and not positions[index][1] and literal.group() == REDACTED_LITERAL
+    }
     while True:
-        literals = zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)
-        # Where each literal that may be replaced starts, and its place in the order JSON writes them.
-        candidates = {
-            literal.start(): (index, literal)
-            for index, (literal, may) in enumerate(literals)
-            if may and (positions[index][1] or literal.group() != REDACTED_LITERAL)
-        }
-        hit = _hit_literals(text, [(positions[index][1], literal) for index, literal in candidates.values()], secrets)
+        hit = _hit_literals(text, replaceable, positions, spellings, secrets)
         if not hit:
             return text
         pieces: list[str] = []
         last = 0
-        for literal in hit:
-            index = candidates[literal.start()][0]
-            path, is_key = positions[index]
-            replaceable[index] = is_key
-            replacement = REDACTED_LITERAL
-            if is_key:
-                # A key is given a name no other key of its object has, so that the object keeps every member; a name
-                # that helps spell a secret where it is written is passed over for the next.
-                if _is_key_name(is_key, literal):
-                    names[path[:-1]].pass_over()
-                replacement = json.dumps(names[path[:-1]].name())
-            pieces += [text[last : literal.start()], replacement]
+        for index, literal in hit:
+            pieces += [text[last : literal.start()], _replacement(index, literal, positions[index], names, spellings)]
             last = literal.end()
         text = "".join([*pieces, text[last:]])
 
 
 def _hit_literals(
-    text: str, literals: Sequence[tuple[bool, re.Match[str]]], secrets: Sequence[str]
-) -> list[re.Match[str]]:
+    text: str,
+    replaceable: Sequence[bool],
+    positions: Sequence[tuple[tuple[str | int, ...], bool]],
+    spellings: Collection[int],
+    secrets: Sequence[str],
+) -> list[tuple[int, re.Match[str]]]:
     """Return the literals that some occurrence of a secret overlaps, in order (``dumps_redacted``).
 
-    A key written as a name (``_is_key_name``) is overlapped only by a secret that ``REDACTED_LITERAL`` does not spell,
-    as every name would spell that one again; any other literal, by every secret.
+    A key written as a name (``_is_key_name``), or what is between the quotes of a redacted value, is overlapped only by
+    a secret that ``REDACTED_LITERAL`` does not spell, as every name or spelling would spell that one again; any other
+    literal that may be replaced, by every secret.
 
     Args:
         text: The JSON text.
-        literals: Whether each literal that may be replaced is a key, and the literal, in order.
+        replaceable: Whether each literal may be replaced, in the order JSON writes them.
+        positions: Where each literal's string is, and whether it is a key (``_string_positions``), in that order.
+        spellings: The places in that order of the redacted values.
         secrets: The values to redact.
 
     Returns:
-        The literals that are overlapped, in order.
+        Each literal that is overlapped, with its place in the order JSON writes them, in order.
     """
-    named = [literal for is_key, literal in literals if _is_key_name(is_key, literal)]
-    others = [literal for is_key, literal in literals if not _is_key_name(is_key, literal)]
+    # Each literal looked at, and its place, by where the part of it that is looked at starts: all of it, or what is
+    # between the quotes of a redacted value.
+    candidates: dict[int, tuple[int, re.Match[str]]] = {}
+    named: list[re.Match[str]] = []
+    others: list[re.Match[str]] = []
+    for index, (literal, may) in enumerate(zip(JSON_LITERAL_RE.finditer(text), replaceable, strict=True)):
+        looked_at = literal
+        if index in spellings:
+            looked_at = cast("re.Match[str]", LITERAL_INNER_RE.match(text, literal.start() + 1, literal.end() - 1))
+            named.append(looked_at)
+        elif not may:
+            continue
+        elif _is_key_name(positions[index][1], literal):
+            named.append(literal)
+        else:
+            others.append(literal)
+        candidates[looked_at.start()] = (index, literal)
     name_secrets = [secret for secret in secrets if secret not in REDACTED_LITERAL]
-    return list(
-        heapq.merge(
-            overlapped_literals(named, secret_spans(text, name_secrets)),
-            overlapped_literals(others, secret_spans(text, secrets)),
-            key=operator.methodcaller("start"),
-        )
+    overlapped = heapq.merge(
+        overlapped_literals(named, secret_spans(text, name_secrets)),
+        overlapped_literals(others, secret_spans(text, secrets)),
+        key=operator.methodcaller("start"),
     )
+    return [candidates[part.start()] for part in overlapped]
+
+
+def _replacement(
+    index: int,
+    literal: re.Match[str],
+    position: tuple[tuple[str | int, ...], bool],
+    names: dict[tuple[str | int, ...], _RedactedKeys],
+    spellings: dict[int, int],
+) -> str:
+    """Return what a literal that a secret overlaps is written as instead (``dumps_redacted``), and take it.
+
+    A key is given a name no other key of its object has, so that the object keeps every member; a name that helps
+    spell a secret where it is written is passed over for the next. A value is written as ``REDACTED_LITERAL``; a
+    redacted value whose spelling helps spell a secret where it is written is spelled the next way, which decodes to
+    the same value.
+
+    Args:
+        index: The literal's place in the order JSON writes them.
+        literal: The literal.
+        position: Where its string is, and whether it is a key (``_string_positions``).
+        names: The names for the redacted keys of each object, by the path to the object.
+        spellings: The number of the spelling each redacted value is written with, by its place; the literal's is set.
+
+    Returns:
+        The literal to write instead.
+    """
+    path, is_key = position
+    if is_key:
+        if _is_key_name(is_key, literal):
+            names[path[:-1]].pass_over()
+        return json.dumps(names[path[:-1]].name())
+    spellings[index] = spellings[index] + 1 if index in spellings else 0
+    return redacted_spelling(spellings[index])
 
 
 def _is_key_name(is_key: bool, literal: re.Match[str]) -> bool:
@@ -2788,7 +2865,7 @@ def _run_scenario(
     try:
         redacted = redact_report(report, secrets)
         text = dumps_redacted(redacted, secrets, report_kept)
-    except KeyNamesExhaustedError:
+    except (KeyNamesExhaustedError, RedactedSpellingsExhaustedError):
         # The report cannot be written without a secret or a lost member, so the scenario is an error, and its report
         # holds only what the harness owns; the other scenarios still run, and the summary still names this one.
         redacted = {
