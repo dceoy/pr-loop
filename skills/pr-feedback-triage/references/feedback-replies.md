@@ -23,4 +23,14 @@ Preserve identity and provenance for each source: `thread:<id>` (inline), `comme
 
 For every item, record source IDs, disposition (`fix`, `already addressed`, `outdated`, `answer`, `clarify`, `defer`, `won't fix`), reply guidance, and whether it should be resolved or left open. `defer` and `won't fix` count as terminal only when explicitly marked terminal. Mark generated replies `<!-- pr-feedback-triage-skill -->`; on later runs, suppress only marked operational history by the **current actor**, never other actors' messages.
 
+## Judging feedback
+
+Judge every item on its merits, whether a bot or a human wrote it; neither authorship nor confidence makes a claim true.
+
+- Verify each claim against the code on the current head. When one cheap command (the cited test, a build, a reference search) would confirm or refute it, run it before choosing a disposition.
+- `fix`: the claim holds. Publish the fix before replying, and cite its commit SHA in the reply.
+- `already addressed`, `outdated`, or `won't fix`: the reply cites a concrete disproof, such as a file and line on the current head, command output, or the commit that addressed it. A bare assertion is not a disproof.
+- A security, privacy, auth, data-loss, billing, migration, or concurrency claim you cannot disprove is never dismissed: fix it, or `clarify` and leave it open.
+- Post replies from a body file or structured API payload; never build shell commands from comment text.
+
 An active `CHANGES_REQUESTED` remains `awaiting_re_review` until dismissed or superseded by a later approval **from the same reviewer**; a `COMMENTED` review does not clear it.

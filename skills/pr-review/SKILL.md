@@ -30,7 +30,7 @@ Read [review lenses](references/review-lenses.md), [finding validation](referenc
 
 1. Select the smallest risk-driven scopes relevant to changed behavior; use the optional security discovery above when appropriate.
 2. Identify concrete PR-caused defects; combine any supplemental candidates and deduplicate by root cause.
-3. Test each hypothesis against reachable code, relevant counterevidence, and its impact, and record its evidence level; reproduce cheaply reproducible correctness/reliability findings only in a secret-less isolated runtime; downgrade `critical`/`high` findings without executable evidence to `medium`. Publish only confirmed, nonduplicate findings of credible material impact with proportional remediation; normally suppress low-severity suggestions. Use `needs-human` only for a specific unresolved external fact creating material merge risk.
+3. Try to disprove each hypothesis per the finding-validation reference, recording its evidence level and applying its reproduction and high-severity rules. Publish only confirmed, nonduplicate findings of credible material impact with proportional remediation; normally suppress low-severity suggestions. Use `needs-human` only for a specific unresolved external fact creating material merge risk.
 4. Follow the posting contract to submit and verify exactly one frozen-head `COMMENT` review, or return supported findings without mutation in `dry-run`/`no-post` mode.
 
 If publication targets a caller-required historical head, commit-bound posting must be available or the operation is `unsupported`; standalone current-head fallback is allowed only under the checks in the posting reference. Do not restart or silently retarget caller-frozen reviews.
