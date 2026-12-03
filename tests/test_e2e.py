@@ -1118,8 +1118,26 @@ class TestProxyAndJsonRedaction:
         secrets = [known, "EDACTED-"]
         stored = e2e.redact_transcript(transcript, secrets)
         assert stored == "```json pr-loop-result\n" + e2e.UNWRITABLE_RESULT + "```\n"
-        with pytest.raises(ValueError, match="no name for a redacted key"):
+        with pytest.raises(e2e.KeyNamesExhaustedError, match="no name for a redacted key"):
             e2e.dumps_redacted({"result": value}, secrets, e2e.report_kept)
+
+    def test_a_name_that_spells_a_secret_with_what_follows_it_is_passed_over(self) -> None:
+        """A key's name that spells a secret with the colon and number after it is given the next name.
+
+        The keys ``number`` and ``behind_by`` of a PR spell secrets as JSON writes them, so they are named
+        ``[REDACTED]`` and ``[REDACTED-2]``; the second, with ``: 2`` after it, would spell ``EDACTED-2]": 2``, which no
+        literal alone does. It is named again, so neither secret is stored and both values are still there.
+        """
+        secrets = ['"number"', '"behind_by"', 'EDACTED-2]": 2']
+        report: JsonObject = {"scenario": "s", "live": {"pr": {"number": 1, "behind_by": 2}}}
+        saved = e2e.dumps_redacted(e2e.redact_report(report, secrets), secrets, e2e.report_kept)
+        assert [secret for secret in secrets if secret in saved] == []
+        assert json.loads(saved)["live"]["pr"] == {"[REDACTED]": 1, "[REDACTED-3]": 2}
+
+        # A key that ``redact`` named already is looked at again too.
+        secrets = ["ghp_" + "a" * 24, 'ACTED]": 1']
+        saved = e2e.dumps_redacted(e2e.redact_report({"pr": {secrets[0]: 1}}, secrets), secrets, e2e.report_kept)
+        assert json.loads(saved) == {"pr": {"[REDACTED-2]": 1}}
 
     def test_a_diagnostic_outside_a_run_shows_values_as_they_are(self) -> None:
         """Without ``diagnostics_redacted`` a diagnostic quotes the value itself; the redactor ends with its block."""

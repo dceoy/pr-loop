@@ -88,6 +88,8 @@ MIN_SECRET_LENGTH = 8
 JSON_TOKEN_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\\x00-\x1f]')
 REDACTED = "[REDACTED]"
 REDACTED_LITERAL = json.dumps(REDACTED)
+# The literal of a name ``_RedactedKeys`` gives a redacted key: ``"[REDACTED]"`` or ``"[REDACTED-<n>]"``.
+REDACTED_KEY_RE = re.compile(r'"\[REDACTED(?:-[0-9]+)?\]"')
 # The most names for the redacted keys of one object that are passed over for spelling a secret (``_RedactedKeys``).
 MAX_SKIPPED_KEY_NAMES = 1000
 # The proxy variables that reach the agent without --agent-env (AGENT_ENV_NAMES); a proxy URL can carry a credential.
@@ -1381,6 +1383,10 @@ def _literal_pieces(text: str) -> Iterator[str]:
     yield '"'
 
 
+class KeyNamesExhaustedError(ValueError):
+    """No name is left for a redacted key of an object that spells no secret (``_RedactedKeys``)."""
+
+
 class _RedactedKeys:
     """The names given to the keys of one JSON object that are redacted, so that no two of its members share a key.
 
@@ -1401,13 +1407,12 @@ class _RedactedKeys:
     def name(self) -> str:
         """Return a name that no key of the object has, and take it.
 
+        When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over for spelling a secret (as every name does
+        when a secret is spelled by what they share, ``EDACTED-`` for one), ``pass_over`` raises
+        ``KeyNamesExhaustedError`` rather than two keys be written alike.
+
         Returns:
             The name, which spells no secret beyond those ``REDACTED_LITERAL`` spells.
-
-        Raises:
-            ValueError: When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over for spelling a secret (as
-                every name does when a secret is spelled by what they share, ``EDACTED-`` for one), rather than
-                write two keys alike.
         """
         while True:
             name = REDACTED if self.number == 1 else f"[REDACTED-{self.number}]"
@@ -1416,13 +1421,21 @@ class _RedactedKeys:
                 continue
             literal = COMPACT_JSON.encode(name)
             if any(secret in literal for secret in self.secrets):
-                self.skipped += 1
-                if self.skipped > MAX_SKIPPED_KEY_NAMES:
-                    msg = "no name for a redacted key spells no secret"
-                    raise ValueError(msg)
+                self.pass_over()
                 continue
             self.taken.add(name)
             return name
+
+    def pass_over(self) -> None:
+        """Count a name passed over for spelling a secret, in its literal or with what is written next to it.
+
+        Raises:
+            KeyNamesExhaustedError: When more than ``MAX_SKIPPED_KEY_NAMES`` names have been passed over.
+        """
+        self.skipped += 1
+        if self.skipped > MAX_SKIPPED_KEY_NAMES:
+            msg = "no name for a redacted key spells no secret"
+            raise KeyNamesExhaustedError(msg)
 
 
 class _CappedText:
@@ -1642,8 +1655,11 @@ def dumps_redacted(
     therefore written as ``"[REDACTED]"`` instead (a key as a name that no other key of its object has,
     ``_RedactedKeys``, so a reader still gets every member), until none does but those that ``kept`` names by their
     position (the harness's own, which stay as they are, so a secret equal to one of them cannot change the report or
-    the summary), and each literal is replaced at most once. What is still spelled is then made only of those strings,
-    the names put in, numbers, and JSON punctuation.
+    the summary), and each value is replaced at most once. A key that is written as such a name is looked at again in
+    the text as written: a secret that ``REDACTED_LITERAL`` does not spell and that its literal helps spell (with the
+    colon and the number after it, ``EDACTED-2]": 2``) has it given the next name, until no such secret does or the
+    names run out (``KeyNamesExhaustedError``). What is still spelled is then made only of those strings, the redacted
+    values, numbers, and JSON punctuation, or is spelled by ``REDACTED_LITERAL``.
 
     The occurrences are put in order once and gone through alongside the literals (``overlapped_literals``), so each
     round takes time in proportion to the text and the occurrences, however many of them there are.
@@ -1655,13 +1671,16 @@ def dumps_redacted(
         secrets: The values to redact.
         kept: Whether the string at a path (``_string_positions``), a key or the value there, is written as it is.
 
+    An object whose redacted keys find no name that spells no secret raises ``KeyNamesExhaustedError``
+    (``_RedactedKeys.pass_over``).
+
     Returns:
         The JSON text, with its final line end.
     """
     text = json.dumps(value, indent=2) + "\n"
     positions = list(_string_positions(value))
-    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order. One
-    # that has been replaced is not replaced again.
+    # Whether each string literal may be replaced, in the order JSON writes them; replacing one keeps that order. A
+    # value that has been replaced is not replaced again; a key keeps being looked at as a name (``REDACTED_KEY_RE``).
     replaceable = [not kept(path, is_key) for path, is_key in positions]
     # The names for the redacted keys of each object (``_RedactedKeys``), by the path to the object.
     names: dict[tuple[str | int, ...], _RedactedKeys] = {}
@@ -1674,9 +1693,9 @@ def dumps_redacted(
         candidates = {
             literal.start(): (index, literal)
             for index, (literal, may) in enumerate(literals)
-            if may and literal.group() != REDACTED_LITERAL
+            if may and (positions[index][1] or literal.group() != REDACTED_LITERAL)
         }
-        hit = list(overlapped_literals((literal for _, literal in candidates.values()), secret_spans(text, secrets)))
+        hit = _hit_literals(text, [(positions[index][1], literal) for index, literal in candidates.values()], secrets)
         if not hit:
             return text
         pieces: list[str] = []
@@ -1684,12 +1703,50 @@ def dumps_redacted(
         for literal in hit:
             index = candidates[literal.start()][0]
             path, is_key = positions[index]
-            replaceable[index] = False
-            # A key is given a name no other key of its object has, so that the object keeps every member.
-            replacement = json.dumps(names[path[:-1]].name()) if is_key else REDACTED_LITERAL
+            replaceable[index] = is_key
+            replacement = REDACTED_LITERAL
+            if is_key:
+                # A key is given a name no other key of its object has, so that the object keeps every member; a name
+                # that helps spell a secret where it is written is passed over for the next.
+                if _is_key_name(is_key, literal):
+                    names[path[:-1]].pass_over()
+                replacement = json.dumps(names[path[:-1]].name())
             pieces += [text[last : literal.start()], replacement]
             last = literal.end()
         text = "".join([*pieces, text[last:]])
+
+
+def _hit_literals(
+    text: str, literals: Sequence[tuple[bool, re.Match[str]]], secrets: Sequence[str]
+) -> list[re.Match[str]]:
+    """Return the literals that some occurrence of a secret overlaps, in order (``dumps_redacted``).
+
+    A key written as a name (``_is_key_name``) is overlapped only by a secret that ``REDACTED_LITERAL`` does not spell,
+    as every name would spell that one again; any other literal, by every secret.
+
+    Args:
+        text: The JSON text.
+        literals: Whether each literal that may be replaced is a key, and the literal, in order.
+        secrets: The values to redact.
+
+    Returns:
+        The literals that are overlapped, in order.
+    """
+    named = [literal for is_key, literal in literals if _is_key_name(is_key, literal)]
+    others = [literal for is_key, literal in literals if not _is_key_name(is_key, literal)]
+    name_secrets = [secret for secret in secrets if secret not in REDACTED_LITERAL]
+    return list(
+        heapq.merge(
+            overlapped_literals(named, secret_spans(text, name_secrets)),
+            overlapped_literals(others, secret_spans(text, secrets)),
+            key=operator.methodcaller("start"),
+        )
+    )
+
+
+def _is_key_name(is_key: bool, literal: re.Match[str]) -> bool:
+    """Return whether a literal is a key written as a name that ``_RedactedKeys`` gives (``REDACTED_KEY_RE``)."""
+    return is_key and REDACTED_KEY_RE.fullmatch(literal.group()) is not None
 
 
 def _string_positions(
