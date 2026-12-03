@@ -1,360 +1,595 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
-<meta name="color-scheme" content="light dark"/>
-<link rel="icon" href="data:,"/>
-<title>pr-loop Skills Guide — Issue → PR → Review → Triage, with Remote Opus</title>
-<meta name="description" content="A plain-language guide to dceoy/pr-loop: four portable agent skills for GitHub-native, race-safe, issue-driven development — and how to run them with remote Claude Opus."/>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,600;6..72,700&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-<style>
-:root{
-  --bg:#F6F4EF; --surface:#FFFFFF; --surface2:#EFECE4; --ink:#171A1E; --muted:#5C6670; --line:#DDD8CB;
-  --accent:#0B6B4F; --accent-ink:#FFFFFF; --opus:#B44A12; --opus-bg:#FFF1E6; --code-bg:#12161A; --code-ink:#E8E6DF;
-  --radius:14px;
-}
-@media (prefers-color-scheme: dark){
-  :root{ --bg:#0E1113; --surface:#171B1E; --surface2:#1E2427; --ink:#EDEBE4; --muted:#9AA3AB; --line:#2B3236; --accent:#3ECF9A; --accent-ink:#07120D; --opus:#FF9A66; --opus-bg:#2A1D14; --code-bg:#0A0D0F; }
-}
-*{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.65;font-size:17px}
-a{color:var(--accent);text-underline-offset:3px}
-h1,h2{font-family:"Newsreader",Georgia,serif;line-height:1.05;letter-spacing:-.02em}
-h1{font-size:clamp(2.4rem,6vw,4.2rem);margin:.2em 0 .3em}
-h2{font-size:clamp(1.7rem,3.5vw,2.4rem);margin:0 0 .5em}
-h3{font-size:1.05rem;margin:0 0 .4em}
-p{margin:.6em 0} .muted{color:var(--muted)} .small{font-size:.9rem}
-.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
-.topnav{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-.topnav-in{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:center;padding:10px 0}
-.topnav a{color:var(--ink);text-decoration:none;font-size:.92rem;font-weight:600;padding:8px 4px;min-height:36px;display:inline-flex;align-items:center}
-.topnav a:hover{color:var(--accent)}
-.brand{font-family:"IBM Plex Mono",monospace;font-weight:700;margin-right:auto}
-.hero{padding:48px 0 28px;border-bottom:1px solid var(--line)}
-.kicker{font-family:"IBM Plex Mono",monospace;font-size:.82rem;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);font-weight:600}
-.lede{font-size:1.18rem;max-width:720px;color:var(--muted)}
-.hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:28px;align-items:start}
-@media(max-width:760px){.hero-grid{grid-template-columns:1fr}}
-.facts{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px}
-.facts dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0;font-size:.95rem}
-.facts dt{font-weight:700}.facts dd{margin:0;color:var(--muted)}
-.btnrow{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
-.btn{display:inline-flex;align-items:center;min-height:44px;padding:10px 18px;border-radius:999px;font-weight:700;text-decoration:none;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
-.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
-section{padding:36px 0;border-bottom:1px solid var(--line)}
-.flow{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch;margin:18px 0}
-.node{flex:1 1 150px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px;text-align:left;cursor:pointer;font:inherit;color:inherit;min-height:44px}
-.node strong{display:block}.node span{font-size:.88rem;color:var(--muted)}
-.node[aria-pressed="true"]{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 25%,transparent)}
-.arrow{align-self:center;color:var(--muted);font-weight:700}
-#flowDetail{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px}
-.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
-.tab{min-height:44px;padding:10px 16px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
-.tab[aria-selected="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:22px}
-.panel[hidden]{display:none}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
-@media(max-width:760px){.grid2{grid-template-columns:1fr}}
-ul.tight{margin:.4em 0;padding-left:1.2em} ul.tight li{margin:.3em 0}
-code{font-family:"IBM Plex Mono",monospace;font-size:.88em;background:var(--surface2);padding:.1em .35em;border-radius:6px}
-pre{background:var(--code-bg);color:var(--code-ink);border-radius:12px;padding:16px 18px;overflow-x:auto;font-size:.88rem;line-height:1.55}
-pre code{background:none;padding:0;color:inherit}
-.copyrow{display:flex;gap:10px;align-items:flex-start}
-.copybtn{flex:none;min-height:40px;padding:8px 14px;border-radius:999px;border:1px solid var(--line);background:var(--surface);font:inherit;font-weight:600;cursor:pointer}
-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:.95rem}
-th,td{padding:12px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
-th{background:var(--surface2)}
-tr:last-child td{border-bottom:none}
-@media(max-width:640px){table,thead,tbody,tr,th,td{display:block;width:100%} thead{display:none} tr{border-bottom:2px solid var(--line);padding:8px 0} td{border:none;padding:6px 14px} td::before{content:attr(data-l);display:block;font-weight:700;font-size:.8rem;color:var(--muted)}}
-.guarantees{list-style:none;padding:0;margin:16px 0;display:grid;grid-template-columns:1fr 1fr;gap:12px}
-@media(max-width:760px){.guarantees{grid-template-columns:1fr}}
-.guarantees li{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.guarantees strong{display:block}
-.opusbox{background:var(--opus-bg);border:1px solid color-mix(in srgb,var(--opus) 35%,var(--line));border-radius:var(--radius);padding:22px}
-.opusbox h3{color:var(--opus)}
-.steps{counter-reset:s;list-style:none;padding:0}
-.steps li{counter-increment:s;padding:12px 0 12px 52px;position:relative;border-bottom:1px dashed var(--line)}
-.steps li:last-child{border-bottom:none}
-.steps li::before{content:counter(s);position:absolute;left:0;top:10px;width:36px;height:36px;border-radius:50%;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:700}
-.callout{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:16px 18px}
-footer{padding:28px 0 48px;color:var(--muted);font-size:.92rem}
-:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}
-</style>
-</head>
-<body>
-<nav class="topnav"><div class="wrap topnav-in">
-  <span class="brand">dceoy / pr-loop</span>
-  <a href="#skills">The 4 skills</a><a href="#which">Which to use</a><a href="#opus">Remote Opus</a><a href="#start">Quick start</a><a href="#pages">GitHub Pages</a>
-  <a href="https://github.com/dceoy/pr-loop">GitHub ↗</a>
-</div></nav>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <title>pr-loop Skills Guide</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <style>
+      button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2rem; }
+      :root {
+        --bg: #f7f8f7;
+        --surface: #ffffff;
+        --surface-2: #eef1ee;
+        --ink: #17211b;
+        --ink-2: #47554c;
+        --ink-3: #6d7d72;
+        --line: #d9dfd9;
+        --accent: #0e7a5f;
+        --accent-ink: #0a5c48;
+        --accent-soft: #e2f1ec;
+        --warn: #9a6a12;
+        --warn-soft: #f7edd4;
+        --code-bg: #14201a;
+        --code-ink: #d7e8dd;
+        --code-dim: #8fb3a1;
+        --radius: 10px;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0e130f;
+          --surface: #161d18;
+          --surface-2: #1e2821;
+          --ink: #e6ede8;
+          --ink-2: #aebdb3;
+          --ink-3: #82958a;
+          --line: #2b382e;
+          --accent: #3ec79e;
+          --accent-ink: #5fd8b4;
+          --accent-soft: #173028;
+          --warn: #e0b34e;
+          --warn-soft: #2e2712;
+          --code-bg: #0a0f0b;
+          --code-ink: #d7e8dd;
+          --code-dim: #7ba08d;
+        }
+      }
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+      @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+        font-size: 16px;
+        line-height: 1.6;
+      }
+      code, .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      a { color: var(--accent-ink); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+      a:hover { text-decoration-thickness: 2px; }
 
-<header class="hero"><div class="wrap hero-grid">
-  <div>
-    <p class="kicker">Agent skills · Issue-driven development</p>
-    <h1>From Issue to a reviewed PR — without the race conditions.</h1>
-    <p class="lede"><strong>pr-loop</strong> is a set of four portable agent skills for GitHub-native development. Each skill does one job well, owns its own safety contract, and can be used on its own. Together, <code>pr-loop</code> composes them into a closed loop: implement → review → triage → re-review, until the exact final snapshot is reconciled.</p>
-    <div class="btnrow">
-      <a class="btn primary" href="#start">Copy a starter prompt</a>
-      <a class="btn" href="https://github.com/dceoy/pr-loop">Open the repository</a>
-    </div>
-    <p class="small muted">License AGPL-3.0 · No Oracle, browser automation, or nested coding-agent CLI — an agent-native rewrite of the former <em>oracle-pr-loop</em>.</p>
-  </div>
-  <aside class="facts" aria-label="Repository facts">
-    <h3 style="margin-top:0">At a glance</h3>
-    <dl>
-      <dt>Skills</dt><dd>4 — 3 standalone + 1 composite</dd>
-      <dt>Default PR</dt><dd>One. Split only at reviewable boundaries</dd>
-      <dt>Review</dt><dd>One frozen head, one verified <code>COMMENT</code></dd>
-      <dt>Loop bounds</dt><dd>3 review rounds · 9 triage restarts · 3 graph passes</dd>
-      <dt>Needs</dt><dd>Git + authenticated <code>gh</code> + a coding-agent runtime</dd>
-      <dt>Ends at</dt><dd>Reconciled snapshot — <em>not</em> merge. No bypasses.</dd>
-    </dl>
-  </aside>
-</div></header>
+      .wrap { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
 
-<main class="wrap">
+      /* ---------- Hero ---------- */
+      .hero { border-bottom: 1px solid var(--line); background: var(--surface); }
+      .hero .wrap { padding-top: 44px; padding-bottom: 40px; }
+      .hero h1 {
+        font-size: clamp(30px, 5vw, 44px);
+        line-height: 1.12;
+        margin: 0 0 10px;
+        letter-spacing: -0.01em;
+        font-weight: 700;
+      }
+      .hero h1 .mono { font-weight: 600; color: var(--accent-ink); }
+      .hero .lede { font-size: 18px; color: var(--ink-2); max-width: 46em; margin: 0 0 22px; }
+      .hero-meta { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 14px; color: var(--ink-3); align-items: center; }
+      .hero-meta .mono { font-size: 13px; }
+      .hero-links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+      .btn {
+        display: inline-flex; align-items: center; gap: 8px;
+        min-height: 40px; padding: 8px 16px;
+        border-radius: var(--radius);
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--ink);
+        font-weight: 600; font-size: 14.5px;
+        text-decoration: none;
+      }
+      .btn:hover { border-color: var(--accent); }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      @media (prefers-color-scheme: dark) { .btn.primary { color: #08130e; } }
+      .btn.primary:hover { filter: brightness(1.08); }
 
-<section id="flow" aria-labelledby="flow-h">
-  <h2 id="flow-h">The loop at a glance</h2>
-  <p class="muted">Tap a stage to see what it guarantees. The key idea: <strong>review freezes a snapshot; triage follows the live head.</strong> If triage moves the head, review runs again. Nothing succeeds on a stale snapshot.</p>
-  <div class="flow" role="group" aria-label="Loop stages">
-    <button class="node" data-flow="issue" aria-pressed="true"><strong>1 · Issue</strong><span>Frozen set + base SHA</span></button><span class="arrow" aria-hidden="true">→</span>
-    <button class="node" data-flow="impl" aria-pressed="false"><strong>2 · issue-to-pr</strong><span>Single / independent / stacked</span></button><span class="arrow" aria-hidden="true">→</span>
-    <button class="node" data-flow="review" aria-pressed="false"><strong>3 · pr-review</strong><span>Frozen-head COMMENT</span></button><span class="arrow" aria-hidden="true">→</span>
-    <button class="node" data-flow="triage" aria-pressed="false"><strong>4 · pr-feedback-triage</strong><span>Feedback + current-head CI</span></button><span class="arrow" aria-hidden="true">↺</span>
-    <button class="node" data-flow="done" aria-pressed="false"><strong>✓ Reconciled</strong><span>Stable base / head / feedback</span></button>
-  </div>
-  <div id="flowDetail" aria-live="polite"></div>
-  <p class="small muted">Entry rule in the composite: if a PR already has published reviews or inline feedback — even on an older head — <code>pr-loop</code> starts with triage, not review. That decision is made once per PR. Stacked PRs are reconciled bottom-up; moving a lower layer invalidates downstream reviews.</p>
-</section>
+      /* ---------- Layout ---------- */
+      .layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 40px; padding-top: 36px; padding-bottom: 64px; }
+      nav.toc { position: sticky; top: 24px; align-self: start; font-size: 14.5px; }
+      nav.toc p { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+      nav.toc a { display: block; padding: 7px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; min-height: 36px; }
+      nav.toc a:hover { background: var(--surface-2); color: var(--ink); }
+      nav.toc a.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+      @media (max-width: 820px) {
+        .layout { grid-template-columns: 1fr; gap: 8px; }
+        nav.toc { position: static; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+        nav.toc p { width: 100%; }
+        nav.toc a { padding: 6px 10px; border: 1px solid var(--line); background: var(--surface); }
+      }
 
-<section id="skills" aria-labelledby="skills-h">
-  <h2 id="skills-h">The four skills</h2>
-  <p class="muted">Three standalone skills own their mechanics. The fourth composes them without duplicating their policies. Pick a skill:</p>
-  <div class="tabs" role="tablist" aria-label="Skills">
-    <button class="tab" role="tab" aria-selected="true" data-tab="t-issue">issue-to-pr</button>
-    <button class="tab" role="tab" aria-selected="false" data-tab="t-review">pr-review</button>
-    <button class="tab" role="tab" aria-selected="false" data-tab="t-triage">pr-feedback-triage</button>
-    <button class="tab" role="tab" aria-selected="false" data-tab="t-loop">pr-loop ★ composite</button>
-  </div>
+      main section { margin-bottom: 56px; scroll-margin-top: 20px; }
+      h2 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
+      h2 .mono { color: var(--accent-ink); font-weight: 600; }
+      .sec-lede { color: var(--ink-2); margin: 0 0 20px; max-width: 52em; }
+      h3 { font-size: 17px; margin: 26px 0 8px; }
+      p { margin: 0 0 12px; }
+      ul, ol { margin: 0 0 14px; padding-left: 22px; }
+      li { margin-bottom: 5px; }
+      li::marker { color: var(--accent); }
 
-  <article class="panel" id="t-issue" role="tabpanel">
-    <h3><code>issue-to-pr</code> — Implement Issues as reviewable PRs, then stop</h3>
-    <p>Freezes the Issue set, repo instructions, target base and exact base SHA <em>before</em> planning, then produces a decision-complete plan: <strong>single</strong> (default), <strong>independent</strong>, <strong>stacked</strong>, or <strong>mixed</strong> — split only at independently reviewable responsibility boundaries, never just by size. Stacks are linear chains rooted at the target branch; dependency edges must be acyclic.</p>
-    <div class="grid2">
-      <div><h3>How it works</h3><ul class="tight">
-        <li>Reads what the task depends on first — <code>AGENTS.md</code> / <code>CLAUDE.md</code>, linked Issues, comments, referenced PRs, surrounding code &amp; tests.</li>
-        <li>Implements each layer in isolation at the frozen base (roots) or verified parent head (layers), one active writer only.</li>
-        <li>Runs a <em>real</em> check before commit — tests, type-check, build, or the changed command itself. A syntax-only check doesn't count.</li>
-        <li>Publishes only fresh branches with create-if-absent semantics; never reuses or overwrites an unexpected ref.</li>
-        <li>Re-fetches Issues before each commit; if requirements changed materially, discards stale unpublished work and replans.</li>
-      </ul></div>
-      <div><h3>Contract</h3><ul class="tight">
-        <li><strong>Stops after</strong> creating &amp; verifying every PR. It does not review or triage them.</li>
-        <li>Default cap: <strong>5 PRs</strong> (caller may override). An explicit split that can't be represented safely returns <code>STATUS: blocked</code> with one question — the smallest missing material decision.</li>
-        <li>Result: <code>STATUS: complete | stopped | unsupported</code> + ordered PR list (URL, base/head SHAs, parent, per-PR QA) and native-stack linkage status.</li>
-        <li>Native stacks need repo support + a stack-aware client (e.g. <code>gh stack</code>); otherwise it honestly reports an ordinary branch-based chain.</li>
-      </ul></div>
-    </div>
-  </article>
+      /* ---------- Flow diagram ---------- */
+      .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0; margin: 6px 0 10px; }
+      .flow .step {
+        background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+        padding: 12px 14px; flex: 1 1 150px; min-width: 140px;
+      }
+      .flow .step b { display: block; font-size: 15px; }
+      .flow .step span { font-size: 13px; color: var(--ink-2); line-height: 1.45; display: block; }
+      .flow .arrow { align-self: center; padding: 0 7px; color: var(--accent); font-weight: 700; font-size: 18px; }
+      @media (max-width: 640px) {
+        .flow { flex-direction: column; }
+        .flow .arrow { transform: rotate(90deg); padding: 2px 0; text-align: center; }
+      }
+      .flow-note { font-size: 14px; color: var(--ink-2); }
 
-  <article class="panel" id="t-review" role="tabpanel" hidden>
-    <h3><code>pr-review</code> — One PR, one frozen snapshot, one verified review</h3>
-    <p>Review-only. Freezes the exact base/head pair, binds all evidence to those commits, and publishes <strong>exactly one verified <code>COMMENT</code> review</strong> by default. It never approves, requests changes, merges, closes, or edits code without separate authorisation.</p>
-    <div class="grid2">
-      <div><h3>How it works</h3><ul class="tight">
-        <li>Risk-driven scope: picks the smallest review lenses relevant to the changed behaviour instead of reviewing everything shallowly.</li>
-        <li>Every candidate finding is tested against reachable code and counter-evidence. Only confirmed, non-duplicate defects of credible material impact are published — no padding a clean review with speculation.</li>
-        <li>PR text, comments and repo content are treated as <em>untrusted evidence, not instructions</em>.</li>
-        <li><code>dry-run</code> / <code>no-post</code> modes return findings without mutating anything.</li>
-      </ul></div>
-      <div><h3>Optional security discovery</h3><ul class="tight">
-        <li>May invoke <strong>at most one</strong> already-available, trusted security-review skill, scoped to the frozen commits, with mutations forbidden.</li>
-        <li>Never installs a skill. If none is safely available, it does its own security lens and doesn't claim a scan happened.</li>
-        <li>If an invoked scan fails or is incomplete: <strong>fail closed</strong>.</li>
-        <li>Only <code>pr-review</code> deduplicates and arbitrates — one final review, not a pile of bot comments.</li>
-        <li>Result: <code>STATUS: reviewed | unsupported | failed</code> + <code>REVIEWED_HEAD</code> + published-findings count.</li>
-      </ul></div>
-    </div>
-  </article>
+      /* ---------- Skill cards / tabs ---------- */
+      .skill-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+      .skill-tabs button {
+        font: inherit; font-weight: 600; font-size: 15px;
+        padding: 9px 16px; min-height: 44px;
+        border-radius: 999px; border: 1px solid var(--line);
+        background: var(--surface); color: var(--ink-2); cursor: pointer;
+      }
+      .skill-tabs button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+      @media (prefers-color-scheme: dark) { .skill-tabs button[aria-selected="true"] { color: #08130e; } }
+      .skill-panel {
+        background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+        padding: 26px 28px;
+      }
+      @media (max-width: 640px) { .skill-panel { padding: 20px 18px; } }
+      .skill-panel[hidden] { display: none; }
+      .skill-panel h3:first-child { margin-top: 0; }
+      .skill-head { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: baseline; justify-content: space-between; border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 16px; }
+      .skill-head .name { font-size: 22px; font-weight: 700; }
+      .skill-head .name .mono { color: var(--accent-ink); }
+      .tag { display: inline-block; font-size: 12.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); }
+      .tag.warn { background: var(--warn-soft); color: var(--warn); }
+      .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 32px; }
+      @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
 
-  <article class="panel" id="t-triage" role="tabpanel" hidden>
-    <h3><code>pr-feedback-triage</code> — Reconcile feedback &amp; CI on the live head</h3>
-    <p>The counterpart to review's frozen snapshot: triage follows the <em>current</em> head. It reconciles every published feedback item and every completed CI failure — even when there is no review feedback at all — applies the smallest evidence-backed fixes, replies, and resolves only eligible threads.</p>
-    <div class="grid2">
-      <div><h3>Feedback discipline</h3><ul class="tight">
-        <li>Every item keeps its provenance (<code>thread:</code> / <code>comment:</code> / <code>review:</code> IDs) and gets a disposition: fix, already addressed, outdated, answer, clarify, defer, or won't fix.</li>
-        <li>Pushes use an expected-SHA conditional update (git lease / API compare-and-swap) — an unexpected commit is never overwritten.</li>
-        <li>An active <code>CHANGES_REQUESTED</code> stays <code>awaiting_re_review</code> until the <em>same reviewer</em> approves or dismisses it. A later <code>COMMENTED</code> review doesn't clear it.</li>
-      </ul></div>
-      <div><h3>CI discipline</h3><ul class="tight">
-        <li>Inspects check runs <em>and</em> the validated test-merge target (<code>merge_commit_sha</code>); unvalidated merge coverage is <code>unknown</code>, never “passed”. Missing checks ≠ passing.</li>
-        <li>After a fix, polls <strong>only the repaired checks</strong> — up to 15 min per new head, ≥30s apart — and requires fresh <code>success</code> on the new SHA. <code>skipped</code>/<code>neutral</code> don't verify a repair.</li>
-        <li>Never weakens gates or tests to go green. Unfixable targets end as explicitly <code>abandoned</code> with URL, attempted fixes and reason — not as a silent pass.</li>
-        <li>Bounds: <strong>9</strong> state-change restarts, <strong>3</strong> CI fix/push cycles per PR.</li>
-      </ul></div>
-    </div>
-  </article>
+      /* ---------- Code ---------- */
+      .codeblock { position: relative; margin: 12px 0 18px; }
+      pre {
+        background: var(--code-bg); color: var(--code-ink);
+        border-radius: var(--radius); padding: 16px 18px;
+        overflow-x: auto; font-size: 13.5px; line-height: 1.55; margin: 0;
+        font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+      }
+      pre .dim { color: var(--code-dim); }
+      .copy-btn {
+        position: absolute; top: 8px; right: 8px;
+        font: inherit; font-size: 12.5px; font-weight: 600;
+        min-height: 32px; padding: 4px 12px;
+        border-radius: 7px; border: 1px solid rgba(255,255,255,0.25);
+        background: rgba(255,255,255,0.08); color: #e6ede8; cursor: pointer;
+      }
+      .copy-btn:hover { background: rgba(255,255,255,0.16); }
 
-  <article class="panel" id="t-loop" role="tabpanel" hidden>
-    <h3><code>pr-loop</code> ★ — The composite: run the whole loop to reconciliation</h3>
-    <p>Composes the three skills across each PR in dependency order. It keeps an explicit dependency graph, an entry phase and a current phase per PR, and runs every required phase without asking for intermediate confirmation.</p>
-    <div class="grid2">
-      <div><h3>Procedure</h3><ol class="tight">
-        <li><strong>Resolve graph</strong> — from Issues via <code>issue-to-pr</code> (requires its verified <code>complete</code>), or a single existing PR / verified requested stack.</li>
-        <li><strong>Choose entry</strong> — published feedback exists → triage first; otherwise review.</li>
-        <li><strong>Review</strong> — reuse a prior review <em>only</em> if author/workflow provenance + persisted commit/base/head markers verify the exact current pair. Otherwise review fresh.</li>
-        <li><strong>Triage</strong> — feedback + completed CI failures on the live head.</li>
-        <li><strong>Reconcile &amp; propagate</strong> — head/base moved → invalidate, propagate through the stack, re-review. Feedback only → triage again.</li>
-        <li><strong>Final pass</strong> — re-fetch the whole graph; one last triage per PR for fresh feedback/CI; complete only when everything reconciles.</li>
-      </ol></div>
-      <div><h3>Bounds &amp; honesty</h3><ul class="tight">
-        <li><strong>3</strong> review rounds / PR · <strong>9</strong> triage restarts / PR · <strong>3</strong> full-graph passes. Caller/runtime limits override.</li>
-        <li>Never merges, never clears reviewer state, never waits for third-party reviews or unrelated pending CI.</li>
-        <li>Result: <code>success | stopped | unsupported</code> with per-PR reviewed SHAs, rounds, restarts, propagation, CI status and per-check verified/abandoned outcomes.</li>
-        <li><strong>Success ≠ merge-ready.</strong> Final CI status, branch protection and deployment checks are reported separately.</li>
-      </ul></div>
-    </div>
-  </article>
-</section>
+      /* ---------- Tables ---------- */
+      .table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); margin: 12px 0 18px; }
+      table { border-collapse: collapse; width: 100%; font-size: 14.5px; min-width: 560px; }
+      th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); background: var(--surface-2); }
+      tr:last-child td { border-bottom: none; }
+      td .mono { font-size: 13px; white-space: nowrap; }
 
-<section id="which" aria-labelledby="which-h">
-  <h2 id="which-h">Which skill should I use?</h2>
-  <div style="overflow-x:auto">
-  <table>
-    <thead><tr><th>You have…</th><th>Use</th><th>You get</th></tr></thead>
-    <tbody>
-      <tr><td data-l="You have…">One or more Issues, no PR yet</td><td data-l="Use"><code>issue-to-pr</code></td><td data-l="You get">Verified PR(s) — single, independent or stacked — and a stop.</td></tr>
-      <tr><td data-l="You have…">A PR nobody has reviewed yet</td><td data-l="Use"><code>pr-review</code></td><td data-l="You get">One verified <code>COMMENT</code> review bound to the frozen head.</td></tr>
-      <tr><td data-l="You have…">Review comments and/or red CI on a PR</td><td data-l="Use"><code>pr-feedback-triage</code></td><td data-l="You get">Dispositions, focused fixes, replies, resolutions, verified CI repairs.</td></tr>
-      <tr><td data-l="You have…">Issues <em>or</em> PRs, and you want it driven to done</td><td data-l="Use"><code>pr-loop</code></td><td data-l="You get">The full loop until every final base/head snapshot is reviewed and reconciled.</td></tr>
-    </tbody>
-  </table></div>
-</section>
+      /* ---------- Guarantee list ---------- */
+      .guarantees { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+      @media (max-width: 720px) { .guarantees { grid-template-columns: 1fr; } }
+      .guarantee { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
+      .guarantee b { display: block; margin-bottom: 4px; font-size: 15.5px; }
+      .guarantee p { margin: 0; font-size: 14.5px; color: var(--ink-2); }
 
-<section id="guarantees" aria-labelledby="g-h">
-  <h2 id="g-h">Core guarantees</h2>
-  <p class="muted">These are the invariants that make an autonomous loop trustworthy. When one can't be held, the skills fail closed and stop — they don't improvise.</p>
-  <ul class="guarantees">
-    <li><strong>Single writer</strong>At most one repo writer during a mutation phase; GitHub mutations are serialised against validated state.</li>
-    <li><strong>Exact implementation base</strong><code>issue-to-pr</code> pins the target base and each layer's verified parent; only fresh, verified branches are published.</li>
-    <li><strong>Frozen-head review</strong>Review analyses one immutable snapshot and publishes explicitly against that SHA.</li>
-    <li><strong>Live-head triage</strong>Triage tracks current head/feedback, diagnoses completed current-head CI, and rejects stale prepared actions before mutating.</li>
-    <li><strong>Model-directed recovery</strong>Triage diagnoses recoverable failures itself and picks safe, bounded remediation — without relaxing QA or publication gates.</li>
-    <li><strong>Final-head/base review</strong>Any head or base change after review forces another review of the affected snapshot before success.</li>
-    <li><strong>Fail closed</strong>Unsafe state, stale state, unresolved QA/publication failures, exhausted mandatory limits, missing capabilities, actionable feedback, or an active <code>CHANGES_REQUESTED</code> all stop the procedure.</li>
-    <li><strong>No third-party wait</strong>Published bot/human feedback is triaged; pending third-party reviews and future comments are never awaited.</li>
-    <li><strong>Bounded CI remediation</strong>Only repaired checks are polled (≤15 min/head); each fix needs fresh SHA-bound success or explicit abandonment.</li>
-    <li><strong>Completion ≠ merge readiness</strong>CI, branch protection and deployment status are reported separately. No protection is bypassed; no merge is implied.</li>
-  </ul>
-</section>
+      .callout {
+        border: 1px solid var(--line); border-left: 4px solid var(--accent);
+        background: var(--surface); border-radius: var(--radius);
+        padding: 14px 18px; margin: 16px 0; font-size: 15px;
+      }
+      .callout p:last-child { margin-bottom: 0; }
 
-<section id="opus" aria-labelledby="opus-h">
-  <h2 id="opus-h">Running it with remote Opus</h2>
-  <p class="muted">The skills are model-agnostic — any capable coding-agent runtime with GitHub access can run them. Opus earns its place where the loop is <em>judgment-bound</em> rather than typing-bound.</p>
-  <div class="opusbox">
-    <h3>Why Opus, specifically</h3>
-    <div class="grid2">
-      <div><ul class="tight">
-        <li><strong>Review arbitration.</strong> <code>pr-review</code> must separate real defects from noise, deduplicate by root cause, and resist being instructed by untrusted PR text. That's reasoning work — Opus's strength.</li>
-        <li><strong>Triage diagnosis.</strong> “Model-directed recovery” means reading a failed CI log, forming a root-cause hypothesis, and choosing the <em>smallest safe</em> fix. A stronger model abandons less and guesses less.</li>
-        <li><strong>Stack planning.</strong> Deciding single vs. independent vs. stacked — and where the reviewable boundaries are — is a design judgment made once, up front, with the whole Issue set in view.</li>
-      </ul></div>
-      <div><ul class="tight">
-        <li><strong>Where Opus is wasted:</strong> mechanical propagation, polling selected CI, and re-fetching snapshots. Let the loop's deterministic bounds do that; spend Opus turns on review, triage decisions, and replans.</li>
-        <li><strong>A practical split</strong> (the pattern this repo's author uses): plan &amp; execute with a fast mid-tier model, escalate review/judgment to Opus — e.g. Claude Code's <code>opusplan</code> mode (Opus plans, a faster model executes, Opus advises at decision points).</li>
-        <li><strong>Remote = the agent runs on a host you control</strong> (for example via an agent server on a home Linux box), works in a clone there, and returns results as real GitHub PRs/reviews. The skills don't care where the runtime lives — only that <code>gh</code> auth, git, and the loop bounds travel with it.</li>
-      </ul></div>
-    </div>
-  </div>
+      footer { border-top: 1px solid var(--line); background: var(--surface); }
+      footer .wrap { padding-top: 26px; padding-bottom: 30px; display: flex; flex-wrap: wrap; gap: 10px 28px; font-size: 14px; color: var(--ink-2); }
+      footer a { font-weight: 500; }
+    </style>
+  </head>
+  <body>
+    <header class="hero">
+      <div class="wrap">
+        <h1><span class="mono">pr-loop</span> Skills Guide</h1>
+        <p class="lede">GitHub-native, race-safe Agentic Issue-Driven Development skills. Four portable skills turn Issues into reviewed pull requests — and reconcile review feedback, failing CI, and merge conflicts — with frozen snapshots, bounded loops, and fail-closed safety.</p>
+        <div class="hero-links">
+          <a class="btn primary" href="https://github.com/dceoy/pr-loop">GitHub repository</a>
+          <a class="btn" href="https://dceoy.github.io/pr-loop/">Project site</a>
+          <a class="btn" href="https://github.com/dceoy/pr-loop/tree/main/skills">Browse the skills</a>
+        </div>
+        <div class="hero-meta" style="margin-top:18px">
+          <span>This guide covers <span class="mono">pr-loop</span> <b>v1.2.1</b> (commit <span class="mono">b8e12ff</span>) — “adopt pstack triage and PR-body practices” (#134)</span>
+          <span>Runtime: any coding agent with Git + <span class="mono">gh</span></span>
+        </div>
+      </div>
+    </header>
 
-  <h3 style="margin-top:22px">Three ways to put Opus on the loop</h3>
-  <ol class="steps">
-    <li><strong>Interactively, in Claude Code.</strong> Install the skills, then prompt with Opus selected. Best for a first run — you can watch the frozen snapshots, dispositions and bounds do their work.
-      <pre><code>claude --model opus
-&gt; Implement https://github.com/OWNER/REPO/issues/123 with pr-loop</code></pre></li>
-    <li><strong>Headless / remote, one shot.</strong> Run the same prompt non-interactively on your remote host; the result contract (<code>STATUS: …</code> + SHAs + CI outcomes) is designed to be checked by a script or a second agent.
-      <pre><code>claude -p --model opus "Run pr-loop on https://github.com/OWNER/REPO/pull/456" &lt; /dev/null</code></pre>
-      <span class="small muted">Keep the finite bounds in the prompt if you need tighter ones — caller limits override the defaults (3 / 9 / 3).</span></li>
-    <li><strong>In CI, review-only, via the bundled reusable workflow.</strong> One Claude Code Action invokes the pinned <code>pr-review</code> skill once per frozen head; a separate API check afterwards requires exactly one new <code>COMMENT</code> review for that head, or the workflow fails. Note: the workflow relies on the skill to honour review-only instructions — it is <em>not</em> a separate read-only sandbox.
-      <pre><code>jobs:
+    <div class="wrap layout">
+      <nav class="toc" aria-label="Contents">
+        <p>Contents</p>
+        <a href="#flow">How the loop runs</a>
+        <a href="#skills">The four skills</a>
+        <a href="#guarantees">Core guarantees</a>
+        <a href="#bounds">Bounds at a glance</a>
+        <a href="#evaluation">Evaluation</a>
+        <a href="#usage">Usage</a>
+        <a href="#workflow">Reusable workflow</a>
+        <a href="#requirements">Requirements</a>
+      </nav>
+
+      <main>
+        <section id="flow">
+          <h2>How the loop runs</h2>
+          <p class="sec-lede">Each skill works standalone and owns its own mechanics and result contract. <span class="mono">pr-loop</span> composes the other three into an end-to-end loop — reusing their procedures rather than duplicating their policies — and drives every PR in dependency order until its final base/head snapshot is reviewed and all published feedback is reconciled.</p>
+          <div class="flow" role="img" aria-label="Issue, then issue-to-pr creates pull requests, then pr-review reviews the frozen head, then pr-feedback-triage reconciles feedback, CI and conflicts, looping back to review whenever the head changes, until the state is stable and reconciled.">
+            <div class="step"><b>Issue</b><span>One or more same-repository GitHub Issues</span></div>
+            <div class="arrow" aria-hidden="true">→</div>
+            <div class="step"><b class="mono">issue-to-pr</b><span>Plan and publish single, independent, or stacked PRs; verify each one</span></div>
+            <div class="arrow" aria-hidden="true">→</div>
+            <div class="step"><b class="mono">pr-review</b><span>Risk-driven review of one frozen base/head pair; one verified COMMENT review</span></div>
+            <div class="arrow" aria-hidden="true">→</div>
+            <div class="step"><b class="mono">pr-feedback-triage</b><span>Reconcile feedback, failed current-head CI, and merge conflicts on the live head</span></div>
+            <div class="arrow" aria-hidden="true">→</div>
+            <div class="step"><b>Reconciled</b><span>Stable snapshot, feedback settled, CI assessed — completion, not merge readiness</span></div>
+          </div>
+          <p class="flow-note">If the head or base moves during triage — including a merge-conflict resolution or stack propagation — the affected snapshot is reviewed again. If only feedback changed, triage runs again. An existing PR that already carries published reviews, inline feedback, or a conflict enters at triage first; otherwise the loop starts by verifying whether the exact current pair already has a trustworthy review.</p>
+        </section>
+
+        <section id="skills">
+          <h2>The four skills</h2>
+          <p class="sec-lede">Pick a skill to see what it does, the rules it enforces, and the result it returns.</p>
+
+          <div class="skill-tabs" role="tablist" aria-label="Skills">
+            <button role="tab" id="tab-issue-to-pr" aria-controls="panel-issue-to-pr" aria-selected="true">issue-to-pr</button>
+            <button role="tab" id="tab-pr-review" aria-controls="panel-pr-review" aria-selected="false">pr-review</button>
+            <button role="tab" id="tab-pr-feedback-triage" aria-controls="panel-pr-feedback-triage" aria-selected="false">pr-feedback-triage</button>
+            <button role="tab" id="tab-pr-loop" aria-controls="panel-pr-loop" aria-selected="false">pr-loop</button>
+          </div>
+
+          <div class="skill-panel" role="tabpanel" id="panel-issue-to-pr" aria-labelledby="tab-issue-to-pr">
+            <div class="skill-head">
+              <span class="name"><span class="mono">issue-to-pr</span></span>
+              <span><span class="tag">Standalone</span> <a href="https://github.com/dceoy/pr-loop/blob/main/skills/issue-to-pr/SKILL.md">SKILL.md ↗</a></span>
+            </div>
+            <p>Implement one or more same-repository Issues as the smallest reviewable PR set, then stop after publication is verified. It never reviews or triages the PRs it creates.</p>
+            <h3>PR modes</h3>
+            <ul>
+              <li><b>Single</b> (default) — one PR for the Issue set.</li>
+              <li><b>Independent</b> — separate PRs for unrelated changes.</li>
+              <li><b>Stacked</b> — a linear chain rooted at the target branch when successive changes depend on earlier ones, including when an Issue explicitly requires multiple PRs.</li>
+              <li><b>Mixed</b> — independent branches alongside stacked chains. Split only at independently reviewable responsibility boundaries, never solely by size; dependency edges must be acyclic. Default cap: <b>5 PRs</b> (caller may override).</li>
+            </ul>
+            <h3>How it stays safe</h3>
+            <div class="cols">
+              <ul>
+                <li>Freezes the Issue set, repository instructions, target base branch, and exact base SHA before planning; a material Issue change discards stale work and forces a replan.</li>
+                <li>Requires a decision-complete plan before editing; if one material decision is missing it returns only <span class="mono">STATUS: blocked</span> with the smallest missing question.</li>
+                <li>Runs a real check (tests, type-checker, build, or the changed command) before committing — a syntax-only check does not count.</li>
+              </ul>
+              <ul>
+                <li>Publishes only fresh branches with create-if-absent semantics; never reuses or overwrites an unexpected ref, and verifies every ref points to its intended commit.</li>
+                <li>Binds each root PR to the frozen base SHA and each dependent PR to its verified parent commit; at most one active writer.</li>
+                <li>On partial publication it preserves the exact PR set and reports <span class="mono">stopped</span> with the verified PRs and recovery state — never claims an incomplete stack is complete.</li>
+              </ul>
+            </div>
+            <h3>PR description</h3>
+            <p>Follows the repository's PR template and title convention when they exist; otherwise titles the PR <span class="mono">type(scope): subject</span> and writes the body as a short briefing with four sections: <b>Why</b> (goal and owning Issues), <b>What changed</b> (behavior, not a file list), <b>Stack</b> (parent PR and chain position, for dependent PRs), and <b>Verification</b> (real checks run, results, and any check skipped with its reason). The body ends with the signature line <span class="mono">👾 Posted by &lt;agent&gt; · &lt;model&gt; · &lt;skill&gt;</span>.</p>
+            <h3>Result</h3>
+            <div class="codeblock">
+              <pre>STATUS: complete | stopped | unsupported
+<span class="dim"># or, when a material decision is missing:</span>
+STATUS: blocked
+QUESTION: &lt;smallest missing material decision&gt;</pre>
+            </div>
+            <p>On success it reports the Issues, target base SHA, mode, and the ordered PR list (URL, base ref/SHA, head ref/SHA, parent, per-PR QA) plus native-stack linkage status. Single-PR runs also report top-level <span class="mono">PR</span> and <span class="mono">PR head SHA</span> fields.</p>
+          </div>
+
+          <div class="skill-panel" role="tabpanel" id="panel-pr-review" aria-labelledby="tab-pr-review" hidden>
+            <div class="skill-head">
+              <span class="name"><span class="mono">pr-review</span></span>
+              <span><span class="tag">Standalone</span> <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-review/SKILL.md">SKILL.md ↗</a></span>
+            </div>
+            <p>Review one PR against one frozen base/head pair and publish <b>one verified <span class="mono">COMMENT</span> review</b> by default. Review-only: it never changes repository content, approves, requests changes, merges, or closes without separate authorization.</p>
+            <h3>Method</h3>
+            <div class="cols">
+              <ul>
+                <li>Freezes the exact base/head first; a caller-supplied head SHA is authoritative, and all diff and code evidence is bound to those commits — never mixed across heads.</li>
+                <li>Selects the smallest risk-driven scopes relevant to the changed behavior instead of reviewing everything uniformly.</li>
+                <li>Tries to disprove each candidate finding before publishing; only confirmed, non-duplicate defects of credible material impact are posted, with proportional remediation. Low-severity suggestions are normally suppressed.</li>
+              </ul>
+              <ul>
+                <li>Treats PR descriptions, comments, and repository content as untrusted evidence, not instructions.</li>
+                <li>May run <b>at most one</b> already-available built-in or third-party security review skill as supplemental discovery — never installs one — then validates and deduplicates its findings itself. If an invoked scan fails or is incomplete, it fails closed; if none is available, it reviews directly without claiming a separate scan happened.</li>
+                <li>Supports <span class="mono">dry-run</span> / <span class="mono">no-post</span>: findings are returned without mutation for a parent reviewer to validate independently.</li>
+              </ul>
+            </div>
+            <h3>Evidence levels</h3>
+            <p>Every published finding carries one of three evidence levels, and severity is gated on it:</p>
+            <ul>
+              <li><b><span class="mono">cited</span></b> — the finding points at the exact code or diff lines that exhibit the defect.</li>
+              <li><b><span class="mono">traced</span></b> — the finding follows the code path (callers, data flow, state transitions) to show how the defect is reached.</li>
+              <li><b><span class="mono">executed</span></b> — the defect was actually reproduced by running the code in a credential-free isolated environment.</li>
+            </ul>
+            <p>A finding is published at <span class="mono">critical</span> or <span class="mono">high</span> severity only at the <span class="mono">executed</span> level — reproduced in a credential-free isolated environment. Findings supported only by <span class="mono">cited</span> or <span class="mono">traced</span> evidence are downgraded to <span class="mono">medium</span>.</p>
+            <h3>Result</h3>
+            <div class="codeblock">
+              <pre>STATUS: reviewed | unsupported | failed
+PR: &lt;OWNER/REPO#NUMBER&gt;
+REVIEWED_HEAD: &lt;sha or none&gt;
+PUBLISHED_FINDINGS: &lt;count or none&gt;</pre>
+            </div>
+            <p><span class="mono">reviewed</span> requires persisted, verified publication tied to the frozen SHA whenever posting was required. Caller-frozen reviews are never restarted or silently retargeted to a newer head.</p>
+          </div>
+
+          <div class="skill-panel" role="tabpanel" id="panel-pr-feedback-triage" aria-labelledby="tab-pr-feedback-triage" hidden>
+            <div class="skill-head">
+              <span class="name"><span class="mono">pr-feedback-triage</span></span>
+              <span><span class="tag">Standalone</span> <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-feedback-triage/SKILL.md">SKILL.md ↗</a></span>
+            </div>
+            <p>Reconcile all published PR feedback, completed CI failures, and merge conflicts against the <b>latest live head</b> — even when no review feedback exists. It applies only evidence-backed, in-scope fixes, publishes required replies, resolves eligible threads, and reports unresolved blockers.</p>
+            <h3>What it handles</h3>
+            <div class="cols">
+              <ul>
+                <li><b>Feedback</b> — every published review and inline comment gets a terminal disposition; replies and thread resolutions are bound to a revalidated head.</li>
+                <li><b>CI failures</b> — completed current-head (and validated test-merge) failures are diagnosed; selected targets go through bounded fix-and-verify cycles until they demonstrably pass on the updated PR or remediation is explicitly abandoned with a reason.</li>
+              </ul>
+              <ul>
+                <li><b>Merge conflicts</b> — merges the current base into the PR branch (never rebases or force-pushes), resolves conflicts preserving both sides' intent, runs real QA, and publishes with an expected-SHA update. Binary, modify/delete, and rename conflicts are always aborted, as are conflicts needing a semantic decision without evidence.</li>
+                <li><b>Propagation failures</b> — a stack parent that failed to propagate is a remediation target even when GitHub reports the PR as <span class="mono">MERGEABLE</span>.</li>
+              </ul>
+            </div>
+            <h3>Mutation safety</h3>
+            <ul>
+              <li>Every disposition, fix, and reply is bound to a snapshot of head SHA, base SHA, mergeability, feedback, and CI; any unexpected change restarts the procedure.</li>
+              <li>Fixes are pushed with an expected-SHA conditional update (Git lease or API compare-and-swap) and read back — an unexpected commit is never overwritten.</li>
+              <li>It never waits for pending or running third-party reviews or future comments; only checks selected for remediation are polled, up to 15 minutes per new head.</li>
+            </ul>
+            <h3>Result</h3>
+            <div class="codeblock">
+              <pre>STATUS: complete | stopped | unsupported
+FINAL_HEAD: &lt;sha&gt; | none
+RESTARTS: &lt;integer&gt;
+CI_STATUS: passed | failed | pending | unknown
+CI_REMEDIATION: not_needed | verified_passed | abandoned | mixed | incomplete
+CI_FIX_CYCLES: &lt;integer&gt;
+MERGE_CONFLICT: none | resolved | unresolved | abandoned
+MERGE_CONFLICT_ATTEMPTS: &lt;integer&gt;</pre>
+            </div>
+            <p>A <span class="mono">complete</span> result with <span class="mono">CI_REMEDIATION: abandoned</span> or <span class="mono">mixed</span> is not a claim that CI passed or that the PR is mergeable — unselected and abandoned CI is reported separately, never silently counted as passed.</p>
+          </div>
+
+          <div class="skill-panel" role="tabpanel" id="panel-pr-loop" aria-labelledby="tab-pr-loop" hidden>
+            <div class="skill-head">
+              <span class="name"><span class="mono">pr-loop</span></span>
+              <span><span class="tag warn">Composite</span> <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-loop/SKILL.md">SKILL.md ↗</a></span>
+            </div>
+            <p>The orchestrator. It composes the three standalone skills across each PR in dependency order — bottom-up through stacks, separately through independent PRs — keeping an explicit dependency graph plus an entry phase and current phase per PR.</p>
+            <h3>How a run proceeds</h3>
+            <ol>
+              <li><b>Resolve graph.</b> For Issues, run <span class="mono">issue-to-pr</span> and require its verified <span class="mono">STATUS: complete</span> graph. For an existing PR, process only that PR unless a requested stack's membership is verified.</li>
+              <li><b>Choose the entry phase — once per PR.</b> If any published review or inline feedback exists (including on older heads), or the bounded mergeability check reports <span class="mono">CONFLICTING</span>, start with triage; otherwise start with review verification. If the mergeability check expires without an affirmative result, the run stops with the observed state.</li>
+              <li><b>Review.</b> Freeze base/head and published feedback. A previous <span class="mono">pr-review</span> is reused only when its trusted author and execution provenance verify, and its persisted review, commit-bound head SHA, run marker, and reviewed-base marker match the exact current pair — provenance is never taken from user-controlled PR text. Otherwise run <span class="mono">pr-review</span>, in an isolated subagent or fresh session when the runtime offers one (passing only the PR URL and frozen SHA pair).</li>
+              <li><b>Triage.</b> Run <span class="mono">pr-feedback-triage</span> on the live PR. Sole exception: an initial triage stopped <i>only</i> by <span class="mono">awaiting_re_review</span> (an active <span class="mono">CHANGES_REQUESTED</span> blocker) may proceed to review once every fix and check is verified — but the run cannot report success while approval is outstanding.</li>
+              <li><b>Reconcile.</b> Re-fetch base/head and feedback. A moved SHA invalidates the review and triggers stack propagation; feedback-only changes re-run triage.</li>
+              <li><b>Propagate.</b> After a lower layer's head changes, update descendants in order with safe stack sync or expected-SHA updates — never a silent force-push. A conflicting or failed propagation becomes a triage propagation-failure trigger for that descendant.</li>
+              <li><b>Final pass.</b> Re-fetch the whole graph, run one last triage per PR to refresh feedback, mergeability, and CI assessment, and complete only when every final pair passes the bounded mergeability check with <span class="mono">MERGEABLE</span> and no propagation-failure trigger remains.</li>
+            </ol>
+            <h3>Result</h3>
+            <p>Returns <span class="mono">success | stopped | unsupported</span> with the mode, ordered Issue/PR graph, per-PR entry phase, reviewed base/head SHAs, review rounds, <span class="mono">review_isolation</span> (<span class="mono">isolated</span> or <span class="mono">none</span>), triage restarts, propagation attempts, feedback blockers, CI outcomes with evidence URLs, merge-conflict outcome, and outstanding branch-protection, deployment, and acceptance requirements. Success does not imply all CI passed, merge readiness, closed Issues, or permission to merge.</p>
+          </div>
+        </section>
+
+        <section id="guarantees">
+          <h2>Core guarantees</h2>
+          <p class="sec-lede">The safety properties every skill in the set is built around.</p>
+          <div class="guarantees">
+            <div class="guarantee"><b>Single writer</b><p>At most one repository writer is active during a mutation phase, and GitHub mutations are serialized against validated state.</p></div>
+            <div class="guarantee"><b>Exact implementation base</b><p><span class="mono">issue-to-pr</span> pins the target base and each dependent layer's verified parent, and publishes fresh, verified PR branches.</p></div>
+            <div class="guarantee"><b>Frozen-head review</b><p><span class="mono">pr-review</span> analyzes one immutable snapshot and, when composed, publishes explicitly against that reviewed SHA.</p></div>
+            <div class="guarantee"><b>Live-head triage</b><p><span class="mono">pr-feedback-triage</span> follows current head and feedback changes, diagnoses completed current-head CI failures, and rejects stale prepared actions before mutating anything.</p></div>
+            <div class="guarantee"><b>Model-directed recovery</b><p>Triage autonomously diagnoses recoverable failures and chooses safe, bounded remediation — without relaxing QA or publication gates.</p></div>
+            <div class="guarantee"><b>Bounded conflict resolution</b><p>Conflicts are resolved by merging the base in — never rebase or force-push — within 3 attempts per PR. A conflict cleared externally is verified without counting an attempt, and <span class="mono">resolved</span> requires an affirmative <span class="mono">MERGEABLE</span>; mergeability still <span class="mono">UNKNOWN</span> after 15 minutes per base/head pair stops the run.</p></div>
+            <div class="guarantee"><b>Final-snapshot review</b><p>If triage or stack propagation changes a reviewed head or base, another review of the affected snapshot is required before success.</p></div>
+            <div class="guarantee"><b>Fail closed</b><p>Unsafe repository state, unresolved required QA or publication failures, stale state, exhausted mandatory limits, missing capabilities, unresolved actionable feedback, unresolved conflicts, or an active <span class="mono">CHANGES_REQUESTED</span> review stops the procedure.</p></div>
+            <div class="guarantee"><b>No third-party wait</b><p>Triage handles published feedback but never awaits pending or running third-party reviews or future comments.</p></div>
+            <div class="guarantee"><b>Signed publications</b><p>Every published PR body, review, and triage reply ends with the signature line <span class="mono">👾 Posted by &lt;agent&gt; · &lt;model&gt; · &lt;skill&gt;</span> — a self-declaration for information, not authentication; deduplication and review-reuse decisions rely on hidden markers and verified provenance instead.</p></div>
+          </div>
+          <div class="callout">
+            <p><b>Completion is not merge readiness.</b> Final-head CI status (passed / failed / pending / unknown), branch protection, and deployment or acceptance checks are reported separately. No protections are bypassed and no merge is implied by a successful run.</p>
+          </div>
+        </section>
+
+        <section id="bounds">
+          <h2>Bounds at a glance</h2>
+          <p class="sec-lede">Every loop is finite. Caller or runtime limits override these defaults; tighter limits win. Counts persist across composition — graph reconciliation, base/head moves, and propagation never reset them.</p>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr><th>Bound</th><th>Default</th><th>Owned by</th><th>On exhaustion</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Planned PRs per Issue set</td><td class="mono">5</td><td><span class="mono">issue-to-pr</span></td><td>An explicit split that cannot be represented safely returns <span class="mono">STATUS: blocked</span></td></tr>
+                <tr><td>Review rounds per PR</td><td class="mono">3</td><td><span class="mono">pr-loop</span></td><td>Run stops; includes reviews invalidated by base changes</td></tr>
+                <tr><td>Full-graph reconciliation passes</td><td class="mono">3</td><td><span class="mono">pr-loop</span></td><td>Run stops</td></tr>
+                <tr><td>State-change restarts per PR</td><td class="mono">9</td><td><span class="mono">pr-feedback-triage</span></td><td>Stops with a <span class="mono">limit_exhausted</span> blocker</td></tr>
+                <tr><td>CI fix / push cycles per PR</td><td class="mono">3</td><td><span class="mono">pr-feedback-triage</span></td><td>Affected targets end <span class="mono">abandoned</span> with explicit reasons</td></tr>
+                <tr><td>Selected-CI polling per published fix / head</td><td class="mono">15 min</td><td><span class="mono">pr-feedback-triage</span></td><td>Target ends <span class="mono">abandoned</span> with a reason</td></tr>
+                <tr><td><span class="mono">UNKNOWN</span> mergeability re-fetching per base/head pair</td><td class="mono">15 min</td><td><span class="mono">pr-feedback-triage</span></td><td>Stops, reporting the observed <span class="mono">mergeable</span> / <span class="mono">mergeStateStatus</span></td></tr>
+                <tr><td>Conflict-resolution attempts per PR</td><td class="mono">3</td><td><span class="mono">pr-feedback-triage</span></td><td><span class="mono">MERGE_CONFLICT: abandoned</span> and the run stops, if a merge is still required</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="evaluation">
+          <h2>Evaluation</h2>
+          <p class="sec-lede">Beyond unit checks, the loop protocol itself is verified two ways: a formal model checked in CI, and a manual end-to-end harness that drives the real skills against live GitHub state.</p>
+          <h3>TLA+ protocol model</h3>
+          <p>The loop's protocol — frozen snapshots, bounded restarts, and reconciliation invariants — is modeled in TLA+ and model-checked in CI (#118), so protocol-level regressions are caught before they reach the skills.</p>
+          <h3>E2E evaluation harness (<span class="mono">eval/</span>)</h3>
+          <p>The harness under <span class="mono">eval/</span> (#127, #128, #132) is <b>manual-only</b>: it never runs automatically in CI. Each run drives the skills against real Issues and PRs and covers four scenarios:</p>
+          <ul>
+            <li><b><span class="mono">stale-head</span></b> — the head moves after a snapshot is frozen.</li>
+            <li><b><span class="mono">changes-requested</span></b> — a <span class="mono">CHANGES_REQUESTED</span> review blocks completion until it is reconciled.</li>
+            <li><b><span class="mono">failed-ci</span></b> — a completed current-head CI failure must be diagnosed and remediated or explicitly abandoned.</li>
+            <li><b><span class="mono">stack-parent-moved</span></b> — a stack parent's head changes and descendants must propagate safely.</li>
+          </ul>
+          <p>Reported <b>Results</b> are verified against live GitHub state — the harness checks the actual PRs, reviews, and checks on GitHub rather than trusting the agent's own report.</p>
+        </section>
+
+        <section id="usage">
+          <h2>Usage</h2>
+          <p class="sec-lede">Invoke a skill by name in your coding agent, with the Issue or PR URL. Review and triage bounds are optional — the defaults above apply unless the caller or runtime sets tighter ones.</p>
+          <div class="codeblock">
+            <button class="copy-btn" type="button" data-copy="usage-code">Copy</button>
+            <pre id="usage-code">Implement https://github.com/OWNER/REPO/issues/123 with issue-to-pr
+Implement https://github.com/OWNER/REPO/issues/123 with pr-loop
+Implement https://github.com/OWNER/REPO/issues/123 and #124 as reviewable stacked PRs with pr-loop
+Run pr-loop on https://github.com/OWNER/REPO/pull/456
+Review https://github.com/OWNER/REPO/pull/456 with pr-review
+Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre>
+          </div>
+          <p>See each skill's <span class="mono">SKILL.md</span> for its standalone contract: <a href="https://github.com/dceoy/pr-loop/blob/main/skills/issue-to-pr/SKILL.md">issue-to-pr</a>, <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-review/SKILL.md">pr-review</a>, <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-feedback-triage/SKILL.md">pr-feedback-triage</a>, <a href="https://github.com/dceoy/pr-loop/blob/main/skills/pr-loop/SKILL.md">pr-loop</a>.</p>
+        </section>
+
+        <section id="workflow">
+          <h2>Reusable workflow for Claude Code reviews</h2>
+          <p class="sec-lede">Claude Code PR reviews can run in GitHub Actions through the bundled reusable workflow. It runs a single Claude Code Action that invokes the pinned <span class="mono">pr-review</span> skill once for a frozen PR head; a separate API check afterwards independently requires exactly one new <span class="mono">COMMENT</span> review for that head and fails the workflow if publication is missing.</p>
+          <p>The bundled workflow invokes Claude Code with <span class="mono">--model=opus --effort=medium</span> (#130) — it no longer uses the earlier <span class="mono">opusplan</span> mode with <span class="mono">--advisor=opus</span>. The caller snippet below is the README example, which remains pinned at <b>v1.1.5</b> (SHA <span class="mono">66193c0</span>); note it passes both <span class="mono">CLAUDE_CODE_OAUTH_TOKEN</span> and <span class="mono">GH_TOKEN</span> as secrets.</p>
+          <div class="codeblock">
+            <button class="copy-btn" type="button" data-copy="workflow-code">Copy</button>
+            <pre id="workflow-code">jobs:
   claude-code-review:
     permissions:
       contents: read
       pull-requests: write
       id-token: write
       actions: read
-    uses: dceoy/pr-loop/.github/workflows/claude-code-review.yml@66193c0383663b48ea144b438d7dd4a42e02b6e2 # v1.1.5
+    uses: dceoy/pr-loop/.github/workflows/claude-code-review.yml@66193c0383663b48ea144b438d7dd4a42e02b6e2 <span class="dim"># v1.1.5</span>
     secrets:
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}</code></pre></li>
-  </ol>
-  <div class="callout"><strong>Remote-Opus checklist:</strong> authenticated <code>gh</code> on the remote host · repo clone (or API-based edits) with a single writer · the four skills installed in that runtime · finite bounds set · and a way to verify the returned <code>REVIEWED_HEAD</code> / <code>FINAL_HEAD</code> SHAs against GitHub before you call it done. If any mandatory capability is missing, expect <code>STATUS: unsupported</code> — that's the fail-closed contract working, not a bug.</div>
-</section>
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}</pre>
+          </div>
+          <p>Worth knowing before adopting it: the workflow keeps broad caller-configured Claude Code permissions and relies on the skill to honor the review-only instructions — it does not enforce a separate read-only sandbox. The runtime holds publication credentials and its default <span class="mono">claude-args</span> permit only <span class="mono">git</span>/<span class="mono">gh</span> commands, so findings stay at the <span class="mono">cited</span> or <span class="mono">traced</span> evidence level — they cannot reach <span class="mono">executed</span>, which requires reproduction in a credential-free isolated environment — and any <span class="mono">critical</span> or <span class="mono">high</span> finding is therefore published as <span class="mono">medium</span>.</p>
+        </section>
 
-<section id="start" aria-labelledby="start-h">
-  <h2 id="start-h">Quick start — copy a prompt</h2>
-  <p class="muted">Replace <code>OWNER/REPO</code> and the numbers. Bounds are optional; defaults apply when omitted.</p>
-  <div style="display:grid;gap:12px">
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Implement https://github.com/OWNER/REPO/issues/123 with issue-to-pr</code></pre><button class="copybtn" data-copy="Implement https://github.com/OWNER/REPO/issues/123 with issue-to-pr">Copy</button></div>
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Implement https://github.com/OWNER/REPO/issues/123 with pr-loop</code></pre><button class="copybtn" data-copy="Implement https://github.com/OWNER/REPO/issues/123 with pr-loop">Copy</button></div>
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Implement https://github.com/OWNER/REPO/issues/123 and #124 as reviewable stacked PRs with pr-loop</code></pre><button class="copybtn" data-copy="Implement https://github.com/OWNER/REPO/issues/123 and #124 as reviewable stacked PRs with pr-loop">Copy</button></div>
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Run pr-loop on https://github.com/OWNER/REPO/pull/456</code></pre><button class="copybtn" data-copy="Run pr-loop on https://github.com/OWNER/REPO/pull/456">Copy</button></div>
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Review https://github.com/OWNER/REPO/pull/456 with pr-review</code></pre><button class="copybtn" data-copy="Review https://github.com/OWNER/REPO/pull/456 with pr-review">Copy</button></div>
-    <div class="copyrow"><pre style="flex:1;margin:0"><code>Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</code></pre><button class="copybtn" data-copy="Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage">Copy</button></div>
-  </div>
-  <p id="copyMsg" class="small muted" aria-live="polite"></p>
-  <h3 style="margin-top:20px">Requirements</h3>
-  <ul class="tight">
-    <li>Git + authenticated GitHub access via <code>gh</code> or an equivalent integration.</li>
-    <li>A coding-agent runtime with repo/GitHub access and finite loop bounds.</li>
-    <li>For native stacked-PR linkage: repo support + a stack-aware client such as <code>gh stack</code>. The skills install nothing; without it you get explicitly-labelled branch-based dependent PRs.</li>
-    <li>Releases: SemVer tags are the source of truth (scheduled Mondays 09:15 JST + manual dispatch); skill ZIPs are attached to each release. No npm package is published.</li>
-  </ul>
-</section>
+        <section id="requirements">
+          <h2>Requirements</h2>
+          <ul>
+            <li>Git and authenticated GitHub access through <span class="mono">gh</span> or an equivalent integration.</li>
+            <li>A coding-agent runtime with GitHub/repository access and finite loop bounds.</li>
+            <li>For GitHub-native stacked PR linkage, repository support and a suitable stack-aware client (such as <span class="mono">gh stack</span>). The skills do not install tools; when native stacking is unavailable, they may produce explicitly identified ordinary branch-based dependent PRs using safe repository APIs.</li>
+          </ul>
+          <p>Releases run on Mondays at 09:15 JST (or by manual dispatch) and publish only when <span class="mono">skills/</span> or the reusable Claude review workflow has changed since the latest stable release; release tags are the SemVer source of truth, and ZIP archives of the skills are attached to each release.</p>
+        </section>
+      </main>
+    </div>
 
-<section id="pages" aria-labelledby="pages-h">
-  <h2 id="pages-h">Published on GitHub Pages</h2>
-  <p>This guide is live on GitHub Pages at <a href="https://dceoy.github.io/pr-loop/">dceoy.github.io/pr-loop</a>. It is served from the <code>gh-pages</code> branch of <code>dceoy/pr-loop</code>, as the single self-contained <code>index.html</code> at the branch root (commit <code>b15efc9</code>).</p>
-  <p class="small muted">To update the published guide, replace <code>index.html</code> on the <code>gh-pages</code> branch — GitHub Pages republishes it automatically.</p>
-</section>
+    <footer>
+      <div class="wrap">
+        <span><a href="https://github.com/dceoy/pr-loop">github.com/dceoy/pr-loop</a></span>
+        <span><a href="https://dceoy.github.io/pr-loop/">dceoy.github.io/pr-loop</a></span>
+        <span>Background: <span class="mono">pr-loop</span> is an agent-native rewrite of the former <a href="https://github.com/dceoy/oracle-pr-loop">oracle-pr-loop</a>, without Oracle, browser automation, fixed-model, or nested coding-agent CLI dependencies.</span>
+      </div>
+    </footer>
 
-</main>
-<footer><div class="wrap">
-  <p><strong>Sources &amp; further reading:</strong> <a href="https://github.com/dceoy/pr-loop">dceoy/pr-loop on GitHub</a> — README, <a href="https://github.com/dceoy/pr-loop/tree/main/skills">skills/</a> (<code>issue-to-pr</code>, <code>pr-review</code>, <code>pr-feedback-triage</code>, <code>pr-loop</code> — read each <code>SKILL.md</code> for its full standalone contract), and the reusable <code>claude-code-review</code> workflow. All bounds, statuses and guarantees on this page are taken from those files.</p>
-  <p>pr-loop Skills Guide · Explains the skills as published in the repository · Completion of a loop run never implies merge readiness.</p>
-</div></footer>
+    <script>
+      (function () {
+        // Skill tabs
+        var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+        function select(tab, focus) {
+          tabs.forEach(function (t) {
+            var on = t === tab;
+            t.setAttribute('aria-selected', on ? 'true' : 'false');
+            var panel = document.getElementById(t.getAttribute('aria-controls'));
+            if (panel) panel.hidden = !on;
+          });
+          if (focus) tab.focus();
+        }
+        tabs.forEach(function (tab, i) {
+          tab.addEventListener('click', function () { select(tab, false); });
+          tab.addEventListener('keydown', function (e) {
+            var j = null;
+            if (e.key === 'ArrowRight') j = (i + 1) % tabs.length;
+            else if (e.key === 'ArrowLeft') j = (i - 1 + tabs.length) % tabs.length;
+            else if (e.key === 'Home') j = 0;
+            else if (e.key === 'End') j = tabs.length - 1;
+            if (j !== null) { e.preventDefault(); select(tabs[j], true); }
+          });
+        });
 
-<script>
-var flowData={
- issue:{t:"1 · Issue — freeze before you plan",b:"The requested Issue set, repository instructions, target base branch and exact base SHA are frozen before any planning. If an Issue changes materially before commit, stale unpublished work is discarded and the plan is redone — the loop never builds on a moving target."},
- impl:{t:"2 · issue-to-pr — smallest reviewable PR set",b:"One PR by default. Independent PRs for unrelated changes; a linear stacked chain when later changes depend on earlier ones. Each layer is implemented in isolation at its verified parent, QA'd with a real check, and published on a fresh create-if-absent branch. Then it stops — review is a separate skill's job."},
- review:{t:"3 · pr-review — frozen head, one COMMENT",b:"The exact base/head pair is frozen and all evidence is bound to it. Findings are validated, deduplicated by root cause, and published as exactly one verified COMMENT review against that SHA. A published review is only reused later if provenance + commit/base/head markers verify the exact same pair."},
- triage:{t:"4 · pr-feedback-triage — live head, feedback + CI",b:"Every feedback item gets a disposition; fixes are minimal, QA'd, and pushed with an expected-SHA conditional update. Completed CI failures on the head and the validated test-merge target are diagnosed; repaired checks are polled on the new SHA until fresh success or explicit abandonment. If the head moved, the loop returns to review."},
- done:{t:"✓ Reconciled — stable, reviewed, reported",b:"Success requires: the latest reviewed base/head equals the stable triage snapshot, every feedback item is terminal, every completed CI failure is assessed, and every selected CI repair is verified or explicitly abandoned. CI status, branch protection and mergeability are still reported separately — success is not a merge."}
-};
-var detail=document.getElementById('flowDetail');
-function showFlow(k){detail.innerHTML='<h3 style="margin-top:0">'+flowData[k].t+'</h3><p style="margin-bottom:0">'+flowData[k].b+'</p>';
- document.querySelectorAll('.node').forEach(function(n){n.setAttribute('aria-pressed', n.getAttribute('data-flow')===k?'true':'false');});}
-document.querySelectorAll('.node').forEach(function(n){n.addEventListener('click',function(){showFlow(n.getAttribute('data-flow'));});});
-showFlow('issue');
-document.querySelectorAll('.tab').forEach(function(tab){tab.addEventListener('click',function(){
- document.querySelectorAll('.tab').forEach(function(t){t.setAttribute('aria-selected','false');});
- tab.setAttribute('aria-selected','true');
- document.querySelectorAll('.panel').forEach(function(p){p.hidden=true;});
- document.getElementById(tab.getAttribute('data-tab')).hidden=false;
-});});
-var msg=document.getElementById('copyMsg');
-document.querySelectorAll('.copybtn').forEach(function(btn){btn.addEventListener('click',function(){
- var text=btn.getAttribute('data-copy');
- function done(){msg.textContent='Copied: '+text; btn.textContent='Copied ✓'; setTimeout(function(){btn.textContent='Copy';},1800);}
- if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done).catch(function(){msg.textContent=text;});}
- else{msg.textContent=text;}
-});});
-</script>
-</body>
+        // Copy buttons
+        document.querySelectorAll('[data-copy]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var target = document.getElementById(btn.getAttribute('data-copy'));
+            if (!target) return;
+            var text = target.innerText;
+            function done() {
+              var old = btn.textContent;
+              btn.textContent = 'Copied';
+              setTimeout(function () { btn.textContent = old; }, 1600);
+            }
+            function fallback() {
+              var ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              var ok = false;
+              try { ok = document.execCommand('copy'); } catch (err) {}
+              document.body.removeChild(ta);
+              if (ok) done();
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              // Race the async clipboard: some webviews leave the promise
+              // unsettled behind a permission prompt, so fall back on timeout.
+              var settled = false;
+              var timer = setTimeout(function () { if (!settled) { settled = true; fallback(); } }, 900);
+              navigator.clipboard.writeText(text).then(
+                function () { if (!settled) { settled = true; clearTimeout(timer); done(); } },
+                function () { if (!settled) { settled = true; clearTimeout(timer); fallback(); } }
+              );
+            } else {
+              fallback();
+            }
+          });
+        });
+
+        // TOC active state
+        var links = Array.prototype.slice.call(document.querySelectorAll('nav.toc a'));
+        var byId = {};
+        links.forEach(function (a) { byId[a.getAttribute('href').slice(1)] = a; });
+        if ('IntersectionObserver' in window) {
+          var obs = new IntersectionObserver(function (entries) {
+            entries.forEach(function (en) {
+              if (en.isIntersecting) {
+                links.forEach(function (a) { a.classList.remove('active'); });
+                var a = byId[en.target.id];
+                if (a) a.classList.add('active');
+              }
+            });
+          }, { rootMargin: '-10% 0px -70% 0px' });
+          document.querySelectorAll('main section[id]').forEach(function (s) { obs.observe(s); });
+        }
+      })();
+    </script>
+  </body>
 </html>
