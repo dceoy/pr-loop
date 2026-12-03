@@ -137,6 +137,9 @@ UNREDACTABLE_RESULT = "[pr-loop-e2e: this Result block is omitted; it is nested 
 UNWRITABLE_RESULT = (
     "[pr-loop-e2e: this Result block is omitted; written again, it would spell a secret or not be standard JSON]\n"
 )
+# The one failure of a scenario's report that cannot be written: an object of it whose redacted keys find no name that
+# spells no secret (``KeyNamesExhaustedError``). The rest of the report is left out, as it holds what came from outside.
+UNWRITABLE_REPORT = "the report is left out; written, its redacted keys would spell a secret or lose a member"
 # What compact JSON writes between two tokens; a secret spelled in a rewritten Result without any of these characters is
 # within one token (``_spelled_across``).
 JSON_STRUCTURE = frozenset('"{}[],:')
@@ -2781,9 +2784,22 @@ def _run_scenario(
         report["failures"].append(f"{type(exc).__name__}: {exc}")
     else:
         report["outcome"] = "fail" if report["failures"] else "pass"
-    report = redact_report(report, secrets)
-    write_output(out[1], "report.json", dumps_redacted(report, secrets, report_kept))
-    return report
+    redacted: JsonObject
+    try:
+        redacted = redact_report(report, secrets)
+        text = dumps_redacted(redacted, secrets, report_kept)
+    except KeyNamesExhaustedError:
+        # The report cannot be written without a secret or a lost member, so the scenario is an error, and its report
+        # holds only what the harness owns; the other scenarios still run, and the summary still names this one.
+        redacted = {
+            "scenario": report["scenario"],
+            "run_id": report["run_id"],
+            "outcome": "error",
+            "failures": [UNWRITABLE_REPORT],
+        }
+        text = dumps_redacted(redacted, secrets, report_kept)
+    write_output(out[1], "report.json", text)
+    return redacted
 
 
 def _credential_values(args: argparse.Namespace) -> frozenset[str]:

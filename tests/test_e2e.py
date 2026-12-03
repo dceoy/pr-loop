@@ -1876,6 +1876,47 @@ class TestProxyAndJsonRedaction:
         assert {"scenario", "run_id", "outcome", "failures", "result", "live"} <= set(report)
         assert (report["scenario"], report["outcome"]) == ("failed-ci", "pass")
 
+    def test_a_report_whose_keys_find_no_name_fails_its_scenario_and_the_run_goes_on(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A report that cannot be written makes its scenario an error, and the next scenario and the summary follow.
+
+        The passed values spell the keys ``exit`` and ``values`` of failed-ci's head check, which stack-parent-moved
+        has none of, and ``EDACTED-``, which every name after ``[REDACTED]`` spells; failed-ci's report holds only what
+        the harness owns and ``UNWRITABLE_REPORT``, stack-parent-moved still runs and writes its report, the summary
+        names both, and the run exits non-zero.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        passed = {"EXIT_KEY": '"exit": ', "VALUES_KEY": '"values"', "NAME_PART": "EDACTED-"}
+        for name, value in passed.items():
+            monkeypatch.setenv(name, value)
+        fake.agent = unrelated_result
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(tmp_path)]
+        argv += ["--scenario", "failed-ci", "--scenario", "stack-parent-moved"]
+        for name in passed:
+            argv += ["--agent-env", name]
+        assert e2e.main(argv) == 1
+        texts = {
+            name: (tmp_path / name).read_text(encoding="utf-8")
+            for name in ("failed-ci/report.json", "stack-parent-moved/report.json", "summary.json")
+        }
+        assert not [value for value in passed.values() for text in texts.values() if value in text]
+        failed = json.loads(texts["failed-ci/report.json"])
+        assert set(failed) == {"scenario", "run_id", "outcome", "failures"}
+        assert (failed["scenario"], failed["outcome"], failed["failures"]) == (
+            "failed-ci",
+            "error",
+            [e2e.UNWRITABLE_REPORT],
+        )
+        moved = json.loads(texts["stack-parent-moved/report.json"])
+        assert moved["scenario"] == "stack-parent-moved"
+        assert {"live", "result"} <= set(moved)
+        summary = json.loads(texts["summary.json"])
+        assert list(summary) == ["failed-ci", "stack-parent-moved"]
+        assert summary["failed-ci"] == {"outcome": "error", "failures": [e2e.UNWRITABLE_REPORT]}
+        assert summary["stack-parent-moved"]["outcome"] == moved["outcome"]
+        assert capsys.readouterr().out.startswith(f"error failed-ci\n      {e2e.UNWRITABLE_REPORT}\n")
+
 
 def git_repo_with_remotes(path: Path, remotes: dict[str, str]) -> Path:
     """Create a git repository whose remotes have the given URLs."""
