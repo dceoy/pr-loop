@@ -24,11 +24,11 @@ jobs:
       contents: read
       security-events: write
       actions: read
-    uses: dceoy/gha-for-devops/.github/workflows/github-actions-lint-and-scan.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    uses: dceoy/gha-for-devops/.github/workflows/github-actions-lint-and-scan.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
   markdown-lint:
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/markdown-lint.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    uses: dceoy/gha-for-devops/.github/workflows/markdown-lint.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
   docs-consistency-lint:
     permissions:
       contents: read
@@ -133,14 +133,14 @@ jobs:
   python-lint-and-scan:
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
     with:
       package-path: .
       runs-on: ubuntu-latest
   python-test:
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
     with:
       package-path: .
       runs-on: ubuntu-latest
@@ -162,6 +162,6 @@ jobs:
       actions: read
       checks: read
       statuses: read
-    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@2aa5954c98a14b2db3a0bfd9e93807d4b7fdd4dd  # v2.3.7
+    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
     with:
       unconditional: true
