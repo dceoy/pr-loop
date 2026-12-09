@@ -39,6 +39,7 @@ from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fingerprint import home_fingerprint
 from result import (
     IDENTITY_FIELDS,
     REPORT_INSTRUCTIONS,
@@ -3062,15 +3063,20 @@ def plan_trials(scenarios: list[JsonObject], args: argparse.Namespace) -> list[t
     ]
 
 
-def trial_summary(runs: list[tuple[JsonObject, Trial | None]], reports: list[JsonObject], k: int) -> JsonObject:
+def trial_summary(
+    runs: list[tuple[JsonObject, Trial | None]], reports: list[JsonObject], k: int, skills: JsonObject | None = None
+) -> JsonObject:
     """Summarize repeated trials: each scenario's outcomes per arm, its spread, and pass^k.
 
     pass^k is the share of scenarios whose ``k`` trials all passed (per scenario, 1 or 0), so a flaky scenario counts
     as failing; ``pass_rate`` is the share of passing trials. In paired mode, ``delta`` is the variant's passing trials
-    minus the baseline's for each scenario.
+    minus the baseline's for each scenario. ``skills`` is the fingerprint of each arm's skill tree
+    (``fingerprint.home_fingerprint``; None without one, or when it changed during the run), which binds the evidence
+    to the trees that produced it.
 
     Returns:
-        ``k``, ``arms``, the per-scenario ``scenarios`` table, and the overall ``pass^k`` and ``pass_rate`` per arm.
+        ``k``, ``arms``, ``skills``, the per-scenario ``scenarios`` table, and the overall ``pass^k`` and
+        ``pass_rate`` per arm.
     """
     outcomes: dict[str, dict[str, list[str]]] = {}
     for (scenario, trial), report in zip(runs, reports, strict=True):
@@ -3096,6 +3102,7 @@ def trial_summary(runs: list[tuple[JsonObject, Trial | None]], reports: list[Jso
     return {
         "k": k,
         "arms": arms,
+        "skills": skills or {},
         "scenarios": table,
         "pass^k": {arm: round(sum(e[arm]["pass^k"] for e in table.values()) / count, 4) for arm in arms},
         "pass_rate": {arm: round(sum(e[arm]["pass_rate"] for e in table.values()) / count, 4) for arm in arms},
@@ -3374,11 +3381,18 @@ def _run_scenarios(
         runs = plan_trials(scenarios, args)
         labels = [trial.label if trial else scenario["id"] for scenario, trial in runs]
         out.record(labels)
+        homes = {trial.arm: trial.agent_home for _, trial in runs if trial}
+        before = {arm: home_fingerprint(home) for arm, home in homes.items()}
         reports = [run_scenario(s, args, tokens, run_id, withheld, out, trial) for s, trial in runs]
+        # A skill tree edited during the run produced trials of more than one tree, so none of them is recorded.
+        skills: JsonObject = {
+            arm: fingerprint if home_fingerprint(homes[arm]) == fingerprint else None
+            for arm, fingerprint in before.items()
+        }
         summary = {label: _summary_entry(r) for label, r in zip(labels, reports, strict=True)}
         known = collect_secrets(tokens, withheld, args.agent_env)
         write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept))
-        trials = trial_summary(runs, reports, args.trials) if any(trial for _, trial in runs) else None
+        trials = trial_summary(runs, reports, args.trials, skills) if any(trial for _, trial in runs) else None
         if trials:  # only harness-owned values: scenario IDs, arms, outcomes, and counts
             write_output(out.fd, TRIALS, json.dumps(trials, indent=2) + "\n")
     for label, report in zip(labels, reports, strict=True):

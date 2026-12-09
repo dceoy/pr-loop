@@ -13,6 +13,9 @@ python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
 python3 .agents/skills/local-qa/scripts/check-consistency.py
 python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
 
+# Byte budgets of the skill prose (regenerate eval/skill-bytes.json with `python3 eval/harness/budget.py write`)
+python3 eval/harness/budget.py check
+
 # E2E scenario definitions and offline harness self-test
 python3 eval/harness/e2e.py validate
 uv run --group dev pytest
