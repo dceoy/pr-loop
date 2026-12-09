@@ -76,8 +76,11 @@ GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth
 RUN_MARKER_RE = re.compile(r"<!-- pr-review-skill-run: ([0-9a-f]{40})-")
 BASE_MARKER_RE = re.compile(r"<!-- pr-review-skill-base: ([0-9a-f]{40}) -->")
 # Every finding that pr-review publishes states its evidence level (skills/pr-review/references/github-posting.md), so
-# each such line in a review body or a comment counts as one finding filed.
-FINDING_RE = re.compile(r"\bEvidence:\s*(?:cited|traced|executed)\b", re.IGNORECASE)
+# each such line in a review body or a comment counts as one finding filed. Markdown emphasis or inline code around
+# the label or the level (``**Evidence:** traced``, ``_Evidence_: `cited` ``) renders the same label, so it counts too.
+FINDING_RE = re.compile(
+    r"(?<![A-Za-z0-9])Evidence[*_`]*\s*:[*_`\s]*(?:cited|traced|executed)(?![A-Za-z0-9])", re.IGNORECASE
+)
 HARNESS_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 OWNER_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/(?![A-Za-z0-9_.-]*\.git$)[A-Za-z0-9_.-]+")

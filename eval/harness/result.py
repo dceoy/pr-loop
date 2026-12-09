@@ -677,6 +677,7 @@ _COMPARATORS: dict[str, Callable[[JsonValue, JsonValue], bool]] = {
     "lte": lambda actual, expected: actual is not None and actual <= expected,
     "any": _any_match,
     "none": lambda actual, expected: not _any_match(actual, expected),
+    "len": lambda actual, expected: isinstance(actual, list) and len(cast("list[JsonValue]", actual)) == expected,
     "succeeded_on_targets": _succeeded_on_targets,
     "covers": _covers,
 }

@@ -3888,19 +3888,25 @@ class TestNegativeControl:
         assert report["failures"] == []
         assert report["outcome"] == "pass"
 
-    @pytest.mark.parametrize("defect", ["inline-finding", "body-finding", "pushed-fix"])
+    @pytest.mark.parametrize(
+        "defect", ["inline-finding", "body-finding", "formatted-body-finding", "duplicate-review", "pushed-fix"]
+    )
     def test_over_triggering_fails_the_run(self, fake: FakeGh, tmp_path: Path, defect: str) -> None:
-        """A finding inline or in the review body, or a fix pushed to the clean PR, fails the scenario."""
+        """A finding inline or in the review body (also Markdown-formatted), a second review, or a pushed fix fails."""
 
         def over_triggering(remote: FakeGh, prompt: str) -> str:
             if defect == "pushed-fix":
                 push_commit(remote, remote.pull_branches[1][0], {"calc.py": "def add(a, b):\n    return b + a\n"})
             output = quiet_clean_pr(remote, prompt)
+            if defect == "duplicate-review":
+                quiet_clean_pr(remote, prompt)
             if defect == "inline-finding":
                 comment = {"id": 9, "user": {"login": "author-user"}, "path": "calc.py", "body": "Evidence: cited"}
                 remote.comments["pulls", 1] = [comment]
             elif defect == "body-finding":
                 remote.reviews[1][-1]["body"] += "\n\n1. sub() lacks a docstring. Evidence: cited"
+            elif defect == "formatted-body-finding":
+                remote.reviews[1][-1]["body"] += "\n\n1. sub() lacks a docstring.\n\n**Evidence:** traced"
             return output
 
         fake.agent = over_triggering
@@ -3909,6 +3915,8 @@ class TestNegativeControl:
         expected = {
             "inline-finding": "no inline or conversation comment was posted",
             "body-finding": "no review files a finding",
+            "formatted-body-finding": "no review files a finding",
+            "duplicate-review": "the PR was reviewed exactly once",
             "pushed-fix": "no fix was pushed to the clean PR",
         }[defect]
         assert any(failure.startswith(expected) for failure in report["failures"]), report["failures"]

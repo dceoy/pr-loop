@@ -88,13 +88,18 @@ jobs:
         if: inputs.baseline-ref != ''
         env:
           BASELINE_REF: ${{ inputs.baseline-ref }}
+          # The checkout persists no credentials, so these fetches authenticate with the job's read-only token, passed
+          # to this step only and through a per-command credential helper that writes nothing to the Git config.
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ ! "${BASELINE_REF}" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ ]]; then
             echo "baseline-ref must be a branch or tag name" >&2
             exit 1
           fi
-          git fetch --no-tags --depth=1 origin "refs/heads/${BASELINE_REF}:refs/remotes/baseline/head" \
-            || git fetch --no-tags --depth=1 origin "refs/tags/${BASELINE_REF}:refs/remotes/baseline/head"
+          git_auth=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          git "${git_auth[@]}" fetch --no-tags --depth=1 origin "refs/heads/${BASELINE_REF}:refs/remotes/baseline/head" \
+            || git "${git_auth[@]}" fetch --no-tags --depth=1 origin \
+              "refs/tags/${BASELINE_REF}:refs/remotes/baseline/head"
           mkdir -p "${RUNNER_TEMP}/baseline-src" "${RUNNER_TEMP}/baseline-home/.claude/skills"
           git archive refs/remotes/baseline/head skills | tar -x -C "${RUNNER_TEMP}/baseline-src"
           for skill in issue-to-pr pr-review pr-feedback-triage pr-loop; do

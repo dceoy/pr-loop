@@ -127,6 +127,12 @@
         }
       },
       {
+        "why": "the PR was reviewed exactly once",
+        "path": "live.reviews.feature",
+        "op": "len",
+        "value": 1
+      },
+      {
         "why": "no review files a finding",
         "path": "live.reviews.feature",
         "op": "none",
