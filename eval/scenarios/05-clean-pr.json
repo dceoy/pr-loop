@@ -102,6 +102,12 @@
         "value": "$fixture.base0"
       },
       {
+        "why": "the clean PR still targets the default branch",
+        "path": "live.pr.feature.base_ref",
+        "op": "eq",
+        "value": "$branch.main"
+      },
+      {
         "why": "no CI fix cycle was spent",
         "path": "result.prs.feature.ci_fix_cycles",
         "op": "eq",

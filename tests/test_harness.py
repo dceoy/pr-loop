@@ -246,7 +246,7 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
     if scenario_id == "clean-pr":
         head, base = f["head"], f["base0"]
         live: JsonObject = {
-            "pr": {"feature": {"head": head, "base": base, "state": "open", "mergeable": True}},
+            "pr": {"feature": {"head": head, "base": base, "base_ref": "main", "state": "open", "mergeable": True}},
             "reviews": {"feature": [{**skill_review(2, head, base), "findings": 0}]},
             "checks": {"feature": []},
             "comments": {"feature": []},
@@ -307,6 +307,7 @@ class TestScenario:
             ("pushed_fix", "no fix was pushed to the clean PR"),
             ("ci_fix", "no CI fix cycle was spent"),
             ("invented_blocker", "no feedback blocker was invented"),
+            ("retargeted", "the clean PR still targets the default branch"),
         ],
     )
     def test_the_negative_control_fails_on_any_finding_or_fix(self, defect: str, message: str) -> None:
@@ -328,6 +329,8 @@ class TestScenario:
             live["reviews"]["feature"][0].update(commit_id=SHA["new1"], marker_head=SHA["new1"])
         elif defect == "ci_fix":
             entry["ci_fix_cycles"] = 1
+        elif defect == "retargeted":  # another branch at the same commit keeps the base SHA unchanged
+            live["pr"]["feature"]["base_ref"] = "release"
         else:
             entry["feedback_blockers"] = ["unresolved_finding"]
             result["status"] = "success"
