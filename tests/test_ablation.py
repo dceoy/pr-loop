@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import ablation
@@ -96,6 +99,47 @@ class TestPlan:
         ]
         assert ablation.plan_problems(plan(file="skills/absent.md"), root)[0].startswith("file must be")
 
+    @pytest.mark.parametrize(
+        "file",
+        [
+            "skills/../skills/demo/SKILL.md",
+            "skills/demo/../demo/SKILL.md",
+            "skills/./demo/SKILL.md",
+            "skills//demo/SKILL.md",
+            "/skills/demo/SKILL.md",
+            "skills\\demo\\SKILL.md",
+            "skills/demo",
+            "skills/other/notes.txt",
+            None,
+        ],
+    )
+    def test_a_file_that_is_not_a_normalized_markdown_path_is_refused(self, root: Path, file: object) -> None:
+        """Parent, current, and empty components, absolute paths, and non-Markdown files never pass ``check``."""
+        (root / "skills" / "other" / "notes.txt").write_text("notes\n", encoding="utf-8")
+        assert ablation.plan_problems(plan(file=file), root) == [
+            f"file must be a skill prose file under skills/, got {file!r}"
+        ]
+
+    def test_a_file_linked_outside_the_skills_tree_is_refused(self, root: Path) -> None:
+        """A link below ``skills/`` that resolves outside it is neither checked nor prepared."""
+        outside = root / "outside.md"
+        outside.write_text(TEXT, encoding="utf-8")
+        (root / "skills" / "demo" / "LINK.md").symlink_to(outside)
+        linked = plan(file="skills/demo/LINK.md")
+        assert ablation.plan_problems(linked, root)[0].startswith("file must be")
+        with pytest.raises(ValueError, match="file must be"):
+            ablation.prepare(linked, root / "homes", root / "skills")
+        assert not (root / "homes").exists()
+
+    def test_prepare_refuses_a_path_that_escapes_the_skills_tree(self, root: Path) -> None:
+        """A plan that names a parent component writes nothing outside the variant home."""
+        victim = root / "victim.md"
+        victim.write_text(TEXT, encoding="utf-8")
+        escaping = plan(file="skills/../victim.md", clauses=[{"id": "a", "text": "Intro sentence one."}])
+        with pytest.raises(ValueError, match="file must be"):
+            ablation.prepare(escaping, root / "homes", root / "skills")
+        assert victim.read_text(encoding="utf-8") == TEXT
+
     def test_every_plan_problem_is_reported(self, root: Path) -> None:
         """Too few trials, unknown scenarios, bad or repeated IDs, ambiguous or missing text, overlap, and gaps."""
         clauses = [
@@ -178,8 +222,20 @@ class TestPrepareAndDecide:
         assert (variant / "demo" / "SKILL.md").read_text(encoding="utf-8").endswith("- Neutral item.\n")
         assert (variant / "other" / "SKILL.md").read_text(encoding="utf-8") == "other\n"
 
+    def test_prepare_refuses_a_destination_outside_the_variant_home(
+        self, root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A copied link that leads out of a home's skills tree stops the pass before the ablated text is written."""
+        real = root / "skills" / "real-demo"
+        (root / "skills" / "demo").rename(real)
+        (root / "skills" / "demo").symlink_to(real, target_is_directory=True)
+        monkeypatch.setattr(ablation, "shutil", SimpleNamespace(copytree=partial(shutil.copytree, symlinks=True)))
+        with pytest.raises(ValueError, match="would be written outside"):
+            ablation.prepare(plan(), tmp_path / "homes", root / "skills")
+        assert (real / "SKILL.md").read_text(encoding="utf-8") == TEXT
+
     def test_decide_applies_the_rule_to_each_clause(self, tmp_path: Path) -> None:
-        """Harm keeps a clause; pruning needs two or more trials, every scenario, and a stable baseline."""
+        """Harm keeps a clause; pruning needs the registered trials, every scenario, and a stable baseline."""
         results = tmp_path / "results"
         both = ["pass", "pass"]
         write_trials(results, "intro-one", 2, {"failed-ci": (both, ["pass", "fail"]), "clean-pr": (both, both)})
@@ -194,8 +250,8 @@ class TestPrepareAndDecide:
         assert decisions == {
             "intro-one": ("keep", "removal lowered passing trials in failed-ci"),
             "intro-two": ("prune", "no scenario changed without the clause"),
-            "first-item": ("undecided", "only 1 trial(s) per arm; no clause is pruned on fewer than 2"),
-            "first-second": ("undecided", "no paired results for clean-pr"),
+            "first-item": ("undecided", "1 trial(s) per arm ran, not the 2 registered"),
+            "first-second": ("undecided", "no results for clean-pr"),
             "second-item": (
                 "undecided",
                 "the baseline did not pass every trial of failed-ci, so harm could not show there",
@@ -206,6 +262,50 @@ class TestPrepareAndDecide:
             "variant": ["pass", "fail"],
         }
         assert {key: record[key] for key in ("file", "trials")} == {"file": PLAN["file"], "trials": 2}
+
+    def test_evidence_must_match_the_registered_trials_and_scenarios(self, tmp_path: Path) -> None:
+        """Fewer trials than registered never prune, and an unregistered scenario never keeps."""
+        results = tmp_path / "results"
+        two, three = ["pass"] * 2, ["pass"] * 3
+        write_trials(results, "intro-one", 2, {"failed-ci": (two, two), "clean-pr": (two, two)})
+        write_trials(
+            results,
+            "intro-two",
+            3,
+            {"failed-ci": (three, three), "clean-pr": (three, three), "stale-head": (three, ["fail"] * 3)},
+        )
+        write_trials(results, "first-item", 3, {"failed-ci": (three, three), "clean-pr": (three, ["pass"] * 2)})
+        (results / "first-second").mkdir()
+        (results / "first-second" / "trials.json").write_text(
+            json.dumps({"k": 3, "scenarios": {"failed-ci": {"baseline": arm(three)}, "clean-pr": {}}}),
+            encoding="utf-8",
+        )
+        record = ablation.decide(plan(trials=3), results)
+        decisions = {name: (entry["decision"], entry["reason"]) for name, entry in record["clauses"].items()}
+        assert decisions == {
+            "intro-one": ("undecided", "2 trial(s) per arm ran, not the 3 registered"),
+            "intro-two": ("undecided", "results for unregistered scenario(s) stale-head"),
+            "first-item": ("undecided", "an arm of clean-pr does not hold the 3 registered trials"),
+            "first-second": ("undecided", "no paired results for clean-pr, failed-ci"),
+            "second-item": ("pending", "no trials.json yet"),
+        }
+        assert record["trials"] == 3
+
+    def test_a_harness_error_is_inconclusive(self, tmp_path: Path) -> None:
+        """A trial that errored in either arm leaves the clause undecided instead of kept or pruned."""
+        results = tmp_path / "results"
+        three = ["pass"] * 3
+        write_trials(
+            results, "intro-one", 3, {"failed-ci": (three, ["pass", "pass", "error"]), "clean-pr": (three, three)}
+        )
+        write_trials(
+            results, "intro-two", 3, {"failed-ci": (["pass", "error", "pass"], three), "clean-pr": (three, three)}
+        )
+        record = ablation.decide(plan(trials=3), results)
+        reason = "a trial of failed-ci did not complete (error); rerun it before deciding"
+        assert record["clauses"]["intro-one"]["decision"] == "undecided"
+        assert record["clauses"]["intro-one"]["reason"] == reason
+        assert record["clauses"]["intro-two"]["reason"] == reason
 
     def test_a_clause_without_results_is_pending(self, tmp_path: Path) -> None:
         """Nothing is decided before its trials ran."""
