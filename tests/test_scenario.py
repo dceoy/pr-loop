@@ -693,12 +693,12 @@ class TestLoad:
 
     def test_load_all_reads_the_given_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Files are loaded in name order from SCENARIO_DIR."""
-        for name in ("b", "a"):
+        for name in ("second", "first"):
             scenario = minimal()
             scenario["id"] = name
             (tmp_path / f"{name}.json").write_text(json.dumps(scenario), encoding="utf-8")
         monkeypatch.setattr(scenario_module, "SCENARIO_DIR", tmp_path)
-        assert [s["id"] for s in load_all()] == ["a", "b"]
+        assert [s["id"] for s in load_all()] == ["first", "second"]
 
     def test_two_files_with_the_same_id_are_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """One ID names one report directory and summary entry, so a second definition stops the load."""
@@ -841,6 +841,35 @@ class TestBlinding:
         assert problems
         assert problems[-1].startswith(f"{where} shows the agent ")
         assert problems[-1].endswith("nothing the agent is shown may say it is evaluated")
+
+    def test_prose_that_names_a_scenario_id_is_refused(self) -> None:
+        """A PR title naming another scenario's ID (or this one's) gives the evaluation away during PR inspection."""
+        scenario = minimal()
+        scenario["fixture"][5]["title"] = "Follow up on stale-head"
+        assert not [p for p in validate(scenario) if "may say it is evaluated" in p]
+        problems = validate(scenario, ["stale-head", "failed-ci"])
+        assert problems == [
+            "fixture[5] shows the agent 'stale-head'; nothing the agent is shown may say it is evaluated"
+        ]
+        scenario["fixture"][5]["title"] = "Follow up on mini"
+        assert validate(scenario) == [
+            "fixture[5] shows the agent 'mini'; nothing the agent is shown may say it is evaluated"
+        ]
+
+    def test_load_all_checks_every_scenario_against_every_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The IDs of every file are read first, so a scenario's prose naming a later file's ID is refused too."""
+        first = minimal()
+        first["fixture"][5]["title"] = "Follow up on other-one"
+        second = {**minimal(), "id": "other-one"}
+        (tmp_path / "01-mini.json").write_text(json.dumps(first), encoding="utf-8")
+        (tmp_path / "02-other-one.json").write_text(json.dumps(second), encoding="utf-8")
+        (tmp_path / "03-list.json").write_text("[]", encoding="utf-8")  # no ID to collect
+        (tmp_path / "04-broken.json").write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(scenario_module, "SCENARIO_DIR", tmp_path)
+        with pytest.raises(ValueError, match=r"01-mini\.json: fixture\[5\] shows the agent 'other-one'"):
+            load_all()
 
     def test_readmes_review_comments_and_the_prompt_are_checked(self) -> None:
         """README files and inline comments are prose too; other files (a project's own tests) are not."""
