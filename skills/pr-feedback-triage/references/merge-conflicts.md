@@ -1,7 +1,5 @@
 # Merge conflicts
 
-Read at procedure step 1 when the snapshot reports the PR as conflicting or a composing caller passes a propagation-failure trigger, before resolving it in step 2, and when verifying mergeability in step 4.
-
 Capture GitHub's `mergeable` and `mergeStateStatus` with every live snapshot. `CONFLICTING` (or `DIRTY`) is a merge-conflict remediation target, distinct from feedback and CI failures; it needs no review comment or failed check to be actionable. Track the target, attempts, and outcome across subsequent heads and composed invocations, like CI remediation targets.
 
 ## Bounded mergeability check
@@ -20,8 +18,8 @@ A composing caller may pass a propagation-failure trigger for a stacked PR whose
 ## Resolution procedure
 
 1. Revalidate the snapshot head and base SHAs. Check the remaining conflict-resolution budget first. If it is exhausted, do not start and do not check write access: any outstanding target that still requires a merge (a conflicting PR, or an unsatisfied propagation-failure trigger whose parent SHA is not an ancestor of the live head, even if GitHub reports `MERGEABLE`) is `MERGE_CONFLICT: abandoned` with `STATUS: stopped`, the attempt count preserved, and, for a trigger, the missing parent SHA reported only when it is not an ancestor of the live head (when it is, report the parent as incorporated and the current base/head as still `CONFLICTING`). Only when an attempt remains, confirm the authenticated writer can update the exact head repository and ref without force. If that access is unavailable, do not start: return `STATUS: stopped` with `MERGE_CONFLICT: unresolved`, report the permission reason, and do not count an attempt (no merge was started). Otherwise count one conflict-resolution attempt.
-2. In an isolated checkout/worktree of the head branch at the snapshot head, **merge** the snapshot base SHA (not a moving ref). Never rebase, force-push a published PR branch, or modify the base branch.
-3. Resolve each conflicted file with the smallest evidence-backed combination that preserves the intent of **both** sides, using the base and head diffs, linked Issue/PR intent, and tests as evidence. Regenerate generated files such as lockfiles only with the repository's declared tooling. Do not add unrelated changes.
+2. In an isolated checkout/worktree of the head branch at the snapshot head, merge the snapshot base SHA (not a moving ref). Never rebase, force-push a published PR branch, or modify the base branch.
+3. Resolve each conflicted file with the smallest evidence-backed combination that preserves the intent of both sides, using the base and head diffs, linked Issue/PR intent, and tests as evidence. Regenerate generated files such as lockfiles only with the repository's declared tooling. Do not add unrelated changes.
 4. Verify that no conflict markers or unmerged paths remain, review the merge diff against both parents, and run the repository's real QA exercising the combined change. Never weaken tests or gates to make the merge pass.
 5. Commit the merge (two parents: snapshot head and base), revalidate state, publish with the expected-SHA conditional update, and read back the remote head. The new head invalidates prior reviews and prior CI verification of the old head.
 6. Re-snapshot. Mark the target `resolved` only when the bounded mergeability check returns `MERGEABLE` for the published head and current base and any propagation-failure trigger is satisfied. If the base moved and the PR conflicts again, or a trigger's parent is still not incorporated, repeat within the budget; on exhaustion record `abandoned` as in step 1 with the reason.

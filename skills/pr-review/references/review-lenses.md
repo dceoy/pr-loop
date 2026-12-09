@@ -1,6 +1,6 @@
 # Review Lenses
 
-Choose scopes from **changed behavior and concrete risk**, not filenames or generic checklists. For unscoped reviews, cover correctness/regression risk; include tests and documentation when relevant. Explicit user scope overrides the baseline.
+Choose scopes from changed behavior and concrete risk, not filenames or generic checklists. For unscoped reviews, cover correctness/regression risk; include tests and documentation when relevant. Explicit user scope overrides the baseline.
 
 Consider a conditional lens only when the diff implicates it:
 

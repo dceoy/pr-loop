@@ -26,24 +26,18 @@ End each published top-level body (review body, triage reply, or PR description)
 
 ## Working style
 
-- Before planning, read what the task depends on even when the request does not point to it: repository instructions (`AGENTS.md`, `CLAUDE.md`, contributing guides), linked Issues, Issue comments, referenced PRs, and the code and tests around the change.
-- Carry the work through to a verified PR. Do not pause to confirm a plan or ask a question you can answer from the repository; use `STATUS: blocked` only for a missing material decision.
+- Read what the task depends on even when the request does not point to it: repository instructions (`AGENTS.md`, `CLAUDE.md`, contributing guides), linked Issues and their comments, referenced PRs, and the code and tests around the change.
+- Carry the work through to verified PRs without pausing to confirm a plan or to ask what the repository answers; use `STATUS: blocked` only for a missing material decision.
 - Implement what the Issues require. Add tests, docs, or refactors only when the Issue or repository conventions call for them; mention other ideas in the final report.
-- Before committing, run a real check that exercises the change: the project's tests, type-checker, or build, or the changed command itself. A syntax-only check or a command that failed to start does not count. If only declared dependencies are missing, install them with the project's own package manager and lockfile, never with `sudo` or the system package manager. If no real check can run, name the check you skipped and why in the result.
-- Give a one-line status before the first tool call and when the plan or PR mode is decided; keep later notes short and in the same message as the next tool call.
+- Before committing, run a real check that exercises the change: the project's tests, type-checker, or build, or the changed command itself. A syntax-only check or a command that failed to start does not count. If only declared dependencies are missing, install them with the project's own package manager and lockfile, never with `sudo` or the system package manager. If no real check can run, name the skipped check and why in the result.
 
 ## Invariants
 
-- Freeze the requested Issue set, repository instructions, target base branch, and exact base SHA before planning.
+- Freeze the requested Issue set (which must belong to one repository), repository instructions, target base branch, and exact base SHA before planning, and plan against that snapshot. Re-fetch the Issues before each commit; if one changed materially, discard stale unpublished work and replan.
 - Respect an explicit multi-PR request. Otherwise split only at independently reviewable responsibility boundaries, never solely by size. Dependency edges must be acyclic, and each stack must be linear.
-- Plan and implement against that frozen snapshot. If an Issue changes materially before commit, discard stale work, refresh the snapshot, and plan again.
-- Isolate implementation from unrelated work. Bind each root PR to the frozen target base SHA and each dependent PR to its verified parent commit.
-  Choose the edit mechanism supported by the client (such as a worktree,
-  checkout, or commit-based API). Keep at most one active writer and changes
-  within the accepted plan.
-- Before commit, verify the implementation/base binding, final diff, Issue requirements, and required QA.
-- Publish only fresh branches, atomically creating each remote ref only if absent; never reuse or overwrite an unexpected ref. Verify every ref points to its intended commit.
-- Open and verify every PR's repository, base ref/SHA, head ref/SHA, and parent relationship. Preserve the exact PR set on partial failure; never claim an incomplete stack is complete.
+- Implement in dependency order with at most one active writer, isolated from unrelated work by whatever edit mechanism the client supports (worktree, checkout, or commit-based API). Bind each root PR to the frozen target base SHA and each dependent PR to its verified parent commit, and keep each parent-relative diff to its planned work.
+- Publish only fresh branches, atomically creating each remote ref only if absent; never reuse or overwrite an unexpected ref.
+- Preserve the exact PR set on partial failure; never claim an incomplete stack is complete.
 
 ## Planning
 
@@ -56,35 +50,11 @@ STATUS: blocked
 QUESTION: <smallest missing material decision>
 ```
 
-## Procedure
+For native stacks, link the verified chain using supported GitHub stack tooling and verify its membership; otherwise report a branch-based PR chain without claiming native stack metadata.
 
-1. Resolve all requested Issues and confirm they belong to one repository.
-2. Freeze the Issue/base snapshot; select the PR mode and produce a decision-complete plan with explicit dependency edges.
-3. In dependency order, prepare an isolated implementation at the frozen target base (roots) or verified parent head (stack layers).
-4. Implement each layer and run scoped QA; validate that its parent-relative diff contains only its planned work.
-5. Re-fetch all Issues before each commit; if requirements changed materially, discard stale unpublished work and replan. Validate the diff and QA, then commit.
-6. Create each fresh remote branch with create-if-absent semantics and verify the commit; publish the PR with the planned base and verify its live base/head state.
-7. For native stacks, link the verified chain using supported GitHub stack tooling and verify its membership. Otherwise explicitly report a branch-based PR chain without claiming native stack metadata.
-8. Re-fetch the complete PR set and dependencies; finish only when all planned PRs and edges are verified. On partial publication, return `stopped` with the verified created PRs and exact recovery state.
+## Completion
 
-## Flow
-
-```mermaid
-flowchart TD
-  A[Freeze Issues and base] --> B{Safe reviewable plan?}
-  B -->|no| X[Stopped]
-  B -->|yes| C[Select single, independent, stacked or mixed]
-  C --> D[Implement next PR at verified parent]
-  D --> E{Scoped QA, diff and Issue snapshot valid?}
-  E -->|no| X
-  E -->|yes| F[Create-only branch and verify PR base/head]
-  F --> G{More planned PRs?}
-  G -->|yes| D
-  G -->|no| H[Verify complete PR set and stack relationships]
-  H --> I{All verified?}
-  I -->|no| X
-  I -->|yes| J[Complete]
-```
+Finish when every planned PR is open with its verified repository, base ref/SHA, head ref/SHA, parent relationship, and passing QA, and the complete PR set and its edges have been re-fetched and verified once. On partial publication, return `stopped` with the verified created PRs and exact recovery state.
 
 ## PR description
 

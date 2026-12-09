@@ -1,6 +1,6 @@
 # Finding Validation
 
-Discovery yields hypotheses; **try to disprove each one** before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for relevant counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths.
+Discovery yields hypotheses; try to disprove each one before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for relevant counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths.
 
 Never publish solely because a pattern looks suspicious, violates generic best practice, or has high tool/model confidence.
 
