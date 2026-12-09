@@ -6,7 +6,7 @@ Consider a conditional lens only when the diff implicates it:
 
 - **Security:** authn/authz, secrets, untrusted input, serialization, file/process/network access, CI or deployment credentials.
 - **Reliability/I/O:** errors, retries, fallback, cleanup, partial operations, external services, asynchronous failures.
-- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility.
+- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility. Before treating a format as legacy, verify it actually shipped (reached the default branch or a release); state created only by this PR's unmerged commits is not legacy and must not be demanded to survive crash-consistent migration between unmerged commits (see [finding validation](finding-validation.md)'s materiality floor).
 - **Concurrency/lifecycle:** shared state, queues, caches, locking, timers/listeners, cancellation, idempotency, leaks, ordering.
 - **API/compatibility:** public interfaces, CLI/config/environment, files/protocols, workflow inputs/outputs, consumed schemas.
 - **Performance:** unbounded work, database/network calls, batching, allocation, caching, pagination, startup, long-lived resources.
