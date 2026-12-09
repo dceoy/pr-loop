@@ -449,6 +449,33 @@ class TestTrialsBoundToTrees:
             assert home_fingerprint(into / "baseline") == expected[clause["id"]]["baseline"]
         assert len({entry["variant"] for entry in expected.values()}) == len(PLAN["clauses"])
 
+    def test_the_fingerprints_match_prepared_homes_of_a_tree_with_links(self, tmp_path: Path, root: Path) -> None:
+        """Links that ``prepare`` copies as what they lead to are fingerprinted the same way, so fresh trials match."""
+        skills = root / "skills"
+        (skills / "demo" / "LINK.md").symlink_to("../other/SKILL.md")
+        (skills / "linked-other").symlink_to("other", target_is_directory=True)
+        into = tmp_path / "homes"
+        ablation.prepare(plan(), into, skills)
+        assert not (into / "baseline" / ".claude" / "skills" / "demo" / "LINK.md").is_symlink()
+        expected = ablation.fingerprints(plan(), skills)
+        for clause in PLAN["clauses"]:
+            assert home_fingerprint(into / clause["id"]) == expected[clause["id"]]["variant"]
+            assert home_fingerprint(into / "baseline") == expected[clause["id"]]["baseline"]
+        results = tmp_path / "results"
+        both = ["pass", "pass"]
+        for clause in PLAN["clauses"]:
+            trials = {"failed-ci": (both, both), "clean-pr": (both, both)}
+            write_trials(results, clause["id"], 2, trials, None)
+            recorded = json.loads((results / clause["id"] / "trials.json").read_text(encoding="utf-8"))
+            recorded["skills"] = {
+                "baseline": home_fingerprint(into / "baseline"),
+                "variant": home_fingerprint(into / clause["id"]),
+            }
+            (results / clause["id"] / "trials.json").write_text(json.dumps(recorded), encoding="utf-8")
+        record = ablation.decide(plan(), results, skills)
+        for clause in PLAN["clauses"]:
+            assert "skill tree" not in record["clauses"][clause["id"]].get("reason", "")
+
 
 class TestFingerprint:
     """A tree's fingerprint covers every file and link by path and content."""

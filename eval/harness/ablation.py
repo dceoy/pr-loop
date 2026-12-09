@@ -217,18 +217,23 @@ def prepare(plan: JsonObject, into: Path, skills: Path | None = None) -> list[st
 def fingerprints(plan: JsonObject, skills: Path | None = None) -> dict[str, JsonObject]:
     """Return the skill-tree fingerprints that ``prepare`` gives each clause's baseline and variant homes now.
 
+    ``prepare`` copies the skills without keeping links (a link becomes a copy of what it leads to), so links in the
+    source tree are followed here too, and the fingerprints equal those ``e2e.py`` records of the prepared homes.
+
     Returns:
         Per clause ID, the ``baseline`` and ``variant`` fingerprints (``fingerprint.tree_fingerprint``).
     """
     skills = skills or SKILLS
     target = cast("PurePosixPath", skill_target(plan["file"]))
     text = (skills / target).read_text(encoding="utf-8")
-    baseline = tree_fingerprint(skills)
+    baseline = tree_fingerprint(skills, follow_links=True)
     return {
         clause["id"]: {
             "baseline": baseline,
             "variant": tree_fingerprint(
-                skills, {target.as_posix(): ablate(text, clause["text"], clause.get("replacement", ""))}
+                skills,
+                {target.as_posix(): ablate(text, clause["text"], clause.get("replacement", ""))},
+                follow_links=True,
             ),
         }
         for clause in cast("list[JsonObject]", plan["clauses"])

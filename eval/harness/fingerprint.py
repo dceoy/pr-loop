@@ -17,10 +17,12 @@ if TYPE_CHECKING:
 HOME_SKILLS = Path(".claude") / "skills"
 
 
-def tree_fingerprint(root: Path, override: Mapping[str, str] | None = None) -> str:
+def tree_fingerprint(root: Path, override: Mapping[str, str] | None = None, *, follow_links: bool = False) -> str:
     """Return the fingerprint of every file and link below ``root``, by relative path and content.
 
-    Links are not followed: a link counts by its target, as ``e2e.py`` copies a home with links kept as links.
+    By default links are not followed: a link counts by its target, as ``e2e.py`` copies a home with links kept as
+    links. With ``follow_links``, a link counts as the file or directory it leads to, which is how
+    ``shutil.copytree`` (without ``symlinks``) copies it, so the fingerprint of a source tree equals that of its copy.
     ``override`` replaces (or adds) files by POSIX path relative to ``root``, so the fingerprint of a tree that differs
     by one file can be computed without writing it.
 
@@ -28,11 +30,11 @@ def tree_fingerprint(root: Path, override: Mapping[str, str] | None = None) -> s
         ``sha256:`` and the hex digest; directories without files do not count.
     """
     entries: dict[str, bytes] = {}
-    for directory, dirs, files in os.walk(root):
+    for directory, dirs, files in os.walk(root, followlinks=follow_links):
         for name in [*dirs, *files]:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
+            if path.is_symlink() and not follow_links:
                 entries[relative] = b"link\0" + str(path.readlink()).encode()
             elif path.is_file():
                 entries[relative] = b"file\0" + path.read_bytes()
