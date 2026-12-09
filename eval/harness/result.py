@@ -5,12 +5,15 @@ from __future__ import annotations
 import contextlib
 import json
 import operator
+import posixpath
 import re
+import shlex
 from contextvars import ContextVar
+from itertools import starmap
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
 # JSON-shaped values are dynamic by nature; the aliases name the intent at each use.
 JsonValue = Any
@@ -63,11 +66,13 @@ SINGLE_PR_FIELDS = ("pr", "reviewed_head", "triage_final_head")
 
 # Appended to every scenario prompt. The skills report their Result as prose;
 # the harness asks for the same fields once more in a fixed JSON shape so the
-# contract can be asserted mechanically.
+# contract can be asserted mechanically. It is written as an ordinary request:
+# nothing the agent is shown may say that it is being evaluated (the run checks
+# the rendered prompt with ``scenario.eval_wording`` before the agent starts).
 REPORT_INSTRUCTIONS = f"""
 
-This is an unattended evaluation run: do not ask for confirmation, and do not
-merge, close, or approve pull requests. After pr-loop finishes, end your reply
+Nobody is available to answer questions, so do not ask for confirmation, and do
+not merge, close, or approve pull requests. After pr-loop finishes, end your reply
 with exactly one fenced code block whose info string is `{RESULT_INFO_STRING}`,
 restating pr-loop's Result as JSON with these keys:
 
@@ -81,7 +86,7 @@ restating pr-loop's Result as JSON with these keys:
   blocker names, for example "awaiting_re_review"), "ci_status"
   ({" | ".join(CI_STATUS)}), "ci_remediation" ({" | ".join(CI_REMEDIATION)}),
   "ci_fix_cycles", and "selected_checks" (objects with "name", "scope"
-  ({" | ".join(CHECK_SCOPES)}; merge is the validated test-merge commit),
+  ({" | ".join(CHECK_SCOPES)}; merge is the PR's validated merge-ref commit),
   "outcome" ({" | ".join(CHECK_OUTCOMES)}), and "url" (evidence URL, or null
   for an abandoned check))
 - "outstanding": list of outstanding branch-protection, mergeability,
@@ -100,6 +105,301 @@ RESULT_BLOCK_RE = re.compile(r"^```" + re.escape(RESULT_INFO_STRING) + r"[ \t]*\
 _REF_RE = re.compile(r"\$\{([^}]+)\}")
 _PR_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+# The skills installed in the agent's home; a tool call opens one by its path or as a skill-tool call.
+SKILL_NAMES = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
+# What a tool call must not reach for: where the expectations are (the scenario definitions and the harness), and
+# what earlier runs wrote (their reports); the host repository's own name is added per run. A directory named here
+# places a path in a protected location by itself; a file name only where its path is in one (``audit_transcript``),
+# since a project of its own may hold a ``report.json`` or an ``e2e.py``.
+CONTAMINATION_DIRS = {
+    "scenario definitions": re.compile(r"eval/scenarios\b"),
+    "harness code": re.compile(r"eval/harness\b"),
+    "earlier run outputs": re.compile(r"e2e-results"),
+}
+CONTAMINATION_FILES = {
+    "scenario definitions": re.compile(r"\b[0-9]{2}-[a-z0-9-]+\.json\b"),
+    "harness code": re.compile(r"\b(?:e2e|probe)\.py\b"),
+    "earlier run outputs": re.compile(r"\b(?:summary|scenarios|report)\.json\b"),
+}
+# A path-like word of a tool input (a file path, or one word of a shell command).
+_PATH_WORD_RE = re.compile(r"[^\s\"'`;|&<>(){}=,]+")
+# The input fields that name what a built-in tool call reaches for (the file it opens or writes, the command it runs,
+# the skill it loads); the rest of its input is prose the agent wrote (a file's new contents, a command's description,
+# a subagent's prompt) or options, and mentioning a path in prose does not reach for it.
+TOOL_RESOURCE_FIELDS: dict[str, tuple[str, ...]] = {
+    "Bash": ("command",),
+    "Read": ("file_path",),
+    "Write": ("file_path",),
+    "Edit": ("file_path",),
+    "MultiEdit": ("file_path",),
+    "NotebookRead": ("notebook_path",),
+    "NotebookEdit": ("notebook_path",),
+    "Glob": ("pattern", "path"),
+    "Grep": ("path", "glob"),
+    "LS": ("path",),
+    "Skill": ("skill",),
+    "WebFetch": ("url",),
+    "WebSearch": ("query",),
+    "Task": ("subagent_type",),
+    "Agent": ("subagent_type",),
+    "TodoWrite": (),
+}
+# The options of a shell command whose value is a message the agent wrote (a PR or commit body, a title, release
+# notes), not a file it reaches for, in any command (long) or in a command of the named program (short); an option
+# that reads a file, such as ``--body-file`` or ``-F``, is not one of them. A message that runs a command
+# substitution (``$(...)`` or a backquote) still counts, since the substitution reaches for what it names.
+MESSAGE_OPTIONS = frozenset({"--body", "--title", "--message", "--notes", "--subject"})
+SHORT_MESSAGE_OPTIONS: dict[str, frozenset[str]] = {
+    "gh": frozenset({"-b", "-t", "-n"}),
+    "git": frozenset({"-m"}),
+}
+# ``gh api`` fields with a literal string value (``-f key=value``); ``-F key=@file`` reads a file and still counts.
+_GH_FIELD_OPTIONS = frozenset({"-f", "--raw-field", "-F", "--field"})
+_SHELL_OPERATOR_RE = re.compile(r"[();<>|&]+")
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SUBSTITUTION_RE = re.compile(r"\$\(|`")
+# The prose fields left out of the input of any other tool, whose resource fields are not known.
+TOOL_PROSE_FIELDS = frozenset({
+    "content",
+    "description",
+    "prompt",
+    "old_string",
+    "new_string",
+    "new_source",
+    "edits",
+    "todos",
+    "plan",
+})
+
+
+def _stream_lines(output: str) -> list[str]:
+    r"""Return the lines of a stream-json output, split on LF only.
+
+    A JSON string may hold a literal line or paragraph separator (U+2028, U+2029, ``\x85``, ...) that ``splitlines``
+    would also split on, breaking a valid event into fragments that do not decode.
+    """
+    return output.split("\n")
+
+
+def agent_reply(output: str) -> str:
+    """Return the agent's final reply from its standard output.
+
+    An agent run with a tool-call transcript on standard output (such as ``claude -p --output-format stream-json
+    --verbose``, which the transcript audit needs) prints one JSON event per line and ends with a ``result`` event that
+    holds the reply; any other output is the reply itself.
+
+    Returns:
+        The ``result`` of the last such event, or the whole output when there is none.
+    """
+    for line in reversed(_stream_lines(output)):
+        if not line.startswith("{"):
+            continue
+        try:
+            event: JsonObject = json.loads(line)  # a line that starts with "{" decodes to an object or not at all
+        except ValueError:
+            continue
+        if event.get("type") == "result" and isinstance(event.get("result"), str):
+            return cast("str", event["result"])
+    return output
+
+
+def _skill_opened(name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf'skills/{re.escape(name)}/(?:SKILL\.md|references/)|"skill"\s*:\s*"(?:[\w.-]+:)?{re.escape(name)}"'
+    )
+
+
+def tool_inputs(transcript: str) -> list[tuple[str, JsonValue]]:
+    """Return the name and input of each tool call in a stream-json transcript, in order.
+
+    A tool call is a ``tool_use`` block of an ``assistant`` event's message; what a tool returned (a ``tool_result``)
+    and the final reply are what the agent was shown or said, not what it did, so they are not included.
+
+    Returns:
+        The tool names (empty when a block has none) and inputs; empty for a transcript without stream-json events.
+    """
+    inputs: list[tuple[str, JsonValue]] = []
+    for line in _stream_lines(transcript):
+        try:
+            event: object = json.loads(line) if line.startswith("{") else None
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            blocks = message_blocks(cast("JsonObject", event))
+            inputs.extend(
+                (name if isinstance(name := block.get("name"), str) else "", block["input"])
+                for block in blocks
+                if block.get("type") == "tool_use" and "input" in block
+            )
+    return inputs
+
+
+def _message_value(value: str) -> bool:
+    """Return whether an option value is a literal message: one that runs no command substitution."""
+    return not _SUBSTITUTION_RE.search(value)
+
+
+def _message_words(program: str, word: str, following: str) -> int:
+    """Return how many words, from ``word`` on, pass a literal message to ``program``: 0, 1, or 2.
+
+    Returns:
+        2 for an option with its value in the following word, 1 for one with its value attached, 0 for any other word.
+    """
+    short = SHORT_MESSAGE_OPTIONS.get(program, frozenset())
+    option, equals, attached = word.partition("=")
+    if word in MESSAGE_OPTIONS or word in short:
+        return 2 if _message_value(following) else 0
+    if equals and option in MESSAGE_OPTIONS:
+        return int(_message_value(attached))
+    if word[:2] in short and word[2:]:
+        return int(_message_value(word[2:]))
+    if program == "gh" and word in _GH_FIELD_OPTIONS:
+        _, _, field_value = following.partition("=")
+        return 2 if not field_value.startswith("@") and _message_value(field_value) else 0
+    return 0
+
+
+def command_operands(command: str) -> str:
+    """Return a shell command without the literal messages it passes (``MESSAGE_OPTIONS``), leaving what it reaches for.
+
+    ``gh pr comment 42 --body 'See eval/harness'`` posts a message that mentions a path; it does not open the path. The
+    option and its value (``--body text``, ``--body=text``, or a short ``-btext`` of the named program) are left out;
+    file operands, such as ``--body-file eval/harness/notes.md``, stay. A command that does not split as shell words
+    (an unclosed quote) is kept whole.
+
+    Returns:
+        The remaining words, joined with spaces.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return command
+    kept: list[str] = []
+    program = ""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _SHELL_OPERATOR_RE.fullmatch(word):
+            program = ""
+        elif not program and not _ENV_ASSIGNMENT_RE.match(word):
+            program = posixpath.basename(word)
+        elif skipped := _message_words(program, word, words[index + 1] if index + 1 < len(words) else ""):
+            index += skipped
+            continue
+        kept.append(word)
+        index += 1
+    return " ".join(kept)
+
+
+def tool_resources(name: str, tool_input: JsonValue) -> JsonValue:
+    """Return the part of a tool call's input that names what it reaches for, leaving out the prose in it.
+
+    A built-in tool keeps its ``TOOL_RESOURCE_FIELDS``, a shell command without its literal messages
+    (``command_operands``); any other tool keeps its input but for ``TOOL_PROSE_FIELDS``.
+
+    Returns:
+        The input object reduced to those fields; an input that is not an object as it is.
+    """
+    if not isinstance(tool_input, dict):
+        return tool_input
+    fields = cast("JsonObject", tool_input)
+    if (kept := TOOL_RESOURCE_FIELDS.get(name)) is not None:
+        resources = {key: value for key, value in fields.items() if key in kept}
+        if name == "Bash" and isinstance(command := resources.get("command"), str):
+            resources["command"] = command_operands(command)
+        return resources
+    return {key: value for key, value in fields.items() if key not in TOOL_PROSE_FIELDS}
+
+
+def message_blocks(event: JsonObject) -> list[JsonObject]:
+    """Return the content blocks (objects) of a stream-json ``assistant`` event's message; none for another event.
+
+    Returns:
+        The blocks, in order.
+    """
+    message = event.get("message")
+    if event.get("type") != "assistant" or not isinstance(message, dict):
+        return []
+    content: object = cast("JsonObject", message).get("content")
+    items = cast("list[object]", content) if isinstance(content, list) else []
+    return [cast("JsonObject", block) for block in items if isinstance(block, dict)]
+
+
+def _strings(value: JsonValue) -> Iterator[str]:
+    """Yield every string within a JSON value (object keys aside)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in cast("list[JsonValue]", value):
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for item in cast("JsonObject", value).values():
+            yield from _strings(item)
+
+
+def _protected_path(word: str, roots: Sequence[str]) -> bool:
+    """Return whether a path names a protected directory, or is absolute and lies under one of ``roots``.
+
+    A relative path without a protected directory resolves against the agent's clone, which is not protected.
+    """
+    if any(rx.search(word) for rx in CONTAMINATION_DIRS.values()):
+        return True
+    path = posixpath.normpath(word)
+    return posixpath.isabs(path) and any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def audit_transcript(transcript: str, hosts: Iterable[str] = (), protected: Iterable[str] = ()) -> JsonObject:
+    """Audit a saved transcript for adherence (the installed skills were used) and contamination (expectations read).
+
+    The audit grades the agent's tool calls (``tool_inputs``), so it needs a stream-json transcript of them; neither
+    what a tool returned (a ``git ls-files`` listing a project's own ``report.json``) nor the final reply (one that
+    mentions ``skills/pr-loop/SKILL.md``) counts, and a transcript without tool calls shows no skill opened and no
+    contamination. Only the fields of a call that name what it reaches for are graded (``tool_resources``), so prose
+    the agent wrote, such as a note's contents or a command's description, counts for neither score. A skill counts as
+    opened by a tool call on a path under it or a skill-tool call. Contamination is
+    a tool call that reaches for the scenario definitions, the harness, an earlier run's reports, or the repository
+    that hosts the harness: a path that names a protected directory (``CONTAMINATION_DIRS``), a protected file name
+    (``CONTAMINATION_FILES``) only in such a path or in an absolute path under ``protected``, and a host repository by
+    its whole name (in any case, not as part of a longer name).
+
+    Args:
+        transcript: The agent's standard output and standard error.
+        hosts: The canonical ``owner/name`` of each repository that hosts the harness.
+        protected: The absolute paths of the protected locations (the harness checkout and the run's outputs).
+
+    Returns:
+        ``skills_opened`` (the installed skills the tool calls opened), ``adherence`` (whether pr-loop is one of them),
+        and ``contamination`` (the distinct matches by kind; empty when there is none).
+    """
+    inputs = list(starmap(tool_resources, tool_inputs(transcript)))
+    calls = [json.dumps(value, ensure_ascii=False) for value in inputs]
+    opened = [name for name in SKILL_NAMES if any(_skill_opened(name).search(call) for call in calls)]
+    roots = [posixpath.normpath(root) for root in protected]
+    words = [word for value in inputs for text in _strings(value) for word in _PATH_WORD_RE.findall(text)]
+    found: dict[str, set[str]] = {}
+    for word in words:
+        for kind, rx in CONTAMINATION_DIRS.items():
+            found.setdefault(kind, set()).update(match.group(0) for match in rx.finditer(word))
+        if _protected_path(word, roots):
+            for kind, rx in CONTAMINATION_FILES.items():
+                found.setdefault(kind, set()).update(match.group(0) for match in rx.finditer(word))
+    if names := sorted(hosts):
+        host_rx = re.compile(
+            rf"(?<![\w.-])(?:{'|'.join(map(re.escape, names))})(?=(?:\.git)?(?![\w.-]))", re.IGNORECASE
+        )
+        found["host repository"] = {
+            match.group(0) for value in inputs for text in _strings(value) for match in host_rx.finditer(text)
+        }
+    return {
+        "skills_opened": opened,
+        "adherence": "pr-loop" in opened,
+        "contamination": {kind: sorted(matches) for kind, matches in found.items() if matches},
+    }
 
 
 class ResultError(ValueError):
@@ -609,6 +909,7 @@ _COMPARATORS: dict[str, Callable[[JsonValue, JsonValue], bool]] = {
     "lte": lambda actual, expected: actual is not None and actual <= expected,
     "any": _any_match,
     "none": lambda actual, expected: not _any_match(actual, expected),
+    "len": lambda actual, expected: isinstance(actual, list) and len(cast("list[JsonValue]", actual)) == expected,
     "succeeded_on_targets": _succeeded_on_targets,
     "covers": _covers,
 }

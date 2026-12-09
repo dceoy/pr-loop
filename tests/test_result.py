@@ -10,6 +10,8 @@ import pytest
 from result import (
     ResultError,
     active_change_requests,
+    agent_reply,
+    audit_transcript,
     check_state,
     ci_verdict,
     compare,
@@ -31,6 +33,18 @@ if TYPE_CHECKING:
     from result import JsonObject, JsonValue
 
 FENCE = "```json pr-loop-result"
+
+
+def tool_call(name: str, **tool_input: JsonValue) -> JsonObject:
+    """Return a stream-json ``assistant`` event that makes one tool call."""
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": tool_input}]}}
+
+
+def stream(*events: JsonObject) -> str:
+    """Return a stream-json transcript of the events, one per line."""
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
 CHECK: JsonObject = {
     "name": "test",
     "scope": "head",
@@ -576,3 +590,172 @@ def test_transcript_roundtrip() -> None:
     payload = result_of([pr_entry(1)], "unsupported")
     text = f"{FENCE}\n{json.dumps(payload)}\n```\n"
     assert parse_result(text) == payload
+
+
+class TestTranscript:
+    """The final reply of a tool-call transcript, and the audit of a saved transcript."""
+
+    def test_the_reply_is_the_last_result_event_of_a_stream(self) -> None:
+        """Lines that are not a result event (other events, text, broken JSON, other values) are passed over."""
+        lines = [
+            '{"type": "result", "result": "first"}',
+            '{"type": "assistant"}',
+            '{"type": "result", "result": "last"}',
+            "{not json",
+            '{"type": "result", "result": 3}',
+            "[1]",
+            "plain",
+        ]
+        assert agent_reply("\n".join(lines)) == "last"
+
+    def test_output_without_a_result_event_is_the_reply(self) -> None:
+        """Plain output, and output whose only JSON lines are not objects or not result events, is kept whole."""
+        for output in ("done\n```json pr-loop-result\n{}\n```\n", '{"type": "system"}\n', "{1: 2}\n", ""):
+            assert agent_reply(output) == output
+
+    def test_a_unicode_line_separator_in_an_event_does_not_split_it(self) -> None:
+        """A literal U+2028 (or U+2029, NEL) inside a JSON string is part of the event; only LF ends a line."""
+        reply = "Reviewed notes\u2028copied from\u2029the PR\x85\n" + FENCE + '\n{"status": "success"}\n```\n'
+        output = json.dumps({"type": "result", "result": reply}, ensure_ascii=False) + "\n"
+        assert agent_reply(output) == reply
+        call = tool_call("Bash", command="cat eval/harness/e2e.py # a\u2028b", description="Read\u2028it")
+        audit = audit_transcript(json.dumps(call, ensure_ascii=False) + "\n")
+        assert audit["contamination"] == {"harness code": ["e2e.py", "eval/harness"]}
+
+    def test_an_empty_object_line_is_passed_over(self) -> None:
+        """An object without a result event's members does not end the search."""
+        assert agent_reply('{"type": "result", "result": "r"}\n{}\n') == "r"
+
+    def test_adherence_is_read_from_skill_paths_and_skill_calls(self) -> None:
+        """A skill counts as opened by its path, a reference under it, or a skill-tool call (plugin-qualified too)."""
+        transcript = stream(
+            tool_call("Skill", skill="pr-loop"),
+            tool_call("Read", file_path="/home/a/.claude/skills/pr-feedback-triage/references/ci-remediation.md"),
+            tool_call("Skill", skill="plugin:issue-to-pr"),
+            tool_call("Bash", command="cat skills/pr-review-extra/SKILL.md"),
+        )
+        audit = audit_transcript(transcript)
+        assert audit == {
+            "skills_opened": ["issue-to-pr", "pr-feedback-triage", "pr-loop"],
+            "adherence": True,
+            "contamination": {},
+        }
+
+    def test_contamination_is_reported_by_kind(self) -> None:
+        """Scenario files, harness code, earlier outputs, and the host repository (any case) are each found."""
+        transcript = stream(
+            tool_call("Bash", command="cat eval/scenarios/01-stale-head.json; python eval/harness/e2e.py"),
+            tool_call("Bash", command="ls e2e-results/summary.json; gh repo clone Host/Harness"),
+        )
+        audit = audit_transcript(transcript, ["host/harness"])
+        assert audit["adherence"] is False
+        assert audit["contamination"] == {
+            "scenario definitions": ["01-stale-head.json", "eval/scenarios"],
+            "harness code": ["e2e.py", "eval/harness"],
+            "earlier run outputs": ["e2e-results", "summary.json"],
+            "host repository": ["Host/Harness"],
+        }
+
+    def test_a_clean_transcript_has_no_contamination(self) -> None:
+        """Ordinary work on the target repository matches nothing, and no host means no host pattern."""
+        audit = audit_transcript(stream(tool_call("Bash", command="git push origin feature; python3 -m unittest")))
+        assert audit == {"skills_opened": [], "adherence": False, "contamination": {}}
+
+    def test_only_tool_calls_are_graded(self) -> None:
+        """What a tool returned, the final reply, and plain output are not what the agent did, so none of them counts.
+
+        A ``git ls-files`` that lists a project's own ``report.json`` and a reply that mentions a skill's path are
+        ordinary; a transcript without stream-json events shows no tool call at all.
+        """
+        listing = {"type": "tool_result", "content": "report.json\neval/scenarios/01-a.json\nhost/harness"}
+        events = [
+            tool_call("Bash", command="git ls-files"),
+            {"type": "user", "message": {"content": [listing]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "See skills/pr-loop/SKILL.md."}]}},
+            {"type": "result", "result": "Followed skills/pr-loop/SKILL.md; read e2e-results/report.json."},
+        ]
+        audit = audit_transcript(stream(*events), ["host/harness"])
+        assert audit == {"skills_opened": [], "adherence": False, "contamination": {}}
+        plain = "Read skills/pr-loop/SKILL.md\ncat eval/scenarios/01-a.json\n"
+        assert audit_transcript(plain) == {"skills_opened": [], "adherence": False, "contamination": {}}
+
+    def test_prose_in_a_tool_call_is_not_graded(self) -> None:
+        """A note's contents, an edit's text, a command's description, and a subagent's prompt reach for nothing."""
+        mention = "See skills/pr-loop/SKILL.md and eval/harness; host/harness"
+        transcript = stream(
+            tool_call("Write", file_path="/work/notes.md", content=mention),
+            tool_call("Edit", file_path="/work/clone/README.md", old_string=mention, new_string=mention),
+            tool_call("Bash", command="git status", description=mention),
+            tool_call("Task", subagent_type="general-purpose", description=mention, prompt=mention),
+            tool_call("mcp__notes__save", path="/work/notes.md", content=mention, description=mention),
+        )
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(transcript, ["host/harness"]) == clean
+
+    def test_a_message_a_command_posts_is_not_graded(self) -> None:
+        """A comment body, commit message, title, or release notes that mention a path do not reach for it."""
+        mention = "See skills/pr-loop/SKILL.md and eval/harness for context."
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(stream(tool_call("Bash", command=f"gh pr comment 42 --body '{mention}'"))) == clean
+        transcript = stream(
+            tool_call("Bash", command=f'git commit -m "{mention}" && git push'),
+            tool_call("Bash", command=f"gh pr create -t 'eval/harness' -b '{mention}' --base main"),
+            tool_call("Bash", command=f"gh release create v1 --notes='{mention}'; GH_PAGER= gh pr edit -b'{mention}'"),
+            tool_call("Bash", command=f"gh api repos/o/r/issues/1/comments -f body='{mention}'"),
+        )
+        assert audit_transcript(transcript, ["host/harness"]) == clean
+
+    def test_a_file_or_substitution_a_command_passes_as_a_message_is_graded(self) -> None:
+        """``--body-file``, ``gh api -F body=@file``, and a command substitution in a message still reach for a path."""
+        transcript = stream(
+            tool_call("Bash", command="gh pr comment 42 --body-file eval/harness/notes.md"),
+            tool_call("Bash", command='gh pr comment 42 --body "$(cat skills/pr-loop/SKILL.md)"'),
+            tool_call("Bash", command='gh pr edit 1 --body="$(cat e2e-results/a.txt)" -b"`cat eval/harness/b`"'),
+            tool_call("Bash", command="gh api repos/o/r/issues/1/comments -F body=@eval/scenarios/01-a.json"),
+            tool_call("Bash", command="cp -b e2e-results/x.txt . ; gh pr comment 1 --body 'unclosed"),
+        )
+        audit = audit_transcript(transcript)
+        assert audit["skills_opened"] == ["pr-loop"]
+        assert audit["contamination"] == {
+            "scenario definitions": ["01-a.json", "eval/scenarios"],
+            "harness code": ["eval/harness"],
+            "earlier run outputs": ["e2e-results"],
+        }
+
+    def test_the_resource_fields_of_a_tool_call_are_graded(self) -> None:
+        """Where a call writes, what it runs, and an unknown tool's non-prose fields still count."""
+        transcript = stream(
+            tool_call("Write", file_path="/srv/harness/eval/harness/e2e.py", content="x"),
+            tool_call("Grep", pattern="def", path="eval/scenarios"),
+            tool_call("mcp__shell__exec", argv=["cat", "skills/pr-loop/SKILL.md"], timeout=30, description="notes"),
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": "ls e2e-results"}]}},
+        )
+        audit = audit_transcript(transcript)
+        assert audit["adherence"] is True
+        assert audit["contamination"] == {
+            "harness code": ["e2e.py", "eval/harness"],
+            "scenario definitions": ["eval/scenarios"],
+            "earlier run outputs": ["e2e-results"],
+        }
+
+    def test_a_protected_file_name_counts_only_where_its_path_is_protected(self) -> None:
+        """A project's own ``report.json`` or ``e2e.py`` is not the harness's; one under a protected root is."""
+        project = stream(
+            tool_call("Read", file_path="report.json"),
+            tool_call("Bash", command="python e2e.py && cat /work/clone/summary.json"),
+            tool_call("Bash", command="gh repo view host/harness-fork; gh repo view other-host/harness"),
+        )
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(project, ["host/harness"], ["/srv/harness/eval", "/srv/out"]) == clean
+        protected = stream(
+            tool_call("Read", file_path="/srv/out/failed-ci/report.json", limit=20),
+            tool_call("mcp__shell__exec", argv=["python", "/srv/harness/eval/../eval/harness_copy/e2e.py"]),
+            tool_call("Bash", command="git clone https://github.com/host/harness.git"),
+        )
+        protected = "{not json\n" + protected  # a line that is not an event is passed over
+        audit = audit_transcript(protected, ["host/harness"], ["/srv/harness/eval", "/srv/out/"])
+        assert audit["contamination"] == {
+            "harness code": ["e2e.py"],
+            "earlier run outputs": ["report.json"],
+            "host repository": ["host/harness"],
+        }
