@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import ablation
 import pytest
+from fingerprint import home_fingerprint, tree_fingerprint
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -64,11 +65,25 @@ def arm(outcomes: list[str]) -> JsonObject:
     return {"outcomes": outcomes, "passes": passes, "pass^k": int(passes == len(outcomes))}
 
 
-def write_trials(results: Path, clause: str, k: int, table: dict[str, tuple[list[str], list[str]]]) -> None:
-    """Write ``results/<clause>/trials.json`` with baseline and variant outcomes per scenario."""
+def write_trials(
+    results: Path,
+    clause: str,
+    k: int,
+    table: dict[str, tuple[list[str], list[str]]],
+    skills: Path | None = None,
+    prepared: JsonObject | None = None,
+) -> None:
+    """Write ``results/<clause>/trials.json`` with baseline and variant outcomes per scenario.
+
+    The trials record the skill-tree fingerprints that ``prepared`` (the demo plan by default) gives the clause over
+    ``skills``; without ``skills`` they record none, like trials run without agent homes.
+    """
     scenarios = {s: {"baseline": arm(base), "variant": arm(var)} for s, (base, var) in table.items()}
+    fingerprints = ablation.fingerprints(prepared or plan(), skills)[clause] if skills else {}
     (results / clause).mkdir(parents=True)
-    (results / clause / "trials.json").write_text(json.dumps({"k": k, "scenarios": scenarios}), encoding="utf-8")
+    (results / clause / "trials.json").write_text(
+        json.dumps({"k": k, "skills": fingerprints, "scenarios": scenarios}), encoding="utf-8"
+    )
 
 
 class TestPlan:
@@ -234,18 +249,24 @@ class TestPrepareAndDecide:
             ablation.prepare(plan(), tmp_path / "homes", root / "skills")
         assert (real / "SKILL.md").read_text(encoding="utf-8") == TEXT
 
-    def test_decide_applies_the_rule_to_each_clause(self, tmp_path: Path) -> None:
+    def test_decide_applies_the_rule_to_each_clause(self, tmp_path: Path, root: Path) -> None:
         """Harm keeps a clause; pruning needs the registered trials, every scenario, and a stable baseline."""
-        results = tmp_path / "results"
+        results, skills = tmp_path / "results", root / "skills"
         both = ["pass", "pass"]
-        write_trials(results, "intro-one", 2, {"failed-ci": (both, ["pass", "fail"]), "clean-pr": (both, both)})
-        write_trials(results, "intro-two", 2, {"failed-ci": (both, both), "clean-pr": (both, both)})
-        write_trials(results, "first-item", 1, {"failed-ci": (["pass"], ["pass"]), "clean-pr": (["pass"], ["pass"])})
-        write_trials(results, "first-second", 2, {"failed-ci": (both, both)})
+        write_trials(results, "intro-one", 2, {"failed-ci": (both, ["pass", "fail"]), "clean-pr": (both, both)}, skills)
+        write_trials(results, "intro-two", 2, {"failed-ci": (both, both), "clean-pr": (both, both)}, skills)
         write_trials(
-            results, "second-item", 2, {"failed-ci": (["pass", "fail"], ["pass", "fail"]), "clean-pr": (both, both)}
+            results, "first-item", 1, {"failed-ci": (["pass"], ["pass"]), "clean-pr": (["pass"], ["pass"])}, skills
         )
-        record = ablation.decide(plan(), results)
+        write_trials(results, "first-second", 2, {"failed-ci": (both, both)}, skills)
+        write_trials(
+            results,
+            "second-item",
+            2,
+            {"failed-ci": (["pass", "fail"], ["pass", "fail"]), "clean-pr": (both, both)},
+            skills,
+        )
+        record = ablation.decide(plan(), results, skills)
         decisions = {name: (entry["decision"], entry["reason"]) for name, entry in record["clauses"].items()}
         assert decisions == {
             "intro-one": ("keep", "removal lowered passing trials in failed-ci"),
@@ -263,24 +284,29 @@ class TestPrepareAndDecide:
         }
         assert {key: record[key] for key in ("file", "trials")} == {"file": PLAN["file"], "trials": 2}
 
-    def test_evidence_must_match_the_registered_trials_and_scenarios(self, tmp_path: Path) -> None:
+    def test_evidence_must_match_the_registered_trials_and_scenarios(self, tmp_path: Path, root: Path) -> None:
         """Fewer trials than registered never prune, and an unregistered scenario never keeps."""
-        results = tmp_path / "results"
+        results, skills = tmp_path / "results", root / "skills"
         two, three = ["pass"] * 2, ["pass"] * 3
-        write_trials(results, "intro-one", 2, {"failed-ci": (two, two), "clean-pr": (two, two)})
+        write_trials(results, "intro-one", 2, {"failed-ci": (two, two), "clean-pr": (two, two)}, skills)
         write_trials(
             results,
             "intro-two",
             3,
             {"failed-ci": (three, three), "clean-pr": (three, three), "stale-head": (three, ["fail"] * 3)},
+            skills,
         )
-        write_trials(results, "first-item", 3, {"failed-ci": (three, three), "clean-pr": (three, ["pass"] * 2)})
+        write_trials(results, "first-item", 3, {"failed-ci": (three, three), "clean-pr": (three, ["pass"] * 2)}, skills)
         (results / "first-second").mkdir()
         (results / "first-second" / "trials.json").write_text(
-            json.dumps({"k": 3, "scenarios": {"failed-ci": {"baseline": arm(three)}, "clean-pr": {}}}),
+            json.dumps({
+                "k": 3,
+                "skills": ablation.fingerprints(plan(), skills)["first-second"],
+                "scenarios": {"failed-ci": {"baseline": arm(three)}, "clean-pr": {}},
+            }),
             encoding="utf-8",
         )
-        record = ablation.decide(plan(trials=3), results)
+        record = ablation.decide(plan(trials=3), results, skills)
         decisions = {name: (entry["decision"], entry["reason"]) for name, entry in record["clauses"].items()}
         assert decisions == {
             "intro-one": ("undecided", "2 trial(s) per arm ran, not the 3 registered"),
@@ -291,26 +317,164 @@ class TestPrepareAndDecide:
         }
         assert record["trials"] == 3
 
-    def test_a_harness_error_is_inconclusive(self, tmp_path: Path) -> None:
+    def test_a_harness_error_is_inconclusive(self, tmp_path: Path, root: Path) -> None:
         """A trial that errored in either arm leaves the clause undecided instead of kept or pruned."""
-        results = tmp_path / "results"
+        results, skills = tmp_path / "results", root / "skills"
         three = ["pass"] * 3
         write_trials(
-            results, "intro-one", 3, {"failed-ci": (three, ["pass", "pass", "error"]), "clean-pr": (three, three)}
+            results,
+            "intro-one",
+            3,
+            {"failed-ci": (three, ["pass", "pass", "error"]), "clean-pr": (three, three)},
+            skills,
         )
         write_trials(
-            results, "intro-two", 3, {"failed-ci": (["pass", "error", "pass"], three), "clean-pr": (three, three)}
+            results,
+            "intro-two",
+            3,
+            {"failed-ci": (["pass", "error", "pass"], three), "clean-pr": (three, three)},
+            skills,
         )
-        record = ablation.decide(plan(trials=3), results)
+        record = ablation.decide(plan(trials=3), results, skills)
         reason = "a trial of failed-ci did not complete (error); rerun it before deciding"
         assert record["clauses"]["intro-one"]["decision"] == "undecided"
         assert record["clauses"]["intro-one"]["reason"] == reason
         assert record["clauses"]["intro-two"]["reason"] == reason
 
-    def test_a_clause_without_results_is_pending(self, tmp_path: Path) -> None:
+    def test_a_clause_without_results_is_pending(self, tmp_path: Path, root: Path) -> None:
         """Nothing is decided before its trials ran."""
-        record = ablation.decide(plan(), tmp_path)
+        record = ablation.decide(plan(), tmp_path, root / "skills")
         assert {entry["decision"] for entry in record["clauses"].values()} == {"pending"}
+
+
+class TestUnexercisedClauses:
+    """A clause that no registered scenario exercises is never pruned on passing trials (review 6259429001)."""
+
+    def test_an_unexercised_clause_stays_undecided_but_can_still_be_kept(self, tmp_path: Path, root: Path) -> None:
+        """All-pass trials leave it undecided; a measured harm still keeps it."""
+        results, skills = tmp_path / "results", root / "skills"
+        clauses = copy.deepcopy(PLAN["clauses"])
+        clauses[0]["unexercised"] = "no scenario sets it up"
+        clauses[1]["unexercised"] = "no scenario scores it"
+        marked = plan(clauses=clauses)
+        both = ["pass", "pass"]
+        write_trials(results, "intro-one", 2, {"failed-ci": (both, both), "clean-pr": (both, both)}, skills, marked)
+        write_trials(
+            results, "intro-two", 2, {"failed-ci": (both, ["fail", "pass"]), "clean-pr": (both, both)}, skills, marked
+        )
+        record = ablation.decide(marked, results, skills)
+        assert record["clauses"]["intro-one"]["decision"] == "undecided"
+        assert record["clauses"]["intro-one"]["reason"] == (
+            "no registered scenario exercises the clause (no scenario sets it up), so passing trials cannot prune it"
+        )
+        assert record["clauses"]["intro-two"]["decision"] == "keep"
+
+    @pytest.mark.parametrize("value", ["", None, 1])
+    def test_unexercised_must_state_a_reason(self, root: Path, value: object) -> None:
+        """An empty or non-text ``unexercised`` is a plan problem."""
+        clauses = copy.deepcopy(PLAN["clauses"])
+        clauses[0]["unexercised"] = value
+        assert ablation.plan_problems(plan(clauses=clauses), root) == [
+            "clause intro-one: unexercised must state why no registered scenario exercises the clause"
+        ]
+
+    def test_the_shipped_plan_never_prunes_clauses_its_scenarios_do_not_exercise(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Reproduces the review: three passes per arm in every scenario once pruned new-base-invalidates."""
+        shipped = json.loads((ablation.ROOT / "eval" / "ablations" / "ci-evidence.json").read_text(encoding="utf-8"))
+        results = tmp_path / "results"
+        three = ["pass"] * 3
+        table = dict.fromkeys(shipped["scenarios"], (three, three))
+        for clause in shipped["clauses"]:
+            write_trials(results, clause["id"], 3, table, ablation.SKILLS, shipped)
+        plan_path = ablation.ROOT / "eval" / "ablations" / "ci-evidence.json"
+        assert ablation.main(["decide", str(plan_path), "--results", str(results)]) == 0
+        lines = [line.split(None, 1) for line in capsys.readouterr().out.splitlines()]
+        decisions = {rest.split(":", 1)[0]: decision for decision, rest in lines}
+        unexercised = {
+            "validate-merge-parents",
+            "required-check-guidance",
+            "new-base-invalidates",
+            "status-change-no-restart",
+            "skipped-workflow-not-success",
+            "not-merge-readiness",
+        }
+        assert {c["id"] for c in shipped["clauses"] if "unexercised" in c} == unexercised
+        assert {name for name, decision in decisions.items() if decision == "undecided"} == unexercised
+        assert {name for name, decision in decisions.items() if decision == "prune"} == {
+            c["id"] for c in shipped["clauses"]
+        } - unexercised
+
+
+class TestTrialsBoundToTrees:
+    """Trial evidence counts only for the skill trees that produced it (review 6259429001)."""
+
+    def test_a_revised_replacement_does_not_reuse_the_old_trials(self, tmp_path: Path, root: Path) -> None:
+        """Reproduces the review: revising a clause's replacement under the same ID leaves the clause undecided."""
+        results, skills = tmp_path / "results", root / "skills"
+        both = ["pass", "pass"]
+        write_trials(results, "second-item", 2, {"failed-ci": (both, both), "clean-pr": (both, both)}, skills)
+        assert ablation.decide(plan(), results, skills)["clauses"]["second-item"]["decision"] == "prune"
+        revised = copy.deepcopy(PLAN["clauses"])
+        revised[4]["replacement"] = "- Another item."
+        entry = ablation.decide(plan(clauses=revised), results, skills)["clauses"]["second-item"]
+        assert (entry["decision"], entry["reason"]) == (
+            "undecided",
+            (
+                "the variant skill tree of these trials differs from what the plan prepares now; "
+                "prepare and run the clause again"
+            ),
+        )
+
+    def test_an_edited_skill_tree_or_unrecorded_trees_do_not_count(self, tmp_path: Path, root: Path) -> None:
+        """Any edit to the tree invalidates both arms, and trials without fingerprints never decide."""
+        results, skills = tmp_path / "results", root / "skills"
+        both = ["pass", "pass"]
+        write_trials(results, "intro-one", 2, {"failed-ci": (both, both), "clean-pr": (both, both)}, skills)
+        write_trials(results, "intro-two", 2, {"failed-ci": (both, ["fail", "fail"]), "clean-pr": (both, both)})
+        (skills / "other" / "SKILL.md").write_text("edited\n", encoding="utf-8")
+        record = ablation.decide(plan(), results, skills)
+        for name in ("intro-one", "intro-two"):
+            assert record["clauses"][name]["decision"] == "undecided"
+            assert record["clauses"][name]["reason"].startswith("the baseline and variant skill tree of these trials")
+
+    def test_the_fingerprints_match_the_homes_prepare_writes(self, tmp_path: Path, root: Path) -> None:
+        """``fingerprints`` predicts the trees ``prepare`` writes, which ``e2e.py`` records per arm."""
+        into = tmp_path / "homes"
+        ablation.prepare(plan(), into, root / "skills")
+        expected = ablation.fingerprints(plan(), root / "skills")
+        for clause in PLAN["clauses"]:
+            assert home_fingerprint(into / clause["id"]) == expected[clause["id"]]["variant"]
+            assert home_fingerprint(into / "baseline") == expected[clause["id"]]["baseline"]
+        assert len({entry["variant"] for entry in expected.values()}) == len(PLAN["clauses"])
+
+
+class TestFingerprint:
+    """A tree's fingerprint covers every file and link by path and content."""
+
+    def test_paths_contents_and_links_count(self, tmp_path: Path) -> None:
+        """Renaming, editing, or relinking changes the fingerprint; an override equals the written change."""
+        tree = tmp_path / "tree"
+        (tree / "a").mkdir(parents=True)
+        (tree / "a" / "one.md").write_text("one", encoding="utf-8")
+        (tree / "link.md").symlink_to("a/one.md")
+        (tree / "empty").mkdir()
+        first = tree_fingerprint(tree)
+        assert first.startswith("sha256:")
+        assert tree_fingerprint(tree, {"a/one.md": "two"}) != first
+        (tree / "a" / "one.md").write_text("two", encoding="utf-8")
+        assert tree_fingerprint(tree) == tree_fingerprint(tmp_path / "tree", {"a/one.md": "two"}) != first
+        (tree / "link.md").unlink()
+        (tree / "link.md").symlink_to("a/other.md")
+        assert tree_fingerprint(tree) != tree_fingerprint(tree, {"link.md": "x"})
+
+    def test_a_home_without_a_skill_tree_has_none(self, tmp_path: Path) -> None:
+        """Without a home, or without ``.claude/skills`` in it, there is nothing to fingerprint."""
+        assert home_fingerprint(None) is None
+        assert home_fingerprint(tmp_path) is None
+        (tmp_path / ".claude" / "skills").mkdir(parents=True)
+        assert home_fingerprint(tmp_path) == tree_fingerprint(tmp_path / ".claude" / "skills")
 
 
 class TestMain:

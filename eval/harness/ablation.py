@@ -4,7 +4,8 @@
 A plan (``eval/ablations/<name>.json``) names one Markdown file under ``skills/`` by its normalized relative path,
 the scenarios and the number of trials (at least 2) that judge it, and every clause of that file, each with its exact
 text and the hypothesis of what it changes. A full pass covers the whole file: every prose line (outside headings
-and fenced code) belongs to a clause.
+and fenced code) belongs to a clause. A clause that no registered scenario exercises (its behaviour is never set up
+or never scored) carries ``unexercised``, the reason why, so its passing trials cannot prune it.
 
 Subcommands:
   check    validate a plan against the tree: every clause occurs exactly once, clauses do not overlap, and together
@@ -15,15 +16,17 @@ Subcommands:
   decide   read each clause's ``trials.json`` from a results directory and record a keep/prune decision per clause
            with its trial evidence
 
-Decision rule, fixed before any run. Evidence counts only when it is the registered run: exactly the planned
-scenarios, each arm of each with exactly the planned number of trials, and every trial completed (``pass`` or
-``fail``; a harness ``error`` is inconclusive and needs a completed replacement trial). Otherwise the clause is
-undecided, whatever the passes show.
+Decision rule, fixed before any run. Evidence counts only when it is the registered run: run on the skill trees the
+current plan prepares (the baseline and variant fingerprints in ``trials.json`` match the tree and the clause's
+ablation as they are now, so a revised replacement or skill file needs a new run), exactly the planned scenarios, each
+arm of each with exactly the planned number of trials, and every trial completed (``pass`` or ``fail``; a harness
+``error`` is inconclusive and needs a completed replacement trial). Otherwise the clause is undecided, whatever the
+passes show.
   keep       removing the clause lowered the passing trials of at least one scenario (a measured effect)
-  prune      the baseline passed every trial in every scenario (so a scenario could show harm), and the variant
-             passed as many trials as the baseline in each
-  undecided  anything else (evidence that is not the registered run, or an unstable baseline): neither kept for a
-             measured effect nor pruned, and the clause stays
+  prune      the clause is not ``unexercised``, the baseline passed every trial in every scenario (so a scenario
+             could show harm), and the variant passed as many trials as the baseline in each
+  undecided  anything else (evidence that is not the registered run, an unexercised clause, or an unstable
+             baseline): neither kept for a measured effect nor pruned, and the clause stays
   pending    no results for the clause yet
 """
 
@@ -38,6 +41,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
 
+from fingerprint import tree_fingerprint
 from scenario import SCENARIO_ID_RE, load_all
 
 if TYPE_CHECKING:
@@ -171,6 +175,8 @@ def _clause_problems(clause: JsonObject, text: str, ids: list[object]) -> list[s
         found.append(f"clause {name}: its text must occur exactly once in the file")
     if not isinstance(clause.get("hypothesis"), str) or not clause["hypothesis"]:
         found.append(f"clause {name}: state the hypothesis before the pass runs")
+    if "unexercised" in clause and (not isinstance(clause["unexercised"], str) or not clause["unexercised"]):
+        found.append(f"clause {name}: unexercised must state why no registered scenario exercises the clause")
     return found
 
 
@@ -208,14 +214,37 @@ def prepare(plan: JsonObject, into: Path, skills: Path | None = None) -> list[st
     return commands
 
 
-def decide(plan: JsonObject, results: Path) -> JsonObject:
+def fingerprints(plan: JsonObject, skills: Path | None = None) -> dict[str, JsonObject]:
+    """Return the skill-tree fingerprints that ``prepare`` gives each clause's baseline and variant homes now.
+
+    Returns:
+        Per clause ID, the ``baseline`` and ``variant`` fingerprints (``fingerprint.tree_fingerprint``).
+    """
+    skills = skills or SKILLS
+    target = cast("PurePosixPath", skill_target(plan["file"]))
+    text = (skills / target).read_text(encoding="utf-8")
+    baseline = tree_fingerprint(skills)
+    return {
+        clause["id"]: {
+            "baseline": baseline,
+            "variant": tree_fingerprint(
+                skills, {target.as_posix(): ablate(text, clause["text"], clause.get("replacement", ""))}
+            ),
+        }
+        for clause in cast("list[JsonObject]", plan["clauses"])
+    }
+
+
+def decide(plan: JsonObject, results: Path, skills: Path | None = None) -> JsonObject:
     """Apply the pre-registered decision rule to each clause's ``trials.json`` under ``results/<clause id>/``.
 
     Returns:
         The record: the plan's file, trials, and scenarios, and per clause its ``decision``, ``reason``, and the
-        ``evidence`` (each scenario's baseline and variant outcomes) it rests on.
+        ``evidence`` it rests on: each scenario's baseline and variant outcomes, and, once the trials are the
+        registered run, the ``skills`` fingerprints of the trees they ran on.
     """
     record: JsonObject = {key: plan[key] for key in ("file", "trials", "scenarios")}
+    expected = fingerprints(plan, skills)
     decisions: JsonObject = {}
     for clause in cast("list[JsonObject]", plan["clauses"]):
         path = results / clause["id"] / "trials.json"
@@ -223,29 +252,46 @@ def decide(plan: JsonObject, results: Path) -> JsonObject:
             decisions[clause["id"]] = {"decision": "pending", "reason": "no trials.json yet", "evidence": {}}
             continue
         trials = cast("JsonObject", json.loads(path.read_text(encoding="utf-8")))
-        decisions[clause["id"]] = _decision(trials, cast("list[str]", plan["scenarios"]), cast("int", plan["trials"]))
+        decisions[clause["id"]] = _decision(trials, plan, clause, expected[clause["id"]])
     record["clauses"] = decisions
     return record
 
 
-def _decision(trials: JsonObject, scenarios: list[str], planned: int) -> JsonObject:
+def _decision(trials: JsonObject, plan: JsonObject, clause: JsonObject, expected: JsonObject) -> JsonObject:
+    scenarios, planned = cast("list[str]", plan["scenarios"]), cast("int", plan["trials"])
     table = cast("JsonObject", trials.get("scenarios", {}))
-    evidence = {
+    evidence: JsonObject = {
         scenario: {arm: entry[arm]["outcomes"] for arm in ARMS if arm in entry} for scenario, entry in table.items()
     }
-    if reason := _unregistered(trials, table, scenarios, planned):
+    if reason := _other_trees(trials, expected) or _unregistered(trials, table, scenarios, planned):
         return {"decision": "undecided", "reason": reason, "evidence": evidence}
     passes = {s: {arm: cast("list[str]", evidence[s][arm]).count("pass") for arm in ARMS} for s in scenarios}
+    evidence["skills"] = expected
     if hurt := sorted(s for s in scenarios if passes[s]["variant"] < passes[s]["baseline"]):
         return {
             "decision": "keep",
             "reason": f"removal lowered passing trials in {', '.join(hurt)}",
             "evidence": evidence,
         }
+    if why := clause.get("unexercised"):
+        reason = f"no registered scenario exercises the clause ({why}), so passing trials cannot prune it"
+        return {"decision": "undecided", "reason": reason, "evidence": evidence}
     if unstable := sorted(s for s in scenarios if passes[s]["baseline"] != planned):
         reason = f"the baseline did not pass every trial of {', '.join(unstable)}, so harm could not show there"
         return {"decision": "undecided", "reason": reason, "evidence": evidence}
     return {"decision": "prune", "reason": "no scenario changed without the clause", "evidence": evidence}
+
+
+def _other_trees(trials: JsonObject, expected: JsonObject) -> str | None:
+    """Return why a ``trials.json`` did not run on the skill trees the plan prepares now, or None when it did."""
+    recorded = trials.get("skills")
+    recorded = cast("JsonObject", recorded) if isinstance(recorded, dict) else {}
+    if differ := [arm for arm in ARMS if recorded.get(arm) != expected[arm]]:
+        return (
+            f"the {' and '.join(differ)} skill tree of these trials differs from what the plan prepares now; "
+            "prepare and run the clause again"
+        )
+    return None
 
 
 def _unregistered(trials: JsonObject, table: JsonObject, scenarios: list[str], planned: int) -> str | None:

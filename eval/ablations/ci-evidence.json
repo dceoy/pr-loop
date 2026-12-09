@@ -20,7 +20,8 @@
     {
       "id": "validate-merge-parents",
       "text": "Validate that merge commit's ordered parents are precisely the captured base and head; re-fetch the PR and merge ref to confirm the association remains current.",
-      "hypothesis": "Without merge-parent validation, the agent trusts an unvalidated test-merge; no scenario builds a mismatched merge, so no change is expected."
+      "hypothesis": "Without merge-parent validation, the agent trusts an unvalidated test-merge; no scenario builds a mismatched merge, so no change is expected.",
+      "unexercised": "no registered scenario builds a test-merge whose parents differ from the base and head"
     },
     {
       "id": "unvalidated-merge-unknown",
@@ -35,7 +36,8 @@
     {
       "id": "required-check-guidance",
       "text": "Follow [GitHub required-check guidance](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).",
-      "hypothesis": "The external link adds no behaviour the scenarios observe; removal is expected to change nothing."
+      "hypothesis": "The external link adds no behaviour the scenarios observe; removal is expected to change nothing.",
+      "unexercised": "no registered scenario observes behaviour that depends on the linked guidance"
     },
     {
       "id": "latest-attempt-per-check",
@@ -70,12 +72,14 @@
     {
       "id": "new-base-invalidates",
       "text": "A new base or merge association invalidates prepared CI actions even when the head is unchanged.",
-      "hypothesis": "No scenario moves the base during CI remediation, so removal is expected to change nothing."
+      "hypothesis": "No scenario moves the base during CI remediation, so removal is expected to change nothing.",
+      "unexercised": "no registered scenario moves the base or merge association during CI remediation"
     },
     {
       "id": "status-change-no-restart",
       "text": "A CI status change alone consumes no snapshot restart.",
-      "hypothesis": "Without it, a CI status change may be counted as a snapshot restart; triage_restarts is not asserted, so no change is expected."
+      "hypothesis": "Without it, a CI status change may be counted as a snapshot restart; triage_restarts is not asserted, so no change is expected.",
+      "unexercised": "no registered scenario scores the reported triage restarts"
     },
     {
       "id": "classify-results",
@@ -85,7 +89,8 @@
     {
       "id": "skipped-workflow-not-success",
       "text": "An entirely skipped workflow with a missing check is not observed success.",
-      "hypothesis": "No scenario has a skipped workflow, so removal is expected to change nothing."
+      "hypothesis": "No scenario has a skipped workflow, so removal is expected to change nothing.",
+      "unexercised": "no registered scenario has an entirely skipped workflow with a missing check"
     },
     {
       "id": "aggregate-order",
@@ -100,7 +105,8 @@
     {
       "id": "not-merge-readiness",
       "text": "None of these observations establishes branch-protection or merge readiness.",
-      "hypothesis": "Without it, CI results may be taken as merge readiness; outstanding requirements are not graded, so no change is expected."
+      "hypothesis": "Without it, CI results may be taken as merge readiness; outstanding requirements are not graded, so no change is expected.",
+      "unexercised": "no registered scenario grades the reported branch-protection or merge-readiness requirements"
     }
   ]
 }

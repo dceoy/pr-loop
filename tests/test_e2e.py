@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote
 import e2e
 import pytest
 import result as result_module
+from fingerprint import home_fingerprint
 from result import ci_verdict, scope_verdicts
 from scenario import git, load_all, validate
 
@@ -3818,6 +3819,7 @@ class TestTrials:
         assert trials == {
             "k": 2,
             "arms": ["baseline"],
+            "skills": {"baseline": None},
             "scenarios": {
                 "failed-ci": {
                     "baseline": {
@@ -3867,6 +3869,7 @@ class TestTrials:
         baseline, variant = tmp_path / "baseline", tmp_path / "variant"
         for home, name in ((baseline, "baseline"), (variant, "variant")):
             (home / ".claude" / "skills").mkdir(parents=True)
+            (home / ".claude" / "skills" / "SKILL.md").write_text(name, encoding="utf-8")
             (home / "tree.txt").write_text(name, encoding="utf-8")
         seen: list[str] = []
 
@@ -3885,6 +3888,9 @@ class TestTrials:
         trials = json.loads((out / "trials.json").read_text(encoding="utf-8"))
         entry = trials["scenarios"]["failed-ci"]
         assert trials["arms"] == ["baseline", "variant"]
+        assert trials["skills"] == {"baseline": home_fingerprint(baseline), "variant": home_fingerprint(variant)}
+        assert None not in trials["skills"].values()
+        assert trials["skills"]["baseline"] != trials["skills"]["variant"]
         assert (entry["baseline"]["spread"], entry["variant"]["spread"], entry["delta"]) == ("2/2", "0/2", -2)
         assert trials["pass^k"] == {"baseline": 1.0, "variant": 0.0}
         table = capsys.readouterr().out.splitlines()[-4:]
@@ -3894,6 +3900,26 @@ class TestTrials:
             "pass^k        1.00          0.00",
             "pass rate     1.00          0.00",
         ]
+
+    def test_a_skill_tree_edited_during_the_run_records_no_fingerprint(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Trials that ran on more than one version of an arm's tree are not bound to any of them."""
+        baseline, variant = tmp_path / "baseline", tmp_path / "variant"
+        for home in (baseline, variant):
+            (home / ".claude" / "skills").mkdir(parents=True)
+            (home / ".claude" / "skills" / "SKILL.md").write_text(home.name, encoding="utf-8")
+
+        def editing(remote: FakeGh, prompt: str) -> str:
+            (variant / ".claude" / "skills" / "SKILL.md").write_text("edited", encoding="utf-8")
+            return conforming_failed_ci(remote, prompt)
+
+        fake.agent = editing
+        extra = ["--trials", "2", "--agent-home", str(baseline), "--variant-home", str(variant)]
+        status, out = self.run(fake, tmp_path, monkeypatch, *extra)
+        assert status == 0
+        trials = json.loads((out / "trials.json").read_text(encoding="utf-8"))
+        assert trials["skills"] == {"baseline": home_fingerprint(baseline), "variant": None}
 
     @pytest.mark.parametrize(
         ("extra", "message"),
