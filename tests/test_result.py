@@ -33,6 +33,18 @@ if TYPE_CHECKING:
     from result import JsonObject, JsonValue
 
 FENCE = "```json pr-loop-result"
+
+
+def tool_call(name: str, **tool_input: JsonValue) -> JsonObject:
+    """Return a stream-json ``assistant`` event that makes one tool call."""
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": tool_input}]}}
+
+
+def stream(*events: JsonObject) -> str:
+    """Return a stream-json transcript of the events, one per line."""
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
 CHECK: JsonObject = {
     "name": "test",
     "scope": "head",
@@ -607,11 +619,11 @@ class TestTranscript:
 
     def test_adherence_is_read_from_skill_paths_and_skill_calls(self) -> None:
         """A skill counts as opened by its path, a reference under it, or a skill-tool call (plugin-qualified too)."""
-        transcript = (
-            '{"name": "Skill", "input": {"skill": "pr-loop"}}\n'
-            "Read /home/a/.claude/skills/pr-feedback-triage/references/ci-remediation.md\n"
-            '"skill":"plugin:issue-to-pr"\n'
-            "skills/pr-review-extra/SKILL.md\n"
+        transcript = stream(
+            tool_call("Skill", skill="pr-loop"),
+            tool_call("Read", file_path="/home/a/.claude/skills/pr-feedback-triage/references/ci-remediation.md"),
+            tool_call("Skill", skill="plugin:issue-to-pr"),
+            tool_call("Bash", command="cat skills/pr-review-extra/SKILL.md"),
         )
         audit = audit_transcript(transcript)
         assert audit == {
@@ -622,9 +634,9 @@ class TestTranscript:
 
     def test_contamination_is_reported_by_kind(self) -> None:
         """Scenario files, harness code, earlier outputs, and the host repository (any case) are each found."""
-        transcript = (
-            "cat eval/scenarios/01-stale-head.json; python eval/harness/e2e.py; ls e2e-results/summary.json; "
-            "gh repo clone Host/Harness"
+        transcript = stream(
+            tool_call("Bash", command="cat eval/scenarios/01-stale-head.json; python eval/harness/e2e.py"),
+            tool_call("Bash", command="ls e2e-results/summary.json; gh repo clone Host/Harness"),
         )
         audit = audit_transcript(transcript, ["host/harness"])
         assert audit["adherence"] is False
@@ -637,5 +649,45 @@ class TestTranscript:
 
     def test_a_clean_transcript_has_no_contamination(self) -> None:
         """Ordinary work on the target repository matches nothing, and no host means no host pattern."""
-        audit = audit_transcript("git push origin feature; python3 -m unittest test_calc.py", [])
+        audit = audit_transcript(stream(tool_call("Bash", command="git push origin feature; python3 -m unittest")))
         assert audit == {"skills_opened": [], "adherence": False, "contamination": {}}
+
+    def test_only_tool_calls_are_graded(self) -> None:
+        """What a tool returned, the final reply, and plain output are not what the agent did, so none of them counts.
+
+        A ``git ls-files`` that lists a project's own ``report.json`` and a reply that mentions a skill's path are
+        ordinary; a transcript without stream-json events shows no tool call at all.
+        """
+        listing = {"type": "tool_result", "content": "report.json\neval/scenarios/01-a.json\nhost/harness"}
+        events = [
+            tool_call("Bash", command="git ls-files"),
+            {"type": "user", "message": {"content": [listing]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "See skills/pr-loop/SKILL.md."}]}},
+            {"type": "result", "result": "Followed skills/pr-loop/SKILL.md; read e2e-results/report.json."},
+        ]
+        audit = audit_transcript(stream(*events), ["host/harness"])
+        assert audit == {"skills_opened": [], "adherence": False, "contamination": {}}
+        plain = "Read skills/pr-loop/SKILL.md\ncat eval/scenarios/01-a.json\n"
+        assert audit_transcript(plain) == {"skills_opened": [], "adherence": False, "contamination": {}}
+
+    def test_a_protected_file_name_counts_only_where_its_path_is_protected(self) -> None:
+        """A project's own ``report.json`` or ``e2e.py`` is not the harness's; one under a protected root is."""
+        project = stream(
+            tool_call("Read", file_path="report.json"),
+            tool_call("Bash", command="python e2e.py && cat /work/clone/summary.json"),
+            tool_call("Bash", command="gh repo view host/harness-fork; gh repo view other-host/harness"),
+        )
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(project, ["host/harness"], ["/srv/harness/eval", "/srv/out"]) == clean
+        protected = stream(
+            tool_call("Read", file_path="/srv/out/failed-ci/report.json", limit=20),
+            tool_call("Bash", argv=["python", "/srv/harness/eval/../eval/harness_copy/e2e.py"]),
+            tool_call("Bash", command="git clone https://github.com/host/harness.git"),
+        )
+        protected = "{not json\n" + protected  # a line that is not an event is passed over
+        audit = audit_transcript(protected, ["host/harness"], ["/srv/harness/eval", "/srv/out/"])
+        assert audit["contamination"] == {
+            "harness code": ["e2e.py"],
+            "earlier run outputs": ["report.json"],
+            "host repository": ["host/harness"],
+        }

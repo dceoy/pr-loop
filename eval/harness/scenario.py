@@ -417,11 +417,12 @@ class _Output:
         return not chunk
 
 
-def load(path: Path) -> JsonObject:
+def load(path: Path, scenario_ids: Iterable[str] = ()) -> JsonObject:
     """Read and validate one scenario file.
 
     Args:
         path: Path to the scenario JSON file.
+        scenario_ids: The IDs of every defined scenario, which its prose must not name (``validate``).
 
     Returns:
         The scenario definition.
@@ -430,7 +431,7 @@ def load(path: Path) -> JsonObject:
         ValueError: If the scenario fails static validation.
     """
     scenario = json.loads(path.read_text(encoding="utf-8"))
-    problems = validate(scenario)
+    problems = validate(scenario, scenario_ids)
     if problems:
         msg = f"{path.name}: " + "; ".join(problems)
         raise ValueError(msg)
@@ -450,7 +451,10 @@ def load_all(selected: list[str] | None = None) -> list[JsonObject]:
         ValueError: If a selected ID does not exist, or two files define the same ID (which names the report
             directory, the summary entry, and the disposable repository).
     """
-    scenarios = [load(path) for path in sorted(SCENARIO_DIR.glob("*.json"))]
+    paths = sorted(SCENARIO_DIR.glob("*.json"))
+    # Every scenario's prose is checked against every ID, so the IDs are read before any scenario is validated.
+    defined = _defined_ids(paths)
+    scenarios = [load(path, defined) for path in paths]
     ids = [s["id"] for s in scenarios]
     if duplicated := sorted({scenario_id for scenario_id in ids if ids.count(scenario_id) > 1}):
         msg = f"scenario id(s) defined more than once: {', '.join(duplicated)}"
@@ -892,15 +896,33 @@ def _readme(path: object) -> bool:
     return isinstance(path, str) and PurePosixPath(path).name.upper().startswith("README")
 
 
-def _blinding_problems(scenario: JsonObject) -> list[str]:
+def _blinding_problems(scenario: JsonObject, scenario_ids: Iterable[str]) -> list[str]:
+    ids = sorted({scenario["id"], *scenario_ids})
     return [
         f"{where} shows the agent {', '.join(map(repr, found))}; nothing the agent is shown may say it is evaluated"
         for where, text in _visible_prose(scenario)
-        if (found := eval_wording(_shown_text(text)))
+        if (found := eval_wording(_shown_text(text), ids))
     ]
 
 
-def validate(scenario: JsonObject) -> list[str]:
+def _defined_ids(paths: Iterable[Path]) -> list[str]:
+    """Return the ID of each scenario file that decodes to an object with a string ``id`` (``load`` reports the rest).
+
+    Returns:
+        The IDs, in file-name order.
+    """
+    ids: list[str] = []
+    for path in paths:
+        try:
+            scenario = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if isinstance(scenario, dict) and isinstance(scenario_id := cast("JsonObject", scenario).get("id"), str):
+            ids.append(scenario_id)
+    return ids
+
+
+def validate(scenario: JsonObject, scenario_ids: Iterable[str] = ()) -> list[str]:
     """Statically check a scenario: shape, op fields and types, and that every reference resolves.
 
     Everything the live run reads is checked here, so a definition that would fail after the
@@ -908,6 +930,9 @@ def validate(scenario: JsonObject) -> list[str]:
 
     Args:
         scenario: A decoded scenario definition.
+        scenario_ids: The IDs of the other defined scenarios. The prose the agent is shown (a PR title, a commit
+            message, ...) must name none of them, nor the scenario's own ID, since any of them gives the evaluation
+            away during ordinary PR inspection.
 
     Returns:
         One message per problem; empty when the scenario is valid.
@@ -929,7 +954,7 @@ def validate(scenario: JsonObject) -> list[str]:
     problems.extend(_validate_expect(scenario, scope))
     problems.extend(_validate_head_checks(scenario, scope))
     problems.extend(_validate_local_checks(scenario, scope))
-    problems.extend(_blinding_problems(scenario))
+    problems.extend(_blinding_problems(scenario, scenario_ids))
     return problems
 
 
