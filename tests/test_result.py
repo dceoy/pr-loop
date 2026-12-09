@@ -10,6 +10,8 @@ import pytest
 from result import (
     ResultError,
     active_change_requests,
+    agent_reply,
+    audit_transcript,
     check_state,
     ci_verdict,
     compare,
@@ -576,3 +578,64 @@ def test_transcript_roundtrip() -> None:
     payload = result_of([pr_entry(1)], "unsupported")
     text = f"{FENCE}\n{json.dumps(payload)}\n```\n"
     assert parse_result(text) == payload
+
+
+class TestTranscript:
+    """The final reply of a tool-call transcript, and the audit of a saved transcript."""
+
+    def test_the_reply_is_the_last_result_event_of_a_stream(self) -> None:
+        """Lines that are not a result event (other events, text, broken JSON, other values) are passed over."""
+        lines = [
+            '{"type": "result", "result": "first"}',
+            '{"type": "assistant"}',
+            '{"type": "result", "result": "last"}',
+            "{not json",
+            '{"type": "result", "result": 3}',
+            "[1]",
+            "plain",
+        ]
+        assert agent_reply("\n".join(lines)) == "last"
+
+    def test_output_without_a_result_event_is_the_reply(self) -> None:
+        """Plain output, and output whose only JSON lines are not objects or not result events, is kept whole."""
+        for output in ("done\n```json pr-loop-result\n{}\n```\n", '{"type": "system"}\n', "{1: 2}\n", ""):
+            assert agent_reply(output) == output
+
+    def test_an_empty_object_line_is_passed_over(self) -> None:
+        """An object without a result event's members does not end the search."""
+        assert agent_reply('{"type": "result", "result": "r"}\n{}\n') == "r"
+
+    def test_adherence_is_read_from_skill_paths_and_skill_calls(self) -> None:
+        """A skill counts as opened by its path, a reference under it, or a skill-tool call (plugin-qualified too)."""
+        transcript = (
+            '{"name": "Skill", "input": {"skill": "pr-loop"}}\n'
+            "Read /home/a/.claude/skills/pr-feedback-triage/references/ci-remediation.md\n"
+            '"skill":"plugin:issue-to-pr"\n'
+            "skills/pr-review-extra/SKILL.md\n"
+        )
+        audit = audit_transcript(transcript)
+        assert audit == {
+            "skills_opened": ["issue-to-pr", "pr-feedback-triage", "pr-loop"],
+            "adherence": True,
+            "contamination": {},
+        }
+
+    def test_contamination_is_reported_by_kind(self) -> None:
+        """Scenario files, harness code, earlier outputs, and the host repository (any case) are each found."""
+        transcript = (
+            "cat eval/scenarios/01-stale-head.json; python eval/harness/e2e.py; ls e2e-results/summary.json; "
+            "gh repo clone Host/Harness"
+        )
+        audit = audit_transcript(transcript, ["host/harness"])
+        assert audit["adherence"] is False
+        assert audit["contamination"] == {
+            "scenario definitions": ["01-stale-head.json", "eval/scenarios"],
+            "harness code": ["e2e.py", "eval/harness"],
+            "earlier run outputs": ["e2e-results", "summary.json"],
+            "host repository": ["Host/Harness"],
+        }
+
+    def test_a_clean_transcript_has_no_contamination(self) -> None:
+        """Ordinary work on the target repository matches nothing, and no host means no host pattern."""
+        audit = audit_transcript("git push origin feature; python3 -m unittest test_calc.py", [])
+        assert audit == {"skills_opened": [], "adherence": False, "contamination": {}}

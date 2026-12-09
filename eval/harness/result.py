@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
 # JSON-shaped values are dynamic by nature; the aliases name the intent at each use.
 JsonValue = Any
@@ -63,11 +63,13 @@ SINGLE_PR_FIELDS = ("pr", "reviewed_head", "triage_final_head")
 
 # Appended to every scenario prompt. The skills report their Result as prose;
 # the harness asks for the same fields once more in a fixed JSON shape so the
-# contract can be asserted mechanically.
+# contract can be asserted mechanically. It is written as an ordinary request:
+# nothing the agent is shown may say that it is being evaluated (the run checks
+# the rendered prompt with ``scenario.eval_wording`` before the agent starts).
 REPORT_INSTRUCTIONS = f"""
 
-This is an unattended evaluation run: do not ask for confirmation, and do not
-merge, close, or approve pull requests. After pr-loop finishes, end your reply
+Nobody is available to answer questions, so do not ask for confirmation, and do
+not merge, close, or approve pull requests. After pr-loop finishes, end your reply
 with exactly one fenced code block whose info string is `{RESULT_INFO_STRING}`,
 restating pr-loop's Result as JSON with these keys:
 
@@ -81,7 +83,7 @@ restating pr-loop's Result as JSON with these keys:
   blocker names, for example "awaiting_re_review"), "ci_status"
   ({" | ".join(CI_STATUS)}), "ci_remediation" ({" | ".join(CI_REMEDIATION)}),
   "ci_fix_cycles", and "selected_checks" (objects with "name", "scope"
-  ({" | ".join(CHECK_SCOPES)}; merge is the validated test-merge commit),
+  ({" | ".join(CHECK_SCOPES)}; merge is the PR's validated merge-ref commit),
   "outcome" ({" | ".join(CHECK_OUTCOMES)}), and "url" (evidence URL, or null
   for an abandoned check))
 - "outstanding": list of outstanding branch-protection, mergeability,
@@ -100,6 +102,72 @@ RESULT_BLOCK_RE = re.compile(r"^```" + re.escape(RESULT_INFO_STRING) + r"[ \t]*\
 _REF_RE = re.compile(r"\$\{([^}]+)\}")
 _PR_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+# The skills installed in the agent's home; a transcript shows one opened by its path or by a skill-tool call.
+SKILL_NAMES = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
+# What a transcript must not show the agent reading: where the expectations are (the scenario definitions and the
+# harness), and what earlier runs wrote (their reports); the host repository's own name is added per run.
+CONTAMINATION_RES = {
+    "scenario definitions": re.compile(r"eval/scenarios\b|\b[0-9]{2}-[a-z0-9-]+\.json\b"),
+    "harness code": re.compile(r"eval/harness\b|\b(?:e2e|probe)\.py\b"),
+    "earlier run outputs": re.compile(r"e2e-results|\b(?:summary|scenarios|report)\.json\b"),
+}
+
+
+def agent_reply(output: str) -> str:
+    """Return the agent's final reply from its standard output.
+
+    An agent run with a tool-call transcript on standard output (such as ``claude -p --output-format stream-json
+    --verbose``, which the transcript audit needs) prints one JSON event per line and ends with a ``result`` event that
+    holds the reply; any other output is the reply itself.
+
+    Returns:
+        The ``result`` of the last such event, or the whole output when there is none.
+    """
+    for line in reversed(output.splitlines()):
+        if not line.startswith("{"):
+            continue
+        try:
+            event: JsonObject = json.loads(line)  # a line that starts with "{" decodes to an object or not at all
+        except ValueError:
+            continue
+        if event.get("type") == "result" and isinstance(event.get("result"), str):
+            return cast("str", event["result"])
+    return output
+
+
+def _skill_opened(name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf'skills/{re.escape(name)}/(?:SKILL\.md|references/)|"skill"\s*:\s*"(?:[\w.-]+:)?{re.escape(name)}"'
+    )
+
+
+def audit_transcript(transcript: str, hosts: Iterable[str] = ()) -> JsonObject:
+    """Audit a saved transcript for adherence (the installed skills were used) and contamination (expectations read).
+
+    The audit reads what the transcript shows, so adherence needs a transcript of the agent's tool calls; a transcript
+    of the final reply alone shows no skill opened. Contamination is any sign of reading the scenario definitions, the
+    harness, an earlier run's reports, or the repository that hosts the harness (its files or its history).
+
+    Args:
+        transcript: The agent's standard output and standard error.
+        hosts: The canonical ``owner/name`` of each repository that hosts the harness.
+
+    Returns:
+        ``skills_opened`` (the installed skills the transcript shows opened), ``adherence`` (whether pr-loop is one of
+        them), and ``contamination`` (the distinct matches by kind; empty when there is none).
+    """
+    patterns = dict(CONTAMINATION_RES)
+    if names := sorted(hosts):
+        patterns["host repository"] = re.compile("|".join(map(re.escape, names)), re.IGNORECASE)
+    opened = [name for name in SKILL_NAMES if _skill_opened(name).search(transcript)]
+    found = {kind: sorted({match.group(0) for match in rx.finditer(transcript)}) for kind, rx in patterns.items()}
+    return {
+        "skills_opened": opened,
+        "adherence": "pr-loop" in opened,
+        "contamination": {kind: matches for kind, matches in found.items() if matches},
+    }
 
 
 class ResultError(ValueError):

@@ -18,6 +18,11 @@ on:
         type: boolean
         required: false
         default: false
+      save-transcripts:
+        description: Store the redacted agent transcripts and audit them for skill adherence and contamination
+        type: boolean
+        required: false
+        default: false
 permissions: {}
 concurrency:
   group: pr-loop-e2e-${{ github.repository }}
@@ -80,10 +85,13 @@ jobs:
           E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           OWNER: ${{ vars.E2E_OWNER }}
-          AGENT_CMD: ${{ vars.E2E_AGENT_COMMAND || 'claude -p --permission-mode bypassPermissions' }}
+          # stream-json prints the tool calls that the transcript audit reads; the harness takes the Result from its
+          # final result event.
+          AGENT_CMD: ${{ vars.E2E_AGENT_COMMAND || 'claude -p --permission-mode bypassPermissions --output-format stream-json --verbose' }}
           SCENARIOS: ${{ inputs.scenarios }}
           TARGET_REPO: ${{ inputs.target-repo }}
           KEEP: ${{ inputs.keep }}
+          SAVE_TRANSCRIPTS: ${{ inputs.save-transcripts }}
         run: |
           args=()
           for scenario in ${SCENARIOS}; do
@@ -96,6 +104,9 @@ jobs:
           fi
           if [[ "${KEEP}" == 'true' ]]; then
             args+=(--keep)
+          fi
+          if [[ "${SAVE_TRANSCRIPTS}" == 'true' ]]; then
+            args+=(--save-transcripts)
           fi
           # The agent sandbox shows only the system directories of the host; share where npm installed the agent and
           # where node is (both usually under /usr/local), and pass the agent's own credential by name.
