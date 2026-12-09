@@ -31,7 +31,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Self-test the declaration checker
-        run: python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
+        run: >
+          python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
       - name: Require a Model-Impact declaration for prose or model changes
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
