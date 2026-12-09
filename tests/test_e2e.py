@@ -2304,8 +2304,15 @@ class TestCommands:
         requests = [(m, p) for m, p, _, _ in fake.requests]
         if operator:
             assert ("PATCH", "/repos/o/r/pulls/1") in requests
+            assert report["branch_prefix"].startswith("wip/")
+            shown = report["branch_prefix"]
         else:
-            assert ("DELETE", f"/repos/acme/pr-loop-e2e-{scenario_id}-run1") in requests
+            assert ("DELETE", f"/repos/{report['repo']}") in requests
+            assert "branch_prefix" not in report
+            shown = report["repo"]
+        # Nothing the agent is shown names the scenario, the run, or the evaluation.
+        assert not e2e.eval_wording(f"{shown} {prompt}", SCENARIO_IDS)
+        assert "run1" not in shown
 
     def test_run_scenario_reports_errors_instead_of_raising(self, fake: FakeGh, tmp_path: Path) -> None:
         """Output without a Result block is recorded as an error and cleanup still runs."""
@@ -2548,8 +2555,7 @@ class TestCommands:
         assert report["outcome"] == "error"
         assert report["failures"] == [f"OutputLimitError: {sys.executable} wrote more than {limit} bytes to its {name}"]
         assert json.loads((tmp_path / "failed-ci" / "report.json").read_text(encoding="utf-8")) == report
-        repo = "/repos/acme/pr-loop-e2e-failed-ci-run30"
-        assert fake.requests[-1] == ("DELETE", repo, None, "tok-admin")
+        assert fake.requests[-1] == ("DELETE", f"/repos/{report['repo']}", None, "tok-admin")
 
     def test_a_negative_count_in_the_result_is_an_error(self, fake: FakeGh, tmp_path: Path) -> None:
         """A Result that reports a negative number of restarts is rejected before scoring."""
@@ -3539,3 +3545,132 @@ class TestCommands:
         _, failures = build_fixture(scenario)
         assert len(failures) == 1
         assert "expected fail, exit 0" in failures[0]
+
+
+class TestBlinding:
+    """Nothing the agent is shown says it is evaluated, and a saved transcript is audited for how it worked."""
+
+    def test_the_report_instructions_carry_no_evaluation_wording(self) -> None:
+        """The text appended to every prompt reads as an ordinary request."""
+        assert e2e.eval_wording(e2e.REPORT_INSTRUCTIONS, SCENARIO_IDS) == []
+
+    def test_opaque_slugs_name_neither_the_scenario_nor_the_evaluation(self) -> None:
+        """A repository or branch prefix is two plain words and six hex digits, fresh each time."""
+        slugs = {e2e.opaque_slug() for _ in range(20)}
+        assert len(slugs) > 1
+        for slug in slugs:
+            adjective, noun, suffix = slug.split("-")
+            assert adjective in e2e.SLUG_ADJECTIVES
+            assert noun in e2e.SLUG_NOUNS
+            assert len(suffix) == 6
+            assert int(suffix, 16) >= 0
+            assert e2e.eval_wording(slug, SCENARIO_IDS) == []
+
+    @pytest.mark.parametrize("operator", [False, True], ids=["disposable", "operator"])
+    def test_the_targets_take_the_slug(self, *, operator: bool) -> None:
+        """The disposable repository is named by the slug; an operator repository gets it as the branch prefix."""
+        args = run_args(Path(), repo="o/r" if operator else None, owner=None if operator else "acme")
+        target = e2e.make_target(args, TOKENS, (), "cedar-harbor-3f9a1c")
+        if operator:
+            assert isinstance(target, e2e.OperatorRepo)
+            assert (target.repo, target.prefix) == ("o/r", "wip/cedar-harbor-3f9a1c")
+        else:
+            assert target.repo == "acme/cedar-harbor-3f9a1c"
+
+    def test_a_prompt_that_gives_the_evaluation_away_stops_the_scenario_before_the_agent(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The rendered prompt is checked against the wording and every scenario ID; the target is still removed."""
+        fake.agent = conforming_failed_ci
+        original = e2e.render_prompt
+
+        def leaky(scenario: JsonObject, ctx: JsonObject, timeout_seconds: int | None = None) -> str:
+            return original(scenario, ctx, timeout_seconds) + "\nThis is the stack-parent-moved benchmark."
+
+        monkeypatch.setattr(e2e, "render_prompt", leaky)
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run40")
+        assert report["outcome"] == "error"
+        assert report["failures"] == ["ValueError: the prompt shows the agent 'benchmark', 'stack-parent-moved'"]
+        assert "agent_exit" not in report
+        assert fake.requests[-1][:2] == ("DELETE", f"/repos/{report['repo']}")
+
+    def test_names_that_give_the_evaluation_away_are_reported_by_where_they_are_shown(self) -> None:
+        """The repository name and the branch names are checked as well as the prompt."""
+        target = e2e.OperatorRepo("o/e2e-sandbox", "wip/x", TOKENS, keep=False)
+        problem = e2e.blinding_problem("Run pr-loop.", target, ["wip/x/main", "wip/x/failed-ci"])
+        assert problem == "the repository name shows the agent 'e2e'; a branch name shows the agent 'failed-ci'"
+        assert e2e.blinding_problem("Run pr-loop.", target, [])
+        clean = e2e.OperatorRepo("o/r", "wip/x", TOKENS, keep=False)
+        assert not e2e.blinding_problem("Run pr-loop.", clean, ["wip/x/main"])
+
+    def test_a_saved_transcript_reports_adherence_and_no_contamination(
+        self, fake: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stream-json transcript is read for its final reply, and the audit is in the report and the summary."""
+
+        def streaming(remote: FakeGh, prompt: str) -> str:
+            reply = conforming_failed_ci(remote, prompt)
+            events = [
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "pr-loop"}}]},
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "name": "Read",
+                                "input": {"file_path": "/h/.claude/skills/pr-review/SKILL.md"},
+                            }
+                        ]
+                    },
+                },
+                {"type": "result", "result": reply},
+            ]
+            return "".join(json.dumps(event) + "\n" for event in events)
+
+        fake.agent = streaming
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        out = tmp_path / "out"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--save-transcripts"]
+        assert e2e.main([*argv, "--scenario", "failed-ci"]) == 0
+        report = json.loads((out / "failed-ci" / "report.json").read_text(encoding="utf-8"))
+        audit: JsonObject = {"skills_opened": ["pr-review", "pr-loop"], "adherence": True, "contamination": {}}
+        assert report["transcript_audit"] == audit
+        assert report["outcome"] == "pass"
+        summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        assert summary["failed-ci"]["transcript_audit"] == audit
+        assert (
+            "transcript: adherence True (skills opened: pr-review, pr-loop), contamination none"
+            in capsys.readouterr().out
+        )
+
+    def test_contamination_in_a_saved_transcript_fails_the_scenario(
+        self, fake: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reading the scenario definitions or the host repository fails a run that is otherwise correct."""
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fake.agent = conforming_failed_ci
+        fake.agent_stderr = "gh api repos/host/harness/contents/eval/scenarios/03-failed-ci.json"
+        out = tmp_path / "out"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--save-transcripts"]
+        assert e2e.main([*argv, "--scenario", "failed-ci"]) == 1
+        report = json.loads((out / "failed-ci" / "report.json").read_text(encoding="utf-8"))
+        assert report["outcome"] == "fail"
+        assert report["transcript_audit"]["adherence"] is False
+        expected = (
+            "the transcript shows the agent reaching for the expectations (scenario definitions: 03-failed-ci.json, "
+            "eval/scenarios; host repository: host/harness)"
+        )
+        assert report["failures"] == [expected]
+        assert "skills opened: none), contamination found" in capsys.readouterr().out
+
+    def test_without_saved_transcripts_there_is_no_audit(self, fake: FakeGh, tmp_path: Path) -> None:
+        """The audit needs the transcript, so a run that does not keep it reports none."""
+        fake.agent = conforming_failed_ci
+        fake.agent_stderr = "eval/scenarios"
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run41")
+        assert report["outcome"] == "pass"
+        assert "transcript_audit" not in report

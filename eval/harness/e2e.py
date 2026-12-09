@@ -44,6 +44,8 @@ from result import (
     RESULT_BLOCK_RE,
     JsonObject,
     JsonValue,
+    agent_reply,
+    audit_transcript,
     diagnostics_redacted,
     evaluate,
     index_prs,
@@ -57,6 +59,7 @@ from scenario import (
     DryRunGitHub,
     FixtureState,
     apply_fixture,
+    eval_wording,
     git,
     init_workdir,
     load_all,
@@ -740,7 +743,6 @@ class DisposableRepo:
             "auto_init": False,
             "has_issues": False,
             "has_wiki": False,
-            "description": "Disposable pr-loop E2E fixture; deleted after the run",
         }
         path = (
             "/user/repos" if self.github.login("admin").lower() == self.owner.lower() else f"/orgs/{self.owner}/repos"
@@ -2506,14 +2508,68 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def _make_target(
-    scenario: JsonObject, args: argparse.Namespace, tokens: dict[str, str], run_id: str, withheld: Collection[str]
+# The words of the opaque, project-shaped names that the agent sees for its repository and branches (opaque_slug).
+SLUG_ADJECTIVES = ("amber", "brisk", "cedar", "dusky", "ember", "frosty", "gilded", "hazel", "ivory", "jade", "lunar")
+SLUG_NOUNS = ("anchor", "beacon", "comet", "delta", "falcon", "garnet", "harbor", "lantern", "meadow", "orchard")
+
+
+def opaque_slug() -> str:
+    """Return a fresh name that looks like an ordinary project and says nothing about the scenario or the run.
+
+    The disposable repository and the operator branch prefix are shown to the agent, so neither carries the scenario
+    ID, the run ID, or evaluation wording; the report records which name a scenario used.
+
+    Returns:
+        Two words and six random hex digits, such as ``cedar-harbor-3f9a1c``.
+    """
+    return f"{secrets.choice(SLUG_ADJECTIVES)}-{secrets.choice(SLUG_NOUNS)}-{secrets.token_hex(3)}"
+
+
+def make_target(
+    args: argparse.Namespace, tokens: dict[str, str], withheld: Collection[str], slug: str | None = None
 ) -> Target:
+    """Return the target of one scenario: a disposable repository, or the operator's under a fresh branch prefix.
+
+    Returns:
+        The target, named by ``slug`` (default: a fresh ``opaque_slug``).
+    """
+    slug = slug or opaque_slug()
     if args.repo:
-        return OperatorRepo(args.repo, f"e2e/{run_id}/{scenario['id']}", tokens, keep=args.keep, withheld=withheld)
-    return DisposableRepo(
-        args.owner, f"pr-loop-e2e-{scenario['id']}-{run_id}", tokens, keep=args.keep, withheld=withheld
-    )
+        return OperatorRepo(args.repo, f"wip/{slug}", tokens, keep=args.keep, withheld=withheld)
+    return DisposableRepo(args.owner, slug, tokens, keep=args.keep, withheld=withheld)
+
+
+def blinding_problem(prompt: str, target: Target, branches: Iterable[str]) -> str:
+    """Return why the agent would learn that it is evaluated from its prompt, repository, or branches, or ``""``.
+
+    Every scenario ID counts, not only the running one, since naming any of them gives the contract away.
+
+    Returns:
+        The problem, or an empty string when nothing the agent is shown gives the evaluation away.
+    """
+    ids = [scenario["id"] for scenario in load_all()]
+    shown = {"the prompt": prompt, "the repository name": target.repo, "a branch name": " ".join(sorted(branches))}
+    found = {where: words for where, text in shown.items() if (words := eval_wording(text, ids))}
+    return "; ".join(f"{where} shows the agent {', '.join(map(repr, words))}" for where, words in found.items())
+
+
+def _require_blinded(prompt: str, target: Target, branches: Iterable[str]) -> None:
+    """Stop the scenario before the agent starts when its prompt, repository, or branches give the evaluation away.
+
+    Raises:
+        ValueError: If ``blinding_problem`` finds anything; the scenario is an error and its target is cleaned up.
+    """
+    if problem := blinding_problem(prompt, target, branches):
+        raise ValueError(problem)
+
+
+def _audit(transcript: str, args: argparse.Namespace, report: JsonObject) -> None:
+    """Record the transcript audit in the report, and contamination as a failure of the scenario."""
+    audit = audit_transcript(transcript, host_repositories(args.host_repo))
+    report["transcript_audit"] = audit
+    if contamination := cast("JsonObject", audit["contamination"]):
+        found = "; ".join(f"{kind}: {', '.join(matches)}" for kind, matches in contamination.items())
+        report["failures"].append(f"the transcript shows the agent reaching for the expectations ({found})")
 
 
 def _grade_heads(
@@ -2571,6 +2627,7 @@ def _execute(
     ctx = state.context(target.repo, identities)
     prompt = render_prompt(scenario, ctx, args.agent_timeout)
     write_output(out_dir, "prompt.txt", cast("str", redact(prompt, secrets)))
+    _require_blinded(prompt, target, state.branches.values())
 
     area = agent_area(tmp, out_root, args.agent_home, args.agent_bind)
     run_process(
@@ -2589,6 +2646,7 @@ def _execute(
     if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
         for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
             write_output(out_dir, name, redact_transcript(text, secrets))
+        _audit(f"{proc.stdout}\n{proc.stderr}", args, report)
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
@@ -2597,7 +2655,7 @@ def _execute(
     # The Result is checked with the values the agent reported; a diagnostic shows each of them redacted (the caller
     # runs this under ``diagnostics_redacted``), before it is formatted, so a secret that formatting respells (repr
     # doubles a backslash) never reaches a stored failure.
-    result = parse_result(proc.stdout, targets)
+    result = parse_result(agent_reply(proc.stdout), targets)
     report["result"] = public_result(result)
     context = {
         **ctx,
@@ -2858,13 +2916,15 @@ def _run_scenario(
 ) -> JsonObject:
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
     secrets = collect_secrets(tokens, withheld, args.agent_env)
-    target = _make_target(scenario, args, tokens, run_id, withheld)
+    target = make_target(args, tokens, withheld)
     report["repo"] = target.repo
+    if isinstance(target, OperatorRepo):
+        report["branch_prefix"] = target.prefix
     try:
         # Every diagnostic of the run (the fixture's, the grader's, the Result's) shows an outside value redacted.
         with (
             target,
-            tempfile.TemporaryDirectory(prefix="pr-loop-e2e-") as tmp,
+            tempfile.TemporaryDirectory(prefix="ws-") as tmp,  # the agent's clone, home, and TMPDIR are in it
             diagnostics_redacted(lambda value: redact(value, secrets)),
         ):
             _execute(scenario, args, target, Path(tmp), report, secrets, out)
@@ -3045,14 +3105,27 @@ def _run_scenarios(
             return 2
         out.record(scenario["id"] for scenario in scenarios)
         reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
-        summary = {r["scenario"]: {"outcome": r["outcome"], "failures": r["failures"]} for r in reports}
+        summary = {r["scenario"]: _summary_entry(r) for r in reports}
         known = collect_secrets(tokens, withheld, args.agent_env)
         write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept))
     for report in reports:
         emit(f"{report['outcome']:5s} {report['scenario']}")
         for failure in report["failures"]:
             emit(f"      {failure}")
+        if audit := report.get("transcript_audit"):
+            opened = ", ".join(audit["skills_opened"]) or "none"
+            emit(
+                f"      transcript: adherence {audit['adherence']} (skills opened: {opened}), "
+                f"contamination {'found' if audit['contamination'] else 'none'}"
+            )
     return 0 if all(r["outcome"] == "pass" for r in reports) else 1
+
+
+def _summary_entry(report: JsonObject) -> JsonObject:
+    entry: JsonObject = {"outcome": report["outcome"], "failures": report["failures"]}
+    if "transcript_audit" in report:
+        entry["transcript_audit"] = report["transcript_audit"]
+    return entry
 
 
 def cmd_run(args: argparse.Namespace) -> int:
