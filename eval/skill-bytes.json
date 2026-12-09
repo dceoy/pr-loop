@@ -29,7 +29,7 @@
       "budget": 6938
     },
     "skills/pr-loop/SKILL.md": {
-      "bytes": 9558,
+      "bytes": 9553,
       "budget": 9558
     },
     "skills/pr-review/SKILL.md": {
@@ -50,7 +50,7 @@
     }
   },
   "total": {
-    "bytes": 70108,
+    "bytes": 70103,
     "budget": 70108
   }
 }
