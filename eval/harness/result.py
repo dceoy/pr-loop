@@ -7,6 +7,7 @@ import json
 import operator
 import posixpath
 import re
+import shlex
 from contextvars import ContextVar
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, cast
@@ -145,6 +146,20 @@ TOOL_RESOURCE_FIELDS: dict[str, tuple[str, ...]] = {
     "Agent": ("subagent_type",),
     "TodoWrite": (),
 }
+# The options of a shell command whose value is a message the agent wrote (a PR or commit body, a title, release
+# notes), not a file it reaches for, in any command (long) or in a command of the named program (short); an option
+# that reads a file, such as ``--body-file`` or ``-F``, is not one of them. A message that runs a command
+# substitution (``$(...)`` or a backquote) still counts, since the substitution reaches for what it names.
+MESSAGE_OPTIONS = frozenset({"--body", "--title", "--message", "--notes", "--subject"})
+SHORT_MESSAGE_OPTIONS: dict[str, frozenset[str]] = {
+    "gh": frozenset({"-b", "-t", "-n"}),
+    "git": frozenset({"-m"}),
+}
+# ``gh api`` fields with a literal string value (``-f key=value``); ``-F key=@file`` reads a file and still counts.
+_GH_FIELD_OPTIONS = frozenset({"-f", "--raw-field", "-F", "--field"})
+_SHELL_OPERATOR_RE = re.compile(r"[();<>|&]+")
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SUBSTITUTION_RE = re.compile(r"\$\(|`")
 # The prose fields left out of the input of any other tool, whose resource fields are not known.
 TOOL_PROSE_FIELDS = frozenset({
     "content",
@@ -221,10 +236,71 @@ def tool_inputs(transcript: str) -> list[tuple[str, JsonValue]]:
     return inputs
 
 
+def _message_value(value: str) -> bool:
+    """Return whether an option value is a literal message: one that runs no command substitution."""
+    return not _SUBSTITUTION_RE.search(value)
+
+
+def _message_words(program: str, word: str, following: str) -> int:
+    """Return how many words, from ``word`` on, pass a literal message to ``program``: 0, 1, or 2.
+
+    Returns:
+        2 for an option with its value in the following word, 1 for one with its value attached, 0 for any other word.
+    """
+    short = SHORT_MESSAGE_OPTIONS.get(program, frozenset())
+    option, equals, attached = word.partition("=")
+    if word in MESSAGE_OPTIONS or word in short:
+        return 2 if _message_value(following) else 0
+    if equals and option in MESSAGE_OPTIONS:
+        return int(_message_value(attached))
+    if word[:2] in short and word[2:]:
+        return int(_message_value(word[2:]))
+    if program == "gh" and word in _GH_FIELD_OPTIONS:
+        _, _, field_value = following.partition("=")
+        return 2 if not field_value.startswith("@") and _message_value(field_value) else 0
+    return 0
+
+
+def command_operands(command: str) -> str:
+    """Return a shell command without the literal messages it passes (``MESSAGE_OPTIONS``), leaving what it reaches for.
+
+    ``gh pr comment 42 --body 'See eval/harness'`` posts a message that mentions a path; it does not open the path. The
+    option and its value (``--body text``, ``--body=text``, or a short ``-btext`` of the named program) are left out;
+    file operands, such as ``--body-file eval/harness/notes.md``, stay. A command that does not split as shell words
+    (an unclosed quote) is kept whole.
+
+    Returns:
+        The remaining words, joined with spaces.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return command
+    kept: list[str] = []
+    program = ""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _SHELL_OPERATOR_RE.fullmatch(word):
+            program = ""
+        elif not program and not _ENV_ASSIGNMENT_RE.match(word):
+            program = posixpath.basename(word)
+        elif skipped := _message_words(program, word, words[index + 1] if index + 1 < len(words) else ""):
+            index += skipped
+            continue
+        kept.append(word)
+        index += 1
+    return " ".join(kept)
+
+
 def tool_resources(name: str, tool_input: JsonValue) -> JsonValue:
     """Return the part of a tool call's input that names what it reaches for, leaving out the prose in it.
 
-    A built-in tool keeps its ``TOOL_RESOURCE_FIELDS``; any other tool keeps its input but for ``TOOL_PROSE_FIELDS``.
+    A built-in tool keeps its ``TOOL_RESOURCE_FIELDS``, a shell command without its literal messages
+    (``command_operands``); any other tool keeps its input but for ``TOOL_PROSE_FIELDS``.
 
     Returns:
         The input object reduced to those fields; an input that is not an object as it is.
@@ -233,7 +309,10 @@ def tool_resources(name: str, tool_input: JsonValue) -> JsonValue:
         return tool_input
     fields = cast("JsonObject", tool_input)
     if (kept := TOOL_RESOURCE_FIELDS.get(name)) is not None:
-        return {key: value for key, value in fields.items() if key in kept}
+        resources = {key: value for key, value in fields.items() if key in kept}
+        if name == "Bash" and isinstance(command := resources.get("command"), str):
+            resources["command"] = command_operands(command)
+        return resources
     return {key: value for key, value in fields.items() if key not in TOOL_PROSE_FIELDS}
 
 

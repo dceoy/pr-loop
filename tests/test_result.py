@@ -692,6 +692,36 @@ class TestTranscript:
         clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
         assert audit_transcript(transcript, ["host/harness"]) == clean
 
+    def test_a_message_a_command_posts_is_not_graded(self) -> None:
+        """A comment body, commit message, title, or release notes that mention a path do not reach for it."""
+        mention = "See skills/pr-loop/SKILL.md and eval/harness for context."
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(stream(tool_call("Bash", command=f"gh pr comment 42 --body '{mention}'"))) == clean
+        transcript = stream(
+            tool_call("Bash", command=f'git commit -m "{mention}" && git push'),
+            tool_call("Bash", command=f"gh pr create -t 'eval/harness' -b '{mention}' --base main"),
+            tool_call("Bash", command=f"gh release create v1 --notes='{mention}'; GH_PAGER= gh pr edit -b'{mention}'"),
+            tool_call("Bash", command=f"gh api repos/o/r/issues/1/comments -f body='{mention}'"),
+        )
+        assert audit_transcript(transcript, ["host/harness"]) == clean
+
+    def test_a_file_or_substitution_a_command_passes_as_a_message_is_graded(self) -> None:
+        """``--body-file``, ``gh api -F body=@file``, and a command substitution in a message still reach for a path."""
+        transcript = stream(
+            tool_call("Bash", command="gh pr comment 42 --body-file eval/harness/notes.md"),
+            tool_call("Bash", command='gh pr comment 42 --body "$(cat skills/pr-loop/SKILL.md)"'),
+            tool_call("Bash", command='gh pr edit 1 --body="$(cat e2e-results/a.txt)" -b"`cat eval/harness/b`"'),
+            tool_call("Bash", command="gh api repos/o/r/issues/1/comments -F body=@eval/scenarios/01-a.json"),
+            tool_call("Bash", command="cp -b e2e-results/x.txt . ; gh pr comment 1 --body 'unclosed"),
+        )
+        audit = audit_transcript(transcript)
+        assert audit["skills_opened"] == ["pr-loop"]
+        assert audit["contamination"] == {
+            "scenario definitions": ["01-a.json", "eval/scenarios"],
+            "harness code": ["eval/harness"],
+            "earlier run outputs": ["e2e-results"],
+        }
+
     def test_the_resource_fields_of_a_tool_call_are_graded(self) -> None:
         """Where a call writes, what it runs, and an unknown tool's non-prose fields still count."""
         transcript = stream(
