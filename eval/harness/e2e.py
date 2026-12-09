@@ -50,6 +50,7 @@ from result import (
     diagnostics_redacted,
     evaluate,
     index_prs,
+    message_blocks,
     parse_result,
     public_result,
     resolve,
@@ -115,6 +116,10 @@ URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
 # The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
 # summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
 HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome", "arm", "trial")
+# The report field that holds the transcript audit (``audit_transcript``): its keys, the skill names it lists, and the
+# kinds of contamination it names are the harness's own (the outcome line reads them back by name), so redaction leaves
+# them alone too and redacts only the contamination matches, which are the agent's text.
+AUDIT_FIELD = "transcript_audit"
 # Stands for gh's message about a failed request whose path is percent-encoded (``LiveGitHub._call``).
 ENCODED_PATH_NOTE = "gh's message is left out, as it may quote the percent-encoded path"
 ACTIONS_APP = "github-actions"  # the slug of the GitHub App that owns Actions check runs
@@ -954,6 +959,60 @@ def redact(value: JsonValue, secrets: Sequence[str]) -> JsonValue:
     return value
 
 
+def redact_stream(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_TRANSCRIPT) -> str:
+    """Redact an agent's output stream (``redact_transcript``), after the reply inside each stream-json event.
+
+    An agent run with a tool-call transcript (``claude -p --output-format stream-json --verbose``) prints its reply as
+    a JSON string inside an event: the ``result`` event, and the text of the ``assistant`` event that carries it. The
+    reply's Result fences are then within a string literal, where ``_decoded_blocks`` cannot find them, and prose
+    redaction decodes the literal but not the fenced JSON inside it, so a secret spelled with JSON escapes in a Result
+    field would be stored. Each such string is therefore decoded and redacted as an output stream itself, its Result
+    blocks decoded and redacted (``redact_transcript``), and its event written again (``_redacted_event``), before the
+    stream as a whole is redacted.
+
+    Returns:
+        The redacted stream, with no secret left in it, in a Result block of a reply that an event holds included.
+    """
+    lines = re.findall(r"[^\n]*\n|[^\n]+", text)
+    return redact_transcript("".join(_redacted_event(line, secrets, limit) for line in lines), secrets, limit)
+
+
+def _redacted_event(line: str, secrets: Sequence[str], limit: int) -> str:
+    """Return a stream-json event line with the reply strings it holds redacted (``redact_stream``), or it as it is.
+
+    Returns:
+        The event written again (ASCII-only, with the line's own end) when a reply string in it changed, else the line.
+    """
+    try:
+        event: object = json.loads(line) if line.startswith("{") else None
+    except (ValueError, RecursionError):
+        return line
+    if not isinstance(event, dict):
+        return line
+    changed = False
+    for holder, key in _reply_strings(cast("JsonObject", event)):
+        redacted = redact_transcript(cast("str", holder[key]), secrets, limit)
+        changed |= redacted != holder[key]
+        holder[key] = redacted
+    if not changed:
+        return line
+    body = line.rstrip("\r\n")
+    return json.dumps(event) + line[len(body) :]
+
+
+def _reply_strings(event: JsonObject) -> Iterator[tuple[JsonObject, str]]:
+    """Yield each object of a stream-json event that holds the agent's reply, and the key of the reply in it.
+
+    Yields:
+        The ``result`` event and ``result``, and each text block of an ``assistant`` event's message and ``text``.
+    """
+    if event.get("type") == "result" and isinstance(event.get("result"), str):
+        yield event, "result"
+    for block in message_blocks(event):
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            yield block, "text"
+
+
 def redact_transcript(text: str, secrets: Sequence[str], limit: int = MAX_SAVED_TRANSCRIPT) -> str:
     r"""Redact an agent's output stream, decoding what it wrote as JSON before secrets are looked for in it.
 
@@ -1666,20 +1725,62 @@ def redact_report(report: JsonObject, secrets: Sequence[str]) -> JsonObject:
 
     The top-level keys are the report's fixed schema, and the scenario ID, run ID, and outcome are values the harness
     set itself (the summary and the exit status are computed from them), so a passed value that happens to equal one of
-    them (``--agent-env`` can name any setting) cannot remove them. Every other field, which holds what the agent
+    them (``--agent-env`` can name any setting) cannot remove them. The transcript audit (``AUDIT_FIELD``) keeps its
+    keys, skill names, and kinds of contamination for the same reason, which the outcome line reads back by name, and
+    only its contamination matches are redacted (``_redacted_audit``). Every other field, which holds what the agent
     reported and what was read from GitHub, is redacted in keys and values.
 
     Returns:
         The redacted report.
     """
-    return {key: value if key in HARNESS_REPORT_FIELDS else redact(value, secrets) for key, value in report.items()}
+    return {key: _redacted_field(key, value, secrets) for key, value in report.items()}
+
+
+def _redacted_field(key: str, value: JsonValue, secrets: Sequence[str]) -> JsonValue:
+    """Return one field of a report redacted, a harness field as it is, and the transcript audit by ``_redacted_audit``.
+
+    Returns:
+        The redacted value.
+    """
+    if key in HARNESS_REPORT_FIELDS:
+        return value
+    if key == AUDIT_FIELD:
+        return _redacted_audit(cast("JsonObject", value), secrets)
+    return redact(value, secrets)
+
+
+def _redacted_audit(audit: JsonObject, secrets: Sequence[str]) -> JsonObject:
+    """Redact a transcript audit's contamination matches, leaving its keys, skill names, and kinds (``AUDIT_FIELD``).
+
+    Returns:
+        The audit with the same keys, ``skills_opened`` and ``adherence`` as they are, and each match redacted.
+    """
+    contamination = cast("JsonObject", audit["contamination"])
+    return {**audit, "contamination": {kind: redact(matches, secrets) for kind, matches in contamination.items()}}
+
+
+def _audit_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
+    """Return whether a string within a transcript audit (``path`` leads to it from the audit) is the harness's own.
+
+    Returns:
+        True for a key of the audit, a skill name in ``skills_opened``, and a kind of contamination.
+    """
+    match path:
+        case (_,):
+            return is_key
+        case ("skills_opened", int()):
+            return not is_key
+        case ("contamination", _):
+            return is_key
+        case _:
+            return False
 
 
 def report_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
     """Return whether a string of a report is one the harness owns: a key of the report or a ``HARNESS_REPORT_FIELDS``.
 
     It is told by where the string is, not by its text: an outside value spelled like one of them (a failure that
-    reads ``failures``) is redacted like any other.
+    reads ``failures``) is redacted like any other. Within the transcript audit, ``_audit_kept`` decides.
 
     Args:
         path: The keys and indexes that lead to the string from the top of the report (``_string_positions``).
@@ -1688,13 +1789,16 @@ def report_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
     Returns:
         Whether ``dumps_redacted`` leaves the string as it is in ``report.json``.
     """
+    if len(path) > 1 and path[0] == AUDIT_FIELD:
+        return _audit_kept(path[1:], is_key)
     return len(path) == 1 and (is_key or path[0] in HARNESS_REPORT_FIELDS)
 
 
 def summary_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
     """Return whether a string of the summary is the harness's own: a scenario ID, a key of its entry, or its outcome.
 
-    The failures are a redacted report's, written again; like ``report_kept``, the position decides, not the text.
+    The failures are a redacted report's, written again; like ``report_kept``, the position decides, not the text
+    (``_audit_kept`` within the transcript audit).
 
     Args:
         path: The keys and indexes that lead to the string from the top of the summary (``_string_positions``).
@@ -1708,6 +1812,8 @@ def summary_kept(path: tuple[str | int, ...], is_key: bool) -> bool:
             return is_key
         case (_, member):
             return is_key or member == "outcome"
+        case (_, member, *rest) if member == AUDIT_FIELD:
+            return _audit_kept(tuple(rest), is_key)
         case _:
             return False
 
@@ -2599,10 +2705,15 @@ def _require_blinded(prompt: str, target: Target, branches: Iterable[str]) -> No
         raise ValueError(problem)
 
 
-def _audit(transcript: str, args: argparse.Namespace, report: JsonObject) -> None:
-    """Record the transcript audit in the report, and contamination as a failure of the scenario."""
-    audit = audit_transcript(transcript, host_repositories(args.host_repo))
-    report["transcript_audit"] = audit
+def _audit(transcript: str, args: argparse.Namespace, report: JsonObject, out: Path) -> None:
+    """Record the transcript audit in the report, and contamination as a failure of the scenario.
+
+    The protected locations of the audit are the harness's ``eval`` directory (the scenario definitions and the harness)
+    and the resolved ``--out`` (``out``); not the whole checkout, under which the scratch directory may lie.
+    """
+    protected = [str(HARNESS_ROOT / "eval"), str(out.resolve())]
+    audit = audit_transcript(transcript, host_repositories(args.host_repo), protected)
+    report[AUDIT_FIELD] = audit
     if contamination := cast("JsonObject", audit["contamination"]):
         found = "; ".join(f"{kind}: {', '.join(matches)}" for kind, matches in contamination.items())
         report["failures"].append(f"the transcript shows the agent reaching for the expectations ({found})")
@@ -2681,8 +2792,8 @@ def _execute(
         failures.append(f"the agent exited with status {proc.returncode}")
     if args.save_transcripts:  # the raw output of an agent that holds a token; stored only on request, redacted
         for name, text in (("agent-output.txt", proc.stdout), ("agent-stderr.txt", proc.stderr)):
-            write_output(out_dir, name, redact_transcript(text, secrets))
-        _audit(f"{proc.stdout}\n{proc.stderr}", args, report)
+            write_output(out_dir, name, redact_stream(text, secrets))
+        _audit(f"{proc.stdout}\n{proc.stderr}", args, report, out_root)
 
     live = target.github.snapshot(state.prs)
     report["live"] = live
@@ -3274,7 +3385,7 @@ def _run_scenarios(
         emit(f"{report['outcome']:5s} {label}")
         for failure in report["failures"]:
             emit(f"      {failure}")
-        if audit := report.get("transcript_audit"):
+        if audit := report.get(AUDIT_FIELD):
             opened = ", ".join(audit["skills_opened"]) or "none"
             emit(
                 f"      transcript: adherence {audit['adherence']} (skills opened: {opened}), "
@@ -3287,8 +3398,8 @@ def _run_scenarios(
 
 def _summary_entry(report: JsonObject) -> JsonObject:
     entry: JsonObject = {"outcome": report["outcome"], "failures": report["failures"]}
-    if "transcript_audit" in report:
-        entry["transcript_audit"] = report["transcript_audit"]
+    if AUDIT_FIELD in report:
+        entry[AUDIT_FIELD] = report[AUDIT_FIELD]
     return entry
 
 

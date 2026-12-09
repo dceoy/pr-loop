@@ -1864,6 +1864,50 @@ class TestProxyAndJsonRedaction:
         assert spelling not in transcript
         assert self.ESCAPED_WORD not in json.dumps(result_block(transcript), ensure_ascii=False)
 
+    @pytest.mark.parametrize("spelling", SPELLINGS)
+    def test_a_result_inside_stream_json_events_is_redacted_in_the_stored_transcript(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+    ) -> None:
+        """The reply is a JSON string in the ``result`` event and the ``assistant`` text, so its fences are inside it.
+
+        Each event's reply is decoded, its Result redacted as a stored Result is, and the event written again; the
+        stored stream stays one event per line, and the run is graded on the reply as the agent wrote it.
+        """
+        monkeypatch.setenv("MODEL_AUTH", self.ESCAPED_WORD)
+
+        def streaming(_fake: FakeGh, prompt: str) -> str:
+            entries = [pr_entry(i, pr=ref) for i, ref in enumerate(pr_refs(prompt), start=1)]
+            reply = agent_output(result_of(entries, outstanding=["key PLACEHOLDER rejected"]))
+            reply = reply.replace("PLACEHOLDER", spelling)  # written as the agent wrote it, not by json.dumps
+            events = [
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}},
+                {"type": "result", "result": reply},
+            ]
+            return "".join(json.dumps(event) + "\n" for event in events)
+
+        fake.agent = streaming
+        args = run_args(tmp_path, agent_env=["MODEL_AUTH"], save_transcripts=True)
+        report = e2e.run_scenario(load_all(["stale-head"])[0], args, TOKENS, "run5s")
+        assert report["result"]["outstanding"] == ["key [REDACTED] rejected"]
+        transcript = (tmp_path / "stale-head" / "agent-output.txt").read_text(encoding="utf-8")
+        assistant, result = (json.loads(line) for line in transcript.splitlines())
+        for reply in (assistant["message"]["content"][0]["text"], result["result"]):
+            assert result_block(reply)["outstanding"] == ["key [REDACTED] rejected"]
+            assert self.ESCAPED_WORD not in json.dumps(result_block(reply), ensure_ascii=False)
+            assert spelling not in reply
+
+    def test_stream_lines_without_a_reply_are_stored_as_they_are(self) -> None:
+        """Events that hold no reply, lines that are not events, and an unchanged reply keep their own text."""
+        lines = [
+            '{"type": "system", "subtype": "init"}\n',
+            "not json {\n",
+            '{"type": "result", "result": "done"}\r\n',
+            "[1, 2]\n",
+            '{"broken": \n',
+            '{"type": "assistant", "message": {"content": ["x", {"type": "tool_use", "input": {}}]}}',
+        ]
+        assert e2e.redact_stream("".join(lines), ["s3cr3t-value"]) == "".join(lines)
+
     @pytest.mark.parametrize("value", ['say "hi"/bye\\now', "café/☃-value"], ids=["escapes", "non-ascii"])
     def test_every_json_spelling_of_a_secret_is_redacted(self, value: str) -> None:
         """ASCII-only or not, with ``/`` escaped or not: each JSON string of the secret becomes ``"[REDACTED]"``."""
@@ -3652,8 +3696,18 @@ class TestBlinding:
     ) -> None:
         """Reading the scenario definitions or the host repository fails a run that is otherwise correct."""
         set_tokens(monkeypatch, E2E_GH_TOKEN="author")
-        fake.agent = conforming_failed_ci
-        fake.agent_stderr = "gh api repos/host/harness/contents/eval/scenarios/03-failed-ci.json"
+
+        def reaching(remote: FakeGh, prompt: str) -> str:
+            command = "gh api repos/host/harness/contents/eval/scenarios/03-failed-ci.json"
+            tool_use = {"type": "tool_use", "name": "Bash", "input": {"command": command}}
+            events = [
+                {"type": "assistant", "message": {"content": [tool_use]}},
+                {"type": "result", "result": conforming_failed_ci(remote, prompt)},
+            ]
+            return "".join(json.dumps(event) + "\n" for event in events)
+
+        fake.agent = reaching
+        fake.agent_stderr = "eval/scenarios/01-stale-head.json in plain output is not a tool call"
         out = tmp_path / "out"
         argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--save-transcripts"]
         assert e2e.main([*argv, "--scenario", "failed-ci"]) == 1
@@ -3666,6 +3720,48 @@ class TestBlinding:
         )
         assert report["failures"] == [expected]
         assert "skills opened: none), contamination found" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("value", ["adherence", "skills_opened", "contamination", "pr-loop", "harness code"])
+    def test_a_passed_value_equal_to_an_audit_field_leaves_the_audit_intact(
+        self,
+        fake: FakeGh,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        value: str,
+    ) -> None:
+        """A setting passed with ``--agent-env`` may equal an audit key, a skill name, or a kind of contamination.
+
+        The audit keeps them, so the outcome line reads it back and the run ends with its normal status.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        monkeypatch.setenv("AUDIT_SETTING", value)
+
+        def streaming(remote: FakeGh, prompt: str) -> str:
+            calls = [
+                {"type": "tool_use", "name": "Skill", "input": {"skill": "pr-loop"}},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "python eval/harness/e2e.py"}},
+            ]
+            events = [
+                {"type": "assistant", "message": {"content": calls}},
+                {"type": "result", "result": conforming_failed_ci(remote, prompt)},
+            ]
+            return "".join(json.dumps(event) + "\n" for event in events)
+
+        fake.agent = streaming
+        out = tmp_path / "out"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--save-transcripts"]
+        assert e2e.main([*argv, "--scenario", "failed-ci", "--agent-env", "AUDIT_SETTING"]) == 1
+        assert "transcript: adherence True (skills opened: pr-loop), contamination found" in capsys.readouterr().out
+        audit: JsonObject = {
+            "skills_opened": ["pr-loop"],
+            "adherence": True,
+            "contamination": {"harness code": ["e2e.py", "eval/harness"]},
+        }
+        report = json.loads((out / "failed-ci" / "report.json").read_text(encoding="utf-8"))
+        assert report["transcript_audit"] == audit
+        summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        assert summary["failed-ci"]["transcript_audit"] == audit
 
     def test_without_saved_transcripts_there_is_no_audit(self, fake: FakeGh, tmp_path: Path) -> None:
         """The audit needs the transcript, so a run that does not keep it reports none."""
