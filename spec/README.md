@@ -72,6 +72,16 @@ Model-Impact: none — <concrete reason the other side is unaffected>
 
 Use the table above to name both sides, and update it when the correspondence changes. The check re-runs when the PR description is edited. `check-model-impact.py --self-test` (run by `qa.sh` and CI) covers its parsing rules.
 
+### Vacuity check after a property change
+
+Neither check, nor a passing TLC run, shows that a property can still fail: a weakened or mis-stated invariant or action property passes trivially. When you add or edit a property in `PrLoop.tla` (or in a `.cfg`), finish with a mutation check once TLC passes:
+
+1. Temporarily inject a deliberate violation of that property into the model: remove or weaken the guard it depends on, so an action can reach the state an invariant forbids or take the step an action or temporal property forbids.
+2. Run TLC with each configuration that checks the property and confirm that it now fails on that property (`Invariant <Name> is violated`, or a violated action or temporal property naming it), not on a parse error or another check.
+3. Revert the mutation (`git diff spec/` shows only your intended change) and confirm that TLC passes again on both configurations.
+
+Never commit the mutated model. Record the mutation, the failing TLC message, and the clean re-run in the PR that adds or edits the property. If TLC still passes in step 2, the property is vacuous or does not say what it should; fix it before merging. For example, removing `/\ ~awaitingReReview` from `TriageComplete` makes TLC with `PrLoop.cfg` report `Invariant SuccessNotAwaitingReReview is violated`, and restoring it makes TLC pass again.
+
 ## Out of scope
 
 GitHub API race semantics (ETags, expected-SHA updates), multi-PR graphs, CI remediation, and review reuse provenance are abstracted away.
