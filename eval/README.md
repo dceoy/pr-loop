@@ -13,6 +13,10 @@ It is outside `skills/`, so the distributed skill package is unaffected. Runs ar
 | `harness/scenario.py`                  | Scenario validation and the fixture engine (local git plus a GitHub backend).                              |
 | `harness/result.py`                    | Result parsing, the report instructions appended to the prompt, and the assertion engine.                  |
 | `harness/probe.py`                     | Grader probe run in the sandbox: imports a module of a PR's head and reports what one call returns.        |
+| `harness/budget.py`                    | Byte budgets of `skills/**/*.md`; writes and checks `skill-bytes.json`.                                    |
+| `harness/ablation.py`                  | Pre-registered clause ablation of one skill file: `check`, `prepare`, and `decide`.                        |
+| `skill-bytes.json`                     | The committed byte-budget report.                                                                          |
+| `ablations/*.json`                     | Pre-registered ablation plans, one per skill file.                                                         |
 | `../tests/test_harness.py`             | Offline self-test: fixtures build, a conforming run passes, and each scenario's target defect is detected. |
 | `../.github/workflows/pr-loop-e2e.yml` | Manually dispatched workflow that runs the scenarios.                                                      |
 
@@ -138,6 +142,36 @@ Run **pr-loop E2E evaluation** from the Actions tab. Inputs: space-separated `sc
 | Variable | `E2E_AGENT_COMMAND`       | Optional override of the agent command.                                                                                                                                                                                                                                          |
 
 For a fine-grained token on a private repository, also grant Commit statuses: read — it is separate from Checks, and the harness reads `/commits/{sha}/statuses` for every scenario's CI evidence — and Actions: read, which the harness needs to look up the workflow file of each GitHub Actions check run (`/actions/runs?check_suite_id=...`).
+
+## Skill prose budgets and ablation
+
+The skills are dense agent-facing prose. What code can enforce is enforced by `check-consistency.py` and `check-model-impact.py`; whether a surviving clause changes what the agent does is measured here, outside the distributed `skills/`.
+
+### Byte budgets
+
+`skill-bytes.json` lists every `skills/**/*.md` file with its size in bytes and its budget, and the total. Regenerate it after any prose change and commit it with the change, so the new sizes show in review:
+
+```sh
+python3 eval/harness/budget.py write   # measure again; keeps existing budgets, a new file gets its size
+python3 eval/harness/budget.py check   # qa.sh and CI: fails when the report is stale or a budget is exceeded
+```
+
+Budgets start at the current sizes. A budget is raised only by editing `skill-bytes.json` by hand in the change that needs the room, so growth is a decision a reviewer sees, not a side effect; a pruned clause lowers the size, and its budget can be lowered with it.
+
+### Ablation pass
+
+A pass removes (or, with a clause's `replacement`, neutralises) one clause of one skill file at a time and compares the agent's behaviour with the unablated tree under the blinded, repeated, paired runs above. The plan is written and committed before any run (`ablations/<name>.json`): the file, the scenarios that judge it, the number of trials (at least 2), and every clause with its exact text and the hypothesis of what it changes. `check` requires the clauses to occur once each, not to overlap, and together to cover every prose line of the file (headings and fenced code aside), so a pass is complete.
+
+```sh
+python3 eval/harness/ablation.py check eval/ablations/ci-evidence.json
+python3 eval/harness/ablation.py prepare eval/ablations/ci-evidence.json --into ABLATION-HOMES   # prints one run per clause
+# run each printed command (paired: baseline home vs. the clause's home, --trials from the plan, --out RESULTS/<clause>)
+python3 eval/harness/ablation.py decide eval/ablations/ci-evidence.json --results RESULTS --record eval/ablations/ci-evidence.record.json
+```
+
+`decide` applies the rule fixed in `harness/ablation.py` to each clause's `trials.json`: **keep** when removing the clause lowered the passing trials of any scenario (a measured effect); **prune** only when every planned scenario ran at least 2 trials per arm, the baseline passed all of them (so the scenario could show harm), and the variant passed as many; **undecided** otherwise (too few trials, a missing scenario, or an unstable baseline), and the clause stays; **pending** without results. No clause is pruned on a single trial. Commit the record with the trial evidence it lists, and make each prune or keep in the change that owns the clause, citing the record.
+
+`ablations/ci-evidence.json` is the first plan: a full pass over `skills/pr-feedback-triage/references/ci-evidence.md`, one clause per sentence, judged by `failed-ci`, `clean-pr`, and `stale-head` with 3 trials per arm. Update a plan when its file changes; `check` (and `prepare`) refuse a plan whose clauses no longer match the file.
 
 ## Constraints
 
