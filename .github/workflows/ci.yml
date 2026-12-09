@@ -71,37 +71,6 @@ jobs:
         run: >
           python3 .agents/skills/local-qa/scripts/check-model-impact.py
           --base "${BASE_SHA}" --head "${HEAD_SHA}"
-  e2e-harness-selftest:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
-        with:
-          version: "0.13.8"
-          enable-cache: false
-      - name: Install the dependencies pinned in uv.lock
-        run: uv sync --frozen
-      - name: Install bubblewrap for the grader sandbox
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          # Ubuntu 24.04 denies unprivileged user namespaces to unconfined programs; bwrap needs one.
-          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - name: Validate E2E scenarios and self-test the harness offline
-        env:
-          E2E_REQUIRE_SANDBOX: '1'
-        run: |
-          uv run --frozen python eval/harness/e2e.py validate
-          uv run --frozen pytest -v
   tla-model-check:
     permissions:
       contents: read
@@ -154,7 +123,6 @@ jobs:
       - github-actions-lint-and-scan
       - markdown-lint
       - docs-consistency-lint
-      - e2e-harness-selftest
       - python-lint-and-scan
       - python-test
       - tla-model-check

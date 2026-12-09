@@ -130,9 +130,9 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage
 
 See each linked `SKILL.md` for its standalone contract and `skills/pr-loop/SKILL.md` for composite orchestration.
 
-## End-to-end evaluation
+## Skill prose budgets
 
-[`eval/`](eval/README.md) holds a manually dispatched scenario evaluation that runs `pr-loop` against pull requests prepared in disposable test repositories and asserts its Result contract. It lives outside `skills/`, so the distributed skill package is unaffected.
+[`eval/`](eval/README.md) tracks the byte size of `skills/**/*.md` against per-file budgets; CI and `qa.sh` fail when the committed report is stale or a budget is exceeded. It lives outside `skills/`, so the distributed skill package is unaffected.
 
 ## Background
 

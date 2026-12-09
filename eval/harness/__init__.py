@@ -1,1 +1,1 @@
-"""Offline self-test harness for the pr-loop E2E evaluation."""
+"""Maintainer-side checks of the pr-loop skill prose."""
