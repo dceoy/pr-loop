@@ -83,6 +83,8 @@ class FakeGh:
         self.pull_branches: dict[int, tuple[str, str]] = {}
         self.pull_overrides: dict[int, JsonObject] = {}
         self.reviews: dict[int, list[JsonObject]] = {}
+        # Inline review comments and conversation comments by PR number; none unless a test (or its agent) adds them.
+        self.comments: dict[tuple[str, int], list[JsonObject]] = {}
         self.checks_by_sha: dict[str, list[JsonObject]] = {}
         self.behind_by = 0
         self.fail_method = ""
@@ -213,6 +215,7 @@ class FakeGh:
             ("POST", r"/pulls$", self._open_pr),
             ("POST", r"/reviews$", self._submit_review),
             ("GET", r"/reviews\?", self._reviews),
+            ("GET", r"/(pulls|issues)/\d+/comments\?", self._comments),
             ("GET", r"/compare/", lambda _path, _tok: {"behind_by": self.behind_by}),
             ("GET", r"/check-runs", self._check_runs),
             ("GET", r"/actions/runs\?check_suite_id=", self._workflow_runs),
@@ -275,6 +278,10 @@ class FakeGh:
         if number in self.reviews:
             return self.reviews[number]
         return [{"id": 1, "user": {"login": "reviewer-user"}, "state": "APPROVED", "commit_id": HEAD_SHA, "body": None}]
+
+    def _comments(self, path: str, _token: str) -> JsonValue:
+        kind, number = path.split("/")[-3:-1]
+        return self.comments.get((kind, int(number)), [])
 
     def _workflow_runs(self, path: str, _token: str) -> JsonValue:
         suite = int(path.rsplit("=", 1)[1])

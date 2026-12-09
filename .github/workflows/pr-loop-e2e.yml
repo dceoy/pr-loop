@@ -23,6 +23,16 @@ on:
         type: boolean
         required: false
         default: false
+      trials:
+        description: Run each scenario this many times and report per-trial outcomes and pass^k
+        type: number
+        required: false
+        default: 1
+      baseline-ref:
+        description: Paired mode - branch or tag whose skills/ is the baseline; this commit's skills/ is the variant
+        type: string
+        required: false
+        default: ''
 permissions: {}
 concurrency:
   group: pr-loop-e2e-${{ github.repository }}
@@ -74,6 +84,22 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/agent-home/.claude/skills"
           cp -R skills/issue-to-pr skills/pr-review skills/pr-feedback-triage skills/pr-loop \
             "${RUNNER_TEMP}/agent-home/.claude/skills/"
+      - name: Install the baseline skills for paired mode
+        if: inputs.baseline-ref != ''
+        env:
+          BASELINE_REF: ${{ inputs.baseline-ref }}
+        run: |
+          if [[ ! "${BASELINE_REF}" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ ]]; then
+            echo "baseline-ref must be a branch or tag name" >&2
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "refs/heads/${BASELINE_REF}:refs/remotes/baseline/head" \
+            || git fetch --no-tags --depth=1 origin "refs/tags/${BASELINE_REF}:refs/remotes/baseline/head"
+          mkdir -p "${RUNNER_TEMP}/baseline-src" "${RUNNER_TEMP}/baseline-home/.claude/skills"
+          git archive refs/remotes/baseline/head skills | tar -x -C "${RUNNER_TEMP}/baseline-src"
+          for skill in issue-to-pr pr-review pr-feedback-triage pr-loop; do
+            cp -R "${RUNNER_TEMP}/baseline-src/skills/${skill}" "${RUNNER_TEMP}/baseline-home/.claude/skills/"
+          done
       - name: Stop Docker before the agent runs
         # The runner user is in the docker group, and Docker's socket would let the agent start a root container
         # outside its sandbox that outlives it; no scenario needs Docker on the runner.
@@ -92,6 +118,8 @@ jobs:
           TARGET_REPO: ${{ inputs.target-repo }}
           KEEP: ${{ inputs.keep }}
           SAVE_TRANSCRIPTS: ${{ inputs.save-transcripts }}
+          TRIALS: ${{ inputs.trials }}
+          BASELINE_REF: ${{ inputs.baseline-ref }}
         run: |
           args=()
           for scenario in ${SCENARIOS}; do
@@ -108,12 +136,18 @@ jobs:
           if [[ "${SAVE_TRANSCRIPTS}" == 'true' ]]; then
             args+=(--save-transcripts)
           fi
+          args+=(--trials "${TRIALS}")
+          if [[ -n "${BASELINE_REF}" ]]; then
+            # Paired mode: the baseline ref's skills are --agent-home, this commit's skills the variant.
+            args+=(--agent-home "${RUNNER_TEMP}/baseline-home" --variant-home "${RUNNER_TEMP}/agent-home")
+          else
+            args+=(--agent-home "${RUNNER_TEMP}/agent-home")
+          fi
           # The agent sandbox shows only the system directories of the host; share where npm installed the agent and
           # where node is (both usually under /usr/local), and pass the agent's own credential by name.
           node_prefix="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
           python3 eval/harness/e2e.py run \
             --agent-cmd "${AGENT_CMD}" \
-            --agent-home "${RUNNER_TEMP}/agent-home" \
             --agent-bind "$(npm prefix -g)" \
             --agent-bind "${node_prefix}" \
             --agent-env CLAUDE_CODE_OAUTH_TOKEN \

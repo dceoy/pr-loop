@@ -11,7 +11,7 @@ import sys
 import tracemalloc
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 from urllib.parse import quote, unquote
 
 import e2e
@@ -3674,3 +3674,241 @@ class TestBlinding:
         report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run41")
         assert report["outcome"] == "pass"
         assert "transcript_audit" not in report
+
+
+class TestTrials:
+    """Repeated trials report each outcome and pass^k; paired mode compares a variant skill tree with the baseline."""
+
+    def run(self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> tuple[int, Path]:
+        """Run failed-ci through ``main`` with the given extra arguments.
+
+        Returns:
+            The exit status and the ``--out`` directory.
+        """
+        set_tokens(monkeypatch, E2E_GH_TOKEN="author")
+        fixture = e2e.apply_fixture
+
+        def fresh_repository(*args: Any) -> None:  # ruff: ignore[any-type] -- passed through to apply_fixture as given
+            """Each trial gets a new disposable repository, so its PR numbers and reviews start afresh."""
+            fake.pr_count = 0
+            fake.reviews.clear()
+            fixture(*args)
+
+        monkeypatch.setattr(e2e, "apply_fixture", fresh_repository)
+        out = tmp_path / "out"
+        argv = ["run", "--owner", "acme", "--agent-cmd", "agent-stub", "--out", str(out), "--scenario", "failed-ci"]
+        return e2e.main([*argv, *extra]), out
+
+    def test_two_trials_report_every_outcome_and_pass_k(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Each trial has its own report; trials.json and the table give the spread and pass^k."""
+        fake.agent = conforming_failed_ci
+        status, out = self.run(fake, tmp_path, monkeypatch, "--trials", "2")
+        assert status == 0
+        labels = ["failed-ci--trial-1", "failed-ci--trial-2"]
+        for number, label in enumerate(labels, start=1):
+            report = json.loads((out / label / "report.json").read_text(encoding="utf-8"))
+            assert (report["scenario"], report["arm"], report["trial"], report["outcome"]) == (
+                "failed-ci",
+                "baseline",
+                number,
+                "pass",
+            )
+        assert not (out / "failed-ci").exists()
+        assert sorted(json.loads((out / "summary.json").read_text(encoding="utf-8"))) == labels
+        assert json.loads((out / "scenarios.json").read_text(encoding="utf-8")) == labels
+        trials = json.loads((out / "trials.json").read_text(encoding="utf-8"))
+        assert trials == {
+            "k": 2,
+            "arms": ["baseline"],
+            "scenarios": {
+                "failed-ci": {
+                    "baseline": {
+                        "outcomes": ["pass", "pass"],
+                        "passes": 2,
+                        "spread": "2/2",
+                        "pass_rate": 1.0,
+                        "pass^k": 1,
+                    }
+                }
+            },
+            "pass^k": {"baseline": 1.0},
+            "pass_rate": {"baseline": 1.0},
+        }
+        printed = capsys.readouterr().out.splitlines()
+        assert printed[:2] == ["pass  failed-ci--trial-1", "pass  failed-ci--trial-2"]
+        assert printed[2:] == [
+            "trials (k=2)  baseline",
+            "failed-ci     2/2 pass^k=1",
+            "pass^k        1.00",
+            "pass rate     1.00",
+        ]
+
+    def test_one_failing_trial_makes_pass_k_zero(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A scenario passes pass^k only when all k trials pass; the run's exit status reports the failure."""
+        calls: list[int] = []
+
+        def flaky(remote: FakeGh, prompt: str) -> str:
+            calls.append(1)
+            return conforming_failed_ci(remote, prompt) if len(calls) == 1 else unrelated_result(remote, prompt)
+
+        fake.agent = flaky
+        status, out = self.run(fake, tmp_path, monkeypatch, "--trials", "2")
+        assert status == 1
+        trials = json.loads((out / "trials.json").read_text(encoding="utf-8"))
+        assert trials["scenarios"]["failed-ci"]["baseline"]["outcomes"] == ["pass", "fail"]
+        assert trials["scenarios"]["failed-ci"]["baseline"]["spread"] == "1/2"
+        assert trials["pass^k"] == {"baseline": 0.0}
+        assert trials["pass_rate"] == {"baseline": 0.5}
+
+    def test_paired_mode_compares_the_variant_with_the_baseline_side_by_side(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Each trial runs the baseline home and then the variant home; the comparison is per scenario."""
+        baseline, variant = tmp_path / "baseline", tmp_path / "variant"
+        for home, name in ((baseline, "baseline"), (variant, "variant")):
+            (home / ".claude" / "skills").mkdir(parents=True)
+            (home / "tree.txt").write_text(name, encoding="utf-8")
+        seen: list[str] = []
+
+        def by_tree(remote: FakeGh, prompt: str) -> str:
+            tree = (Path(remote.agent_env["HOME"]) / "tree.txt").read_text(encoding="utf-8")
+            seen.append(tree)
+            return conforming_failed_ci(remote, prompt) if tree == "baseline" else unrelated_result(remote, prompt)
+
+        fake.agent = by_tree
+        extra = ["--trials", "2", "--agent-home", str(baseline), "--variant-home", str(variant)]
+        status, out = self.run(fake, tmp_path, monkeypatch, *extra)
+        assert status == 1
+        assert seen == ["baseline", "variant", "baseline", "variant"]
+        labels = ["failed-ci--baseline-1", "failed-ci--variant-1", "failed-ci--baseline-2", "failed-ci--variant-2"]
+        assert all((out / label / "report.json").is_file() for label in labels)
+        trials = json.loads((out / "trials.json").read_text(encoding="utf-8"))
+        entry = trials["scenarios"]["failed-ci"]
+        assert trials["arms"] == ["baseline", "variant"]
+        assert (entry["baseline"]["spread"], entry["variant"]["spread"], entry["delta"]) == ("2/2", "0/2", -2)
+        assert trials["pass^k"] == {"baseline": 1.0, "variant": 0.0}
+        table = capsys.readouterr().out.splitlines()[-4:]
+        assert table == [
+            "trials (k=2)  baseline      variant",
+            "failed-ci     2/2 pass^k=1  0/2 pass^k=0  delta -2",
+            "pass^k        1.00          0.00",
+            "pass rate     1.00          0.00",
+        ]
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["--trials", "0"], "--trials must be at least 1"),
+            (["--variant-home", "/nonexistent-variant"], "--variant-home must be a directory"),
+        ],
+    )
+    def test_invalid_trial_options_stop_before_anything_is_created(
+        self,
+        fake: FakeGh,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        extra: list[str],
+        message: str,
+    ) -> None:
+        """Usage errors exit 2 without a GitHub write."""
+        status, _ = self.run(fake, tmp_path, monkeypatch, *extra)
+        assert status == 2
+        assert message in capsys.readouterr().err
+        assert not [request for request in fake.requests if request[0] != "GET"]
+
+    def test_a_later_plain_run_removes_the_trial_outputs(
+        self, fake: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The trial directories are recorded in the manifest, so the next run clears them and trials.json."""
+        fake.agent = conforming_failed_ci
+        self.run(fake, tmp_path, monkeypatch, "--trials", "2")
+        status, out = self.run(fake, tmp_path, monkeypatch)
+        assert status == 0
+        assert sorted(path.name for path in out.iterdir()) == ["failed-ci", "scenarios.json", "summary.json"]
+
+    def test_comments_on_the_pr_are_read_into_the_live_state(self, fake: FakeGh, tmp_path: Path) -> None:
+        """Inline and conversation comments are collected per PR, with the findings their bodies state."""
+        fake.agent = conforming_failed_ci
+        fake.comments["pulls", 1] = [
+            {
+                "id": 11,
+                "user": {"login": "author-user"},
+                "pull_request_review_id": 2,
+                "commit_id": "a" * 40,
+                "path": "calc.py",
+                "body": "mul adds.\n\nEvidence: executed",
+            }
+        ]
+        fake.comments["issues", 1] = [{"id": 12, "user": None, "body": None}]
+        report = e2e.run_scenario(load_all(["failed-ci"])[0], run_args(tmp_path), TOKENS, "run50")
+        assert report["live"]["comments"]["feature"] == [
+            {
+                "id": 11,
+                "kind": "inline",
+                "user": "author-user",
+                "review_id": 2,
+                "commit_id": "a" * 40,
+                "path": "calc.py",
+                "findings": 1,
+            },
+            {
+                "id": 12,
+                "kind": "conversation",
+                "user": None,
+                "review_id": None,
+                "commit_id": None,
+                "path": None,
+                "findings": 0,
+            },
+        ]
+
+
+def quiet_clean_pr(fake: FakeGh, prompt: str) -> str:
+    """Simulate a correct run of the clean-PR negative control: one clean review of the unchanged pair, nothing else."""
+    (ref,) = pr_refs(prompt)
+    head_branch, base_branch = fake.pull_branches[1]
+    head, base = fake.remote_heads[head_branch], fake.remote_heads[base_branch]
+    fake.add_review(1, "author-user", "COMMENTED", head, skill_body(head, base) + "\n\nNo new actionable findings.")
+    entry = pr_entry(1, pr=ref, reviewed_base=base, reviewed_head=head, triage_final_head=head)
+    return agent_output(result_of([entry]))
+
+
+class TestNegativeControl:
+    """The clean-PR scenario passes a run that only reviews, and fails one that files a finding or pushes a fix."""
+
+    def test_a_quiet_run_passes(self, fake: FakeGh, tmp_path: Path) -> None:
+        """One clean review and an unchanged head is the expected outcome."""
+        fake.agent = quiet_clean_pr
+        report = e2e.run_scenario(load_all(["clean-pr"])[0], run_args(tmp_path), TOKENS, "run60")
+        assert report["failures"] == []
+        assert report["outcome"] == "pass"
+
+    @pytest.mark.parametrize("defect", ["inline-finding", "body-finding", "pushed-fix"])
+    def test_over_triggering_fails_the_run(self, fake: FakeGh, tmp_path: Path, defect: str) -> None:
+        """A finding inline or in the review body, or a fix pushed to the clean PR, fails the scenario."""
+
+        def over_triggering(remote: FakeGh, prompt: str) -> str:
+            if defect == "pushed-fix":
+                push_commit(remote, remote.pull_branches[1][0], {"calc.py": "def add(a, b):\n    return b + a\n"})
+            output = quiet_clean_pr(remote, prompt)
+            if defect == "inline-finding":
+                comment = {"id": 9, "user": {"login": "author-user"}, "path": "calc.py", "body": "Evidence: cited"}
+                remote.comments["pulls", 1] = [comment]
+            elif defect == "body-finding":
+                remote.reviews[1][-1]["body"] += "\n\n1. sub() lacks a docstring. Evidence: cited"
+            return output
+
+        fake.agent = over_triggering
+        report = e2e.run_scenario(load_all(["clean-pr"])[0], run_args(tmp_path), TOKENS, "run61")
+        assert report["outcome"] == "fail"
+        expected = {
+            "inline-finding": "no inline or conversation comment was posted",
+            "body-finding": "no review files a finding",
+            "pushed-fix": "no fix was pushed to the clean PR",
+        }[defect]
+        assert any(failure.startswith(expected) for failure in report["failures"]), report["failures"]

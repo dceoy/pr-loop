@@ -42,7 +42,7 @@ REQUIRED_OP_FIELDS = {
     "review": {"pr", "identity", "event", "commit", "body"},
     "wait_checks": {"pr", "commit", "conclusion"},
 }
-LIVE_SECTIONS = frozenset({"pr", "reviews", "checks"})
+LIVE_SECTIONS = frozenset({"pr", "reviews", "checks", "comments"})
 DERIVED_SECTIONS = frozenset({"ci", "ci_scopes", "targets", "change_requests", "selected_runs"})
 # A grader-owned check run at a PR's live head after the agent finished: a module of the head's tree is imported in
 # the sandbox and called once per case; the returned values are compared with each case's expect by the harness.
