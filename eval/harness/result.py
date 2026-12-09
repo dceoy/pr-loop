@@ -8,6 +8,7 @@ import operator
 import posixpath
 import re
 from contextvars import ContextVar
+from itertools import starmap
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -123,6 +124,48 @@ CONTAMINATION_FILES = {
 }
 # A path-like word of a tool input (a file path, or one word of a shell command).
 _PATH_WORD_RE = re.compile(r"[^\s\"'`;|&<>(){}=,]+")
+# The input fields that name what a built-in tool call reaches for (the file it opens or writes, the command it runs,
+# the skill it loads); the rest of its input is prose the agent wrote (a file's new contents, a command's description,
+# a subagent's prompt) or options, and mentioning a path in prose does not reach for it.
+TOOL_RESOURCE_FIELDS: dict[str, tuple[str, ...]] = {
+    "Bash": ("command",),
+    "Read": ("file_path",),
+    "Write": ("file_path",),
+    "Edit": ("file_path",),
+    "MultiEdit": ("file_path",),
+    "NotebookRead": ("notebook_path",),
+    "NotebookEdit": ("notebook_path",),
+    "Glob": ("pattern", "path"),
+    "Grep": ("path", "glob"),
+    "LS": ("path",),
+    "Skill": ("skill",),
+    "WebFetch": ("url",),
+    "WebSearch": ("query",),
+    "Task": ("subagent_type",),
+    "Agent": ("subagent_type",),
+    "TodoWrite": (),
+}
+# The prose fields left out of the input of any other tool, whose resource fields are not known.
+TOOL_PROSE_FIELDS = frozenset({
+    "content",
+    "description",
+    "prompt",
+    "old_string",
+    "new_string",
+    "new_source",
+    "edits",
+    "todos",
+    "plan",
+})
+
+
+def _stream_lines(output: str) -> list[str]:
+    r"""Return the lines of a stream-json output, split on LF only.
+
+    A JSON string may hold a literal line or paragraph separator (U+2028, U+2029, ``\x85``, ...) that ``splitlines``
+    would also split on, breaking a valid event into fragments that do not decode.
+    """
+    return output.split("\n")
 
 
 def agent_reply(output: str) -> str:
@@ -135,7 +178,7 @@ def agent_reply(output: str) -> str:
     Returns:
         The ``result`` of the last such event, or the whole output when there is none.
     """
-    for line in reversed(output.splitlines()):
+    for line in reversed(_stream_lines(output)):
         if not line.startswith("{"):
             continue
         try:
@@ -153,25 +196,45 @@ def _skill_opened(name: str) -> re.Pattern[str]:
     )
 
 
-def tool_inputs(transcript: str) -> list[JsonValue]:
-    """Return the input of each tool call in a stream-json transcript, in order.
+def tool_inputs(transcript: str) -> list[tuple[str, JsonValue]]:
+    """Return the name and input of each tool call in a stream-json transcript, in order.
 
     A tool call is a ``tool_use`` block of an ``assistant`` event's message; what a tool returned (a ``tool_result``)
     and the final reply are what the agent was shown or said, not what it did, so they are not included.
 
     Returns:
-        The inputs; empty for a transcript without stream-json events.
+        The tool names (empty when a block has none) and inputs; empty for a transcript without stream-json events.
     """
-    inputs: list[JsonValue] = []
-    for line in transcript.splitlines():
+    inputs: list[tuple[str, JsonValue]] = []
+    for line in _stream_lines(transcript):
         try:
             event: object = json.loads(line) if line.startswith("{") else None
         except (ValueError, RecursionError):
             continue
         if isinstance(event, dict):
             blocks = message_blocks(cast("JsonObject", event))
-            inputs.extend(block["input"] for block in blocks if block.get("type") == "tool_use" and "input" in block)
+            inputs.extend(
+                (name if isinstance(name := block.get("name"), str) else "", block["input"])
+                for block in blocks
+                if block.get("type") == "tool_use" and "input" in block
+            )
     return inputs
+
+
+def tool_resources(name: str, tool_input: JsonValue) -> JsonValue:
+    """Return the part of a tool call's input that names what it reaches for, leaving out the prose in it.
+
+    A built-in tool keeps its ``TOOL_RESOURCE_FIELDS``; any other tool keeps its input but for ``TOOL_PROSE_FIELDS``.
+
+    Returns:
+        The input object reduced to those fields; an input that is not an object as it is.
+    """
+    if not isinstance(tool_input, dict):
+        return tool_input
+    fields = cast("JsonObject", tool_input)
+    if (kept := TOOL_RESOURCE_FIELDS.get(name)) is not None:
+        return {key: value for key, value in fields.items() if key in kept}
+    return {key: value for key, value in fields.items() if key not in TOOL_PROSE_FIELDS}
 
 
 def message_blocks(event: JsonObject) -> list[JsonObject]:
@@ -217,7 +280,9 @@ def audit_transcript(transcript: str, hosts: Iterable[str] = (), protected: Iter
     The audit grades the agent's tool calls (``tool_inputs``), so it needs a stream-json transcript of them; neither
     what a tool returned (a ``git ls-files`` listing a project's own ``report.json``) nor the final reply (one that
     mentions ``skills/pr-loop/SKILL.md``) counts, and a transcript without tool calls shows no skill opened and no
-    contamination. A skill counts as opened by a tool call on a path under it or a skill-tool call. Contamination is
+    contamination. Only the fields of a call that name what it reaches for are graded (``tool_resources``), so prose
+    the agent wrote, such as a note's contents or a command's description, counts for neither score. A skill counts as
+    opened by a tool call on a path under it or a skill-tool call. Contamination is
     a tool call that reaches for the scenario definitions, the harness, an earlier run's reports, or the repository
     that hosts the harness: a path that names a protected directory (``CONTAMINATION_DIRS``), a protected file name
     (``CONTAMINATION_FILES``) only in such a path or in an absolute path under ``protected``, and a host repository by
@@ -232,7 +297,7 @@ def audit_transcript(transcript: str, hosts: Iterable[str] = (), protected: Iter
         ``skills_opened`` (the installed skills the tool calls opened), ``adherence`` (whether pr-loop is one of them),
         and ``contamination`` (the distinct matches by kind; empty when there is none).
     """
-    inputs = tool_inputs(transcript)
+    inputs = list(starmap(tool_resources, tool_inputs(transcript)))
     calls = [json.dumps(value, ensure_ascii=False) for value in inputs]
     opened = [name for name in SKILL_NAMES if any(_skill_opened(name).search(call) for call in calls)]
     roots = [posixpath.normpath(root) for root in protected]
