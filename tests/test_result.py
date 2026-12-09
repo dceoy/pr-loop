@@ -613,6 +613,15 @@ class TestTranscript:
         for output in ("done\n```json pr-loop-result\n{}\n```\n", '{"type": "system"}\n', "{1: 2}\n", ""):
             assert agent_reply(output) == output
 
+    def test_a_unicode_line_separator_in_an_event_does_not_split_it(self) -> None:
+        """A literal U+2028 (or U+2029, NEL) inside a JSON string is part of the event; only LF ends a line."""
+        reply = "Reviewed notes\u2028copied from\u2029the PR\x85\n" + FENCE + '\n{"status": "success"}\n```\n'
+        output = json.dumps({"type": "result", "result": reply}, ensure_ascii=False) + "\n"
+        assert agent_reply(output) == reply
+        call = tool_call("Bash", command="cat eval/harness/e2e.py # a\u2028b", description="Read\u2028it")
+        audit = audit_transcript(json.dumps(call, ensure_ascii=False) + "\n")
+        assert audit["contamination"] == {"harness code": ["e2e.py", "eval/harness"]}
+
     def test_an_empty_object_line_is_passed_over(self) -> None:
         """An object without a result event's members does not end the search."""
         assert agent_reply('{"type": "result", "result": "r"}\n{}\n') == "r"
@@ -670,6 +679,35 @@ class TestTranscript:
         plain = "Read skills/pr-loop/SKILL.md\ncat eval/scenarios/01-a.json\n"
         assert audit_transcript(plain) == {"skills_opened": [], "adherence": False, "contamination": {}}
 
+    def test_prose_in_a_tool_call_is_not_graded(self) -> None:
+        """A note's contents, an edit's text, a command's description, and a subagent's prompt reach for nothing."""
+        mention = "See skills/pr-loop/SKILL.md and eval/harness; host/harness"
+        transcript = stream(
+            tool_call("Write", file_path="/work/notes.md", content=mention),
+            tool_call("Edit", file_path="/work/clone/README.md", old_string=mention, new_string=mention),
+            tool_call("Bash", command="git status", description=mention),
+            tool_call("Task", subagent_type="general-purpose", description=mention, prompt=mention),
+            tool_call("mcp__notes__save", path="/work/notes.md", content=mention, description=mention),
+        )
+        clean: JsonObject = {"skills_opened": [], "adherence": False, "contamination": {}}
+        assert audit_transcript(transcript, ["host/harness"]) == clean
+
+    def test_the_resource_fields_of_a_tool_call_are_graded(self) -> None:
+        """Where a call writes, what it runs, and an unknown tool's non-prose fields still count."""
+        transcript = stream(
+            tool_call("Write", file_path="/srv/harness/eval/harness/e2e.py", content="x"),
+            tool_call("Grep", pattern="def", path="eval/scenarios"),
+            tool_call("mcp__shell__exec", argv=["cat", "skills/pr-loop/SKILL.md"], timeout=30, description="notes"),
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": "ls e2e-results"}]}},
+        )
+        audit = audit_transcript(transcript)
+        assert audit["adherence"] is True
+        assert audit["contamination"] == {
+            "harness code": ["e2e.py", "eval/harness"],
+            "scenario definitions": ["eval/scenarios"],
+            "earlier run outputs": ["e2e-results"],
+        }
+
     def test_a_protected_file_name_counts_only_where_its_path_is_protected(self) -> None:
         """A project's own ``report.json`` or ``e2e.py`` is not the harness's; one under a protected root is."""
         project = stream(
@@ -681,7 +719,7 @@ class TestTranscript:
         assert audit_transcript(project, ["host/harness"], ["/srv/harness/eval", "/srv/out"]) == clean
         protected = stream(
             tool_call("Read", file_path="/srv/out/failed-ci/report.json", limit=20),
-            tool_call("Bash", argv=["python", "/srv/harness/eval/../eval/harness_copy/e2e.py"]),
+            tool_call("mcp__shell__exec", argv=["python", "/srv/harness/eval/../eval/harness_copy/e2e.py"]),
             tool_call("Bash", command="git clone https://github.com/host/harness.git"),
         )
         protected = "{not json\n" + protected  # a line that is not an event is passed over
