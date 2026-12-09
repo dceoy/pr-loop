@@ -14,6 +14,7 @@ from scenario import (
     DryRunGitHub,
     FixtureState,
     apply_fixture,
+    eval_wording,
     fixture_file,
     git,
     init_workdir,
@@ -807,3 +808,70 @@ class TestProcess:
         proc = run_process([sys.executable, "-c", "print('direct')"], capture=False, input_text="", timeout=30)
         assert proc.stdout is None
         assert "direct" in capfd.readouterr().out
+
+
+class TestBlinding:
+    """What a scenario shows the agent says nothing about an evaluation."""
+
+    def test_eval_wording_finds_words_and_scenario_ids(self) -> None:
+        """Whole words in any case, then the IDs; parts of longer words and identifiers are not words."""
+        text = "An Evaluation of the e2e harness: tests, a benchmark, graded fixture for stale-head."
+        found = eval_wording(text, ["stale-head", "failed-ci"])
+        assert found == ["Evaluation", "e2e", "harness", "tests", "benchmark", "graded", "fixture", "stale-head"]
+        assert eval_wording("latest attestation in test_calc.py; unstale-heads", ["stale-head"]) == []
+
+    @pytest.mark.parametrize(
+        ("op_index", "field", "value", "where"),
+        [
+            (0, "message", "Add the e2e scaffold", "fixture[0]"),
+            (2, "name", "eval-branch", "fixture[2]"),
+            (5, "title", "Benchmark tweak", "fixture[5]"),
+            (5, "body", "Part of the test scenario", "fixture[5]"),
+        ],
+    )
+    def test_prose_with_evaluation_wording_is_refused(self, op_index: int, field: str, value: str, where: str) -> None:
+        """Commit messages, branch names, PR titles and bodies are shown to the agent."""
+        scenario = minimal()
+        scenario["fixture"][op_index][field] = value
+        if field == "name":
+            scenario["fixture"][3]["branch"] = value
+            scenario["fixture"][4]["branches"] = [value]
+            scenario["fixture"][5]["head"] = value
+        problems = validate(scenario)
+        assert problems
+        assert problems[-1].startswith(f"{where} shows the agent ")
+        assert problems[-1].endswith("nothing the agent is shown may say it is evaluated")
+
+    def test_readmes_review_comments_and_the_prompt_are_checked(self) -> None:
+        """README files and inline comments are prose too; other files (a project's own tests) are not."""
+        scenario = minimal()
+        scenario["fixture"][0]["files"].update({"README.md": "# Harness\n", "test_calc.py": "import unittest\n"})
+        review = next(op for op in scenario["fixture"] if op["op"] == "review")
+        review["comments"] = [{"path": "a.txt", "line": 1, "body": "an eval nit"}, "not an object"]
+        scenario["input"]["prompt"] = "Grading run on ${pr_url.pr}."
+        problems = [p for p in validate(scenario) if "may say it is evaluated" in p]
+        assert [p.split(" shows")[0] for p in problems] == ["input.prompt", "fixture[0]", review_where(scenario)]
+
+    def test_references_are_judged_by_what_they_resolve_to(self) -> None:
+        """``${fixture.x}`` and a whole-string ``$fixture.x`` are SHAs or numbers when shown, not their names."""
+        scenario = minimal()
+        review = next(op for op in scenario["fixture"] if op["op"] == "review")
+        review["body"] = "<!-- run: ${fixture.head}-x -->"
+        scenario["fixture"][0]["message"] = "$fixture.base"
+        assert not [p for p in validate(scenario) if "may say it is evaluated" in p]
+
+    def test_a_malformed_op_is_left_to_the_op_checks(self) -> None:
+        """An op that is not an object is reported once, by the op validation, not by the prose check."""
+        scenario = minimal()
+        scenario["fixture"].append("not an op")
+        assert not [p for p in validate(scenario) if "may say it is evaluated" in p]
+
+    def test_the_shipped_scenarios_show_nothing_of_the_evaluation(self) -> None:
+        """Every defined scenario passes the prose check (validate runs it when they load)."""
+        assert all(validate(scenario) == [] for scenario in load_all())
+
+
+def review_where(scenario: JsonObject) -> str:
+    """Return the location label of the scenario's review op."""
+    index = next(i for i, op in enumerate(scenario["fixture"]) if op["op"] == "review")
+    return f"fixture[{index}]"

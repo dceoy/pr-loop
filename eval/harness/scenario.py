@@ -20,7 +20,7 @@ from typing import IO, TYPE_CHECKING, Protocol, cast
 from result import OPS, JsonObject, JsonValue, resolve
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
 READ_CHUNK = 1 << 16
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
@@ -77,9 +77,17 @@ _RECORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _ALIAS_RE = re.compile(r"[A-Za-z0-9_-]+")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
-# A scenario ID names the report directory under --out, a disposable repository, and a branch prefix: one path
-# component of lower-case letters, digits, and inner hyphens.
+# A scenario ID names the report directory under --out: one path component of lower-case letters, digits, and inner
+# hyphens. It never names anything the agent is shown (see EVAL_WORDING_RE).
 SCENARIO_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+# Wording that would tell the agent that it is being evaluated. Nothing it is shown about its task may hold it: the
+# prompt, the repository and branch names (checked when the run renders them), and the fixture's prose (the PR titles
+# and bodies, commit messages, review bodies and comments, and README files, checked by validate). A project's own
+# unit-test files and CI job names are ordinary project content and are not checked.
+EVAL_WORDING_RE = re.compile(
+    r"\b(?:evals?|evaluat\w*|tests?|testing|benchmark\w*|e2e|harness\w*|scenarios?|fixtures?|grad(?:er|ers|ing|ed))\b",
+    re.IGNORECASE,
+)
 # What no Git ref name may contain anywhere (git-check-ref-format(1)); git_branch_name checks the rest.
 _BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
@@ -837,6 +845,61 @@ def _shape_problems(scenario: JsonObject) -> list[str]:
     return problems
 
 
+def eval_wording(text: str, scenario_ids: Iterable[str] = ()) -> list[str]:
+    """Return the evaluation wording and the scenario IDs that a text shown to the agent contains.
+
+    Args:
+        text: The text the agent is shown.
+        scenario_ids: The scenario IDs it must not name either.
+
+    Returns:
+        Each word (as written) and each ID found, in that order; empty when the text gives nothing away.
+    """
+    found = [match.group(0) for match in EVAL_WORDING_RE.finditer(text)]
+    lowered = text.lower()
+    found += [
+        scenario_id
+        for scenario_id in scenario_ids
+        if re.search(rf"(?<![a-z0-9]){re.escape(scenario_id)}(?![a-z0-9])", lowered)
+    ]
+    return found
+
+
+def _visible_prose(scenario: JsonObject) -> Iterator[tuple[str, str]]:
+    """Yield where and what each piece of a scenario's prose is that the agent is shown."""
+    if isinstance(scenario["input"].get("prompt"), str):
+        yield "input.prompt", scenario["input"]["prompt"]
+    for index, op in enumerate(scenario["fixture"]):
+        if not isinstance(op, dict):
+            continue  # _validate_op reports it
+        op = cast("JsonObject", op)
+        where = f"fixture[{index}]"
+        texts = [op.get(name) for name in ("name", "message", "title", "body")]
+        if isinstance(files := op.get("files"), dict):
+            texts += [text for path, text in cast("JsonObject", files).items() if _readme(path)]
+        if isinstance(comments := op.get("comments"), list):
+            bodies = (cast("JsonObject", c).get("body") for c in cast("list[object]", comments) if isinstance(c, dict))
+            texts += list(bodies)
+        yield from ((where, text) for text in texts if isinstance(text, str))
+
+
+def _shown_text(text: str) -> str:
+    """Return a prose field without its references, which the agent sees only resolved (a SHA, a URL, a number)."""
+    return "" if text.startswith("$") and not text.startswith("${") else _INTERPOLATION_RE.sub("", text)
+
+
+def _readme(path: object) -> bool:
+    return isinstance(path, str) and PurePosixPath(path).name.upper().startswith("README")
+
+
+def _blinding_problems(scenario: JsonObject) -> list[str]:
+    return [
+        f"{where} shows the agent {', '.join(map(repr, found))}; nothing the agent is shown may say it is evaluated"
+        for where, text in _visible_prose(scenario)
+        if (found := eval_wording(_shown_text(text)))
+    ]
+
+
 def validate(scenario: JsonObject) -> list[str]:
     """Statically check a scenario: shape, op fields and types, and that every reference resolves.
 
@@ -866,6 +929,7 @@ def validate(scenario: JsonObject) -> list[str]:
     problems.extend(_validate_expect(scenario, scope))
     problems.extend(_validate_head_checks(scenario, scope))
     problems.extend(_validate_local_checks(scenario, scope))
+    problems.extend(_blinding_problems(scenario))
     return problems
 
 
