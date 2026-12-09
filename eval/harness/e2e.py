@@ -11,7 +11,8 @@ Subcommands:
 
 Live runs target either a disposable repository created and deleted per
 scenario (--owner) or an operator-provided repository (--repo, never the repository that
-hosts the harness), where all branches live under e2e/<run-id>/ and are closed/deleted afterwards.
+hosts the harness), where all branches live under a fresh opaque prefix (wip/<slug>/) and are closed/deleted
+afterwards. Neither name says which scenario runs or that it is an evaluation.
 """
 
 from __future__ import annotations
@@ -775,7 +776,7 @@ class DisposableRepo:
 
 
 class OperatorRepo:
-    """An existing repository; the run only touches branches under e2e/<run-id>/."""
+    """An existing repository; the run only touches branches under its own opaque prefix (wip/<slug>/)."""
 
     def __init__(
         self, repo: str, prefix: str, tokens: dict[str, str], *, keep: bool, withheld: Collection[str] = ()
