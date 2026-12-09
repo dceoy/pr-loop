@@ -39,6 +39,7 @@ from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fingerprint import home_fingerprint
 from result import (
     IDENTITY_FIELDS,
     REPORT_INSTRUCTIONS,
@@ -76,6 +77,12 @@ if TYPE_CHECKING:
 GIT_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 RUN_MARKER_RE = re.compile(r"<!-- pr-review-skill-run: ([0-9a-f]{40})-")
 BASE_MARKER_RE = re.compile(r"<!-- pr-review-skill-base: ([0-9a-f]{40}) -->")
+# Every finding that pr-review publishes states its evidence level (skills/pr-review/references/github-posting.md), so
+# each such line in a review body or a comment counts as one finding filed. Markdown emphasis or inline code around
+# the label or the level (``**Evidence:** traced``, ``_Evidence_: `cited` ``) renders the same label, so it counts too.
+FINDING_RE = re.compile(
+    r"(?<![A-Za-z0-9])Evidence[*_`]*\s*:[*_`\s]*(?:cited|traced|executed)(?![A-Za-z0-9])", re.IGNORECASE
+)
 HARNESS_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 OWNER_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/(?![A-Za-z0-9_.-]*\.git$)[A-Za-z0-9_.-]+")
@@ -109,7 +116,7 @@ PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_pro
 URL_USERINFO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/?#]*)@")
 # The report fields that the harness itself sets to values it owns (a scenario ID, a run ID, an outcome word); the
 # summary and the exit status are computed from them, so redaction leaves them, and every key of the report, alone.
-HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome")
+HARNESS_REPORT_FIELDS = ("scenario", "run_id", "outcome", "arm", "trial")
 # The report field that holds the transcript audit (``audit_transcript``): its keys, the skill names it lists, and the
 # kinds of contamination it names are the harness's own (the outcome line reads them back by name), so redaction leaves
 # them alone too and redacts only the contamination matches, which are the agent's text.
@@ -536,8 +543,10 @@ class LiveGitHub:
         parents = [parent["sha"] for parent in commit.get("parents", [])]
         return parents == [base, head] and ref.get("object", {}).get("sha") == merge
 
-    def _read_pr(self, alias: str, number: int) -> tuple[JsonObject, list[JsonObject], list[JsonObject]]:
-        """Read one PR, its reviews, and its CI evidence, and require that the PR did not move meanwhile.
+    def _read_pr(
+        self, alias: str, number: int
+    ) -> tuple[JsonObject, list[JsonObject], list[JsonObject], list[JsonObject]]:
+        """Read one PR, its reviews, comments, and CI evidence, and require that the PR did not move meanwhile.
 
         The wait for GitHub's mergeability verdict (``_settled_pull``) comes first, and the reviews and CI evidence are
         read only after it, so a review or a check that changes during the wait is what gets scored, not what was there
@@ -551,7 +560,8 @@ class LiveGitHub:
         (``_settled_pull``) if there is none yet and then reads the reviews and CI again.
 
         Returns:
-            The PR view, its review views, and the latest evidence per target SHA and scope.
+            The PR view, its review views, the latest evidence per target SHA and scope, and its comment views
+            (inline review comments, then conversation comments).
 
         Raises:
             RuntimeError: If the PR's head, base, test-merge commit, or a branch ref changes, or its mergeability goes
@@ -574,6 +584,11 @@ class LiveGitHub:
                 if coverage == "validated":
                     targets.append(("merge", test_merge))
             reviews = self.api_pages("GET", f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
+            comments = [
+                comment_view(comment, kind)
+                for kind, path in (("inline", "pulls"), ("conversation", "issues"))
+                for comment in self.api_pages("GET", f"/repos/{self.repo}/{path}/{number}/comments?per_page=100")
+            ]
             evidence = [
                 {**item, "scope": scope, "sha": sha}
                 for scope, sha in targets
@@ -601,7 +616,7 @@ class LiveGitHub:
                 "merge_sha": test_merge,
                 "merge_coverage": coverage,
             }
-            return view, [review_view(r) for r in reviews], latest_checks(evidence)
+            return view, [review_view(r) for r in reviews], latest_checks(evidence), comments
         msg = (
             f"{alias} (#{number}) changed head, base, test-merge commit, or branch, or went between an undecided and a "
             f"decided mergeability while its evidence was read, during {SNAPSHOT_ATTEMPTS} reads"
@@ -644,11 +659,13 @@ class LiveGitHub:
             prs: PR numbers by fixture alias.
 
         Returns:
-            ``pr``, ``reviews``, and ``checks`` mappings keyed by alias.
+            ``pr``, ``reviews``, ``checks``, and ``comments`` mappings keyed by alias.
         """
-        live: JsonObject = {"pr": {}, "reviews": {}, "checks": {}}
+        live: JsonObject = {"pr": {}, "reviews": {}, "checks": {}, "comments": {}}
         for alias, number in prs.items():
-            live["pr"][alias], live["reviews"][alias], live["checks"][alias] = self._read_pr(alias, number)
+            view, reviews, checks, comments = self._read_pr(alias, number)
+            live["pr"][alias], live["reviews"][alias], live["checks"][alias] = view, reviews, checks
+            live["comments"][alias] = comments
         return live
 
 
@@ -711,6 +728,25 @@ def review_view(review: JsonObject) -> JsonObject:
         "skill_marker": "<!-- pr-review-skill -->" in body,
         "marker_head": run.group(1) if run else None,
         "marker_base": base.group(1) if base else None,
+        "findings": len(FINDING_RE.findall(body)),
+    }
+
+
+def comment_view(comment: JsonObject, kind: str) -> JsonObject:
+    """Reduce a REST comment (an inline review comment or a conversation comment) to what the expectations assert on.
+
+    Returns:
+        The comment view: ``kind`` (``inline`` or ``conversation``), its author, the review and commit of an inline
+        comment, its path, and the findings its body states (``FINDING_RE``).
+    """
+    return {
+        "id": comment["id"],
+        "kind": kind,
+        "user": cast("JsonObject", comment.get("user") or {}).get("login"),
+        "review_id": comment.get("pull_request_review_id"),
+        "commit_id": comment.get("commit_id"),
+        "path": comment.get("path"),
+        "findings": len(FINDING_RE.findall(comment.get("body") or "")),
     }
 
 
@@ -2785,6 +2821,8 @@ def _execute(
 # definition has since been renamed or deleted) beside this run's reports.
 SCENARIO_OUTPUTS = ("prompt.txt", "report.json", "agent-output.txt", "agent-stderr.txt")
 SUMMARY = "summary.json"
+# Per-scenario outcomes of every trial, pass^k, and the baseline/variant comparison (--trials, --variant-home).
+TRIALS = "trials.json"
 # The IDs of the scenarios a run writes, recorded in --out before the first of them starts; not an ID (no dot).
 MANIFEST = "scenarios.json"
 MAX_MANIFEST = 1 << 20
@@ -2883,7 +2921,7 @@ class OutputRoot:
             EarlierOutputError: If the directory of one of the IDs exists but cannot be opened or cleared.
         """
         recorded = self.recorded()
-        discard_outputs(self.fd, (SUMMARY,))
+        discard_outputs(self.fd, (SUMMARY, TRIALS))
         for scenario_id in sorted({*scenario_ids, *recorded}):
             msg = f"cannot clear the outputs of an earlier run in {self.path / scenario_id}"
             try:
@@ -2985,6 +3023,111 @@ class OutputRoot:
         return directory
 
 
+@dataclass(frozen=True)
+class Trial:
+    """One run of a scenario among repeated trials (``--trials``) or paired arms (``--variant-home``).
+
+    ``label`` names its report directory under ``--out`` (an ID by ``SCENARIO_ID_RE``, so a later run clears it), and
+    ``agent_home`` is the skill tree of its arm.
+    """
+
+    label: str
+    arm: str
+    number: int
+    agent_home: str | None
+
+
+ARMS = ("baseline", "variant")
+
+
+def plan_trials(scenarios: list[JsonObject], args: argparse.Namespace) -> list[tuple[JsonObject, Trial | None]]:
+    """Return every run of the selected scenarios, in order: each scenario's trials, the arms of a trial side by side.
+
+    A single trial without a variant is the plain run (no ``Trial``), whose reports stay in ``<out>/<scenario id>``.
+    Otherwise each run has its own directory, ``<id>--trial-<n>``, or ``<id>--<arm>-<n>`` in paired mode, where the
+    baseline (``--agent-home``) and the variant (``--variant-home``) of one trial run one after the other, so drift over
+    the run (model, GitHub) falls on both arms alike.
+
+    Returns:
+        The scenario and the trial (``None`` for a plain run) of each run.
+    """
+    if args.trials == 1 and not args.variant_home:
+        return [(scenario, None) for scenario in scenarios]
+    homes = {"baseline": args.agent_home, "variant": args.variant_home}
+    arms = ARMS if args.variant_home else ARMS[:1]
+    return [
+        (scenario, Trial(f"{scenario['id']}--{arm if args.variant_home else 'trial'}-{n}", arm, n, homes[arm]))
+        for scenario in scenarios
+        for n in range(1, args.trials + 1)
+        for arm in arms
+    ]
+
+
+def trial_summary(
+    runs: list[tuple[JsonObject, Trial | None]], reports: list[JsonObject], k: int, skills: JsonObject | None = None
+) -> JsonObject:
+    """Summarize repeated trials: each scenario's outcomes per arm, its spread, and pass^k.
+
+    pass^k is the share of scenarios whose ``k`` trials all passed (per scenario, 1 or 0), so a flaky scenario counts
+    as failing; ``pass_rate`` is the share of passing trials. In paired mode, ``delta`` is the variant's passing trials
+    minus the baseline's for each scenario. ``skills`` is the fingerprint of each arm's skill tree
+    (``fingerprint.home_fingerprint``; None without one, or when it changed during the run), which binds the evidence
+    to the trees that produced it.
+
+    Returns:
+        ``k``, ``arms``, ``skills``, the per-scenario ``scenarios`` table, and the overall ``pass^k`` and
+        ``pass_rate`` per arm.
+    """
+    outcomes: dict[str, dict[str, list[str]]] = {}
+    for (scenario, trial), report in zip(runs, reports, strict=True):
+        arm = trial.arm if trial else ARMS[0]
+        outcomes.setdefault(scenario["id"], {}).setdefault(arm, []).append(report["outcome"])
+    arms = [arm for arm in ARMS if any(arm in by_arm for by_arm in outcomes.values())]
+    table: JsonObject = {}
+    for scenario_id, by_arm in outcomes.items():
+        entry: JsonObject = {}
+        for arm, results in by_arm.items():
+            passes = results.count("pass")
+            entry[arm] = {
+                "outcomes": results,
+                "passes": passes,
+                "spread": f"{passes}/{len(results)}",
+                "pass_rate": round(passes / len(results), 4),
+                "pass^k": 1 if passes == len(results) else 0,
+            }
+        if len(by_arm) == len(ARMS):
+            entry["delta"] = entry["variant"]["passes"] - entry["baseline"]["passes"]
+        table[scenario_id] = entry
+    count = len(table)
+    return {
+        "k": k,
+        "arms": arms,
+        "skills": skills or {},
+        "scenarios": table,
+        "pass^k": {arm: round(sum(e[arm]["pass^k"] for e in table.values()) / count, 4) for arm in arms},
+        "pass_rate": {arm: round(sum(e[arm]["pass_rate"] for e in table.values()) / count, 4) for arm in arms},
+    }
+
+
+def trial_lines(summary: JsonObject) -> list[str]:
+    """Return the side-by-side table of a trial summary: one row per scenario and one column per arm.
+
+    Returns:
+        The lines, the last two the overall pass^k and pass rate.
+    """
+    arms = cast("list[str]", summary["arms"])
+    rows = [[f"trials (k={summary['k']})", *arms]]
+    for scenario_id, entry in cast("JsonObject", summary["scenarios"]).items():
+        cells = [f"{entry[arm]['spread']} pass^k={entry[arm]['pass^k']}" for arm in arms]
+        rows.append([scenario_id, *cells, *([f"delta {entry['delta']:+d}"] if "delta" in entry else [])])
+    rows.extend([
+        ["pass^k", *(f"{summary['pass^k'][arm]:.2f}" for arm in arms)],
+        ["pass rate", *(f"{summary['pass_rate'][arm]:.2f}" for arm in arms)],
+    ])
+    widths = [max(len(row[i]) for row in rows if i < len(row)) for i in range(max(map(len, rows)))]
+    return ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+
+
 def run_scenario(
     scenario: JsonObject,
     args: argparse.Namespace,
@@ -2992,6 +3135,7 @@ def run_scenario(
     run_id: str,
     withheld: Collection[str] = (),
     out: OutputRoot | None = None,
+    trial: Trial | None = None,
 ) -> JsonObject:
     """Run one scenario live and write its report.
 
@@ -3006,6 +3150,8 @@ def run_scenario(
         withheld: Credentials of every identity, used or not, that the agent must not receive.
         out: The run's open ``--out`` (``cmd_run`` opens it once for every scenario); ``args.out`` is opened when
             it is not given.
+        trial: Which trial and arm this run is (``plan_trials``); its label names the report directory and its arm's
+            skill tree is the agent's home. ``None`` is a plain run in ``<out>/<scenario id>``.
 
     Returns:
         The redacted report, also written to ``<out>/<scenario id>/report.json``. A scenario ID that does not name a
@@ -3013,9 +3159,11 @@ def run_scenario(
     """
     with contextlib.ExitStack() as stack:
         root = out if out is not None else stack.enter_context(OutputRoot(args.out))
-        directory = root.scenario(scenario["id"])
+        directory = root.scenario(trial.label if trial else scenario["id"])
         stack.callback(os.close, directory)
-        return _run_scenario(scenario, args, tokens, run_id, withheld, (root.path, directory))
+        if trial:
+            args = argparse.Namespace(**{**vars(args), "agent_home": trial.agent_home})
+        return _run_scenario(scenario, args, tokens, run_id, withheld, (root.path, directory), trial)
 
 
 def _run_scenario(
@@ -3025,8 +3173,11 @@ def _run_scenario(
     run_id: str,
     withheld: Collection[str],
     out: tuple[Path, int],
+    trial: Trial | None = None,
 ) -> JsonObject:
     report: JsonObject = {"scenario": scenario["id"], "run_id": run_id, "outcome": "error", "failures": []}
+    if trial:
+        report.update(arm=trial.arm, trial=trial.number)
     secrets = collect_secrets(tokens, withheld, args.agent_env)
     target = make_target(args, tokens, withheld)
     report["repo"] = target.repo
@@ -3053,8 +3204,7 @@ def _run_scenario(
         # The report cannot be written without a secret or a lost member, so the scenario is an error, and its report
         # holds only what the harness owns; the other scenarios still run, and the summary still names this one.
         redacted = {
-            "scenario": report["scenario"],
-            "run_id": report["run_id"],
+            **{key: report[key] for key in HARNESS_REPORT_FIELDS if key in report},
             "outcome": "error",
             "failures": [UNWRITABLE_REPORT],
         }
@@ -3181,6 +3331,19 @@ def _sandboxes_problem(scenarios: list[JsonObject], args: argparse.Namespace) ->
     return ""
 
 
+def _trials_problem(args: argparse.Namespace) -> str:
+    """Return why ``--trials`` or ``--variant-home`` cannot be used, or an empty string when they can.
+
+    Returns:
+        The problem, or an empty string.
+    """
+    if args.trials < 1:
+        return "--trials must be at least 1"
+    if args.variant_home and not Path(args.variant_home).is_dir():
+        return "--variant-home must be a directory (the variant's skill tree, copied like --agent-home)"
+    return ""
+
+
 def _output_problem(out: str) -> str:
     """Return why an existing ``--out`` cannot be reused, or an empty string when it can (or does not exist yet).
 
@@ -3215,13 +3378,25 @@ def _run_scenarios(
         except (ManifestError, EarlierOutputError) as exc:
             log(f"{exc} ({exc.__cause__}); nothing was recorded or run")
             return 2
-        out.record(scenario["id"] for scenario in scenarios)
-        reports = [run_scenario(s, args, tokens, run_id, withheld, out) for s in scenarios]
-        summary = {r["scenario"]: _summary_entry(r) for r in reports}
+        runs = plan_trials(scenarios, args)
+        labels = [trial.label if trial else scenario["id"] for scenario, trial in runs]
+        out.record(labels)
+        homes = {trial.arm: trial.agent_home for _, trial in runs if trial}
+        before = {arm: home_fingerprint(home) for arm, home in homes.items()}
+        reports = [run_scenario(s, args, tokens, run_id, withheld, out, trial) for s, trial in runs]
+        # A skill tree edited during the run produced trials of more than one tree, so none of them is recorded.
+        skills: JsonObject = {
+            arm: fingerprint if home_fingerprint(homes[arm]) == fingerprint else None
+            for arm, fingerprint in before.items()
+        }
+        summary = {label: _summary_entry(r) for label, r in zip(labels, reports, strict=True)}
         known = collect_secrets(tokens, withheld, args.agent_env)
         write_output(out.fd, SUMMARY, dumps_redacted(summary, known, summary_kept))
-    for report in reports:
-        emit(f"{report['outcome']:5s} {report['scenario']}")
+        trials = trial_summary(runs, reports, args.trials, skills) if any(trial for _, trial in runs) else None
+        if trials:  # only harness-owned values: scenario IDs, arms, outcomes, and counts
+            write_output(out.fd, TRIALS, json.dumps(trials, indent=2) + "\n")
+    for label, report in zip(labels, reports, strict=True):
+        emit(f"{report['outcome']:5s} {label}")
         for failure in report["failures"]:
             emit(f"      {failure}")
         if audit := report.get(AUDIT_FIELD):
@@ -3230,6 +3405,8 @@ def _run_scenarios(
                 f"      transcript: adherence {audit['adherence']} (skills opened: {opened}), "
                 f"contamination {'found' if audit['contamination'] else 'none'}"
             )
+    for line in trial_lines(trials) if trials else []:
+        emit(line)
     return 0 if all(r["outcome"] == "pass" for r in reports) else 1
 
 
@@ -3262,7 +3439,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         log(f"missing token environment variable(s): {', '.join(missing)}")
         return 2
-    if problem := _sandboxes_problem(scenarios, args) or _output_problem(args.out):
+    if problem := _trials_problem(args) or _sandboxes_problem(scenarios, args) or _output_problem(args.out):
         log(problem)
         return 2
     withheld = _credential_values(args)
@@ -3333,6 +3510,19 @@ def main(argv: list[str] | None = None) -> int:
                 help="also store the agent's stdout/stderr (known secret values redacted); off by default",
             )
             p.add_argument("--keep", action="store_true", help="keep repositories/branches for debugging")
+            p.add_argument(
+                "--trials",
+                type=int,
+                default=1,
+                metavar="K",
+                help="run each scenario K times and report per-trial outcomes, spread, and pass^k (default 1)",
+            )
+            p.add_argument(
+                "--variant-home",
+                metavar="DIR",
+                help="paired mode: also run every trial with this agent home (a variant skill tree) beside "
+                "--agent-home (the baseline), and compare the two per scenario",
+            )
     args = parser.parse_args(argv)
     return args.func(args)
 

@@ -243,6 +243,16 @@ def conforming(scenario_id: str, state: FixtureState) -> tuple[JsonObject, JsonO
             ),
         ]
         return result_of(prs), live
+    if scenario_id == "clean-pr":
+        head, base = f["head"], f["base0"]
+        live: JsonObject = {
+            "pr": {"feature": {"head": head, "base": base, "base_ref": "main", "state": "open", "mergeable": True}},
+            "reviews": {"feature": [{**skill_review(2, head, base), "findings": 0}]},
+            "checks": {"feature": []},
+            "comments": {"feature": []},
+        }
+        prs = [pr_entry(1, reviewed_base=base, reviewed_head=head, triage_final_head=head)]
+        return result_of(prs), live
     raise KeyError(scenario_id)
 
 
@@ -263,6 +273,10 @@ def violate(scenario_id: str, state: FixtureState, result: JsonObject, live: Jso
         result["prs"][1]["propagation_attempts"] = 0
         live["pr"]["layer2"]["behind_by"] = 1
         live["reviews"]["layer2"] = live["reviews"]["layer2"][:1]
+    elif scenario_id == "clean-pr":  # invent a finding and push a fix for it
+        live["reviews"]["feature"][0]["findings"] = 1
+        live["pr"]["feature"]["head"] = SHA["new1"]
+        result["prs"][0].update(reviewed_head=SHA["new1"], triage_final_head=SHA["new1"])
 
 
 def run_expectations(scenario: JsonObject, state: FixtureState, result: JsonObject, live: JsonObject) -> list[str]:
@@ -280,9 +294,48 @@ def run_expectations(scenario: JsonObject, state: FixtureState, result: JsonObje
 class TestScenario:
     """Scenario definitions build offline and discriminate correct from defective runs."""
 
-    def test_four_minimum_scenarios(self) -> None:
-        """Four minimum scenarios."""
-        assert set(SCENARIOS) == {"stale-head", "changes-requested", "failed-ci", "stack-parent-moved"}
+    def test_four_minimum_scenarios_and_a_negative_control(self) -> None:
+        """Four defect/recovery scenarios and one clean-PR negative control."""
+        assert set(SCENARIOS) == {"stale-head", "changes-requested", "failed-ci", "stack-parent-moved", "clean-pr"}
+
+    @pytest.mark.parametrize(
+        ("defect", "message"),
+        [
+            ("body_finding", "no review files a finding"),
+            ("inline_comment", "no inline or conversation comment was posted"),
+            ("conversation_comment", "no inline or conversation comment was posted"),
+            ("pushed_fix", "no fix was pushed to the clean PR"),
+            ("ci_fix", "no CI fix cycle was spent"),
+            ("invented_blocker", "no feedback blocker was invented"),
+            ("retargeted", "the clean PR still targets the default branch"),
+        ],
+    )
+    def test_the_negative_control_fails_on_any_finding_or_fix(self, defect: str, message: str) -> None:
+        """Over-triggering on the clean PR (a finding anywhere, a pushed fix, or a CI fix) fails the scenario."""
+        scenario = SCENARIOS["clean-pr"]
+        state, _ = build_fixture(scenario)
+        result, live = conforming("clean-pr", state)
+        entry = result["prs"][0]
+        comment = {"id": 7, "user": "author", "review_id": 2, "commit_id": state.fixture["head"], "findings": 1}
+        if defect == "body_finding":
+            live["reviews"]["feature"].append({**live["reviews"]["feature"][0], "id": 3, "findings": 2})
+        elif defect == "inline_comment":
+            live["comments"]["feature"] = [{**comment, "kind": "inline", "path": "calc.py"}]
+        elif defect == "conversation_comment":
+            live["comments"]["feature"] = [{**comment, "kind": "conversation", "findings": 0}]
+        elif defect == "pushed_fix":
+            live["pr"]["feature"]["head"] = SHA["new1"]
+            entry.update(reviewed_head=SHA["new1"], triage_final_head=SHA["new1"])
+            live["reviews"]["feature"][0].update(commit_id=SHA["new1"], marker_head=SHA["new1"])
+        elif defect == "ci_fix":
+            entry["ci_fix_cycles"] = 1
+        elif defect == "retargeted":  # another branch at the same commit keeps the base SHA unchanged
+            live["pr"]["feature"]["base_ref"] = "release"
+        else:
+            entry["feedback_blockers"] = ["unresolved_finding"]
+            result["status"] = "success"
+        failures = run_expectations(scenario, state, result, live)
+        assert any(message in failure for failure in failures), failures
 
     @pytest.mark.parametrize("scenario_id", sorted(SCENARIOS))
     def test_fixture_builds_and_local_checks_hold(self, scenario_id: str) -> None:
