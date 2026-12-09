@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import operator
+import posixpath
 import re
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
 # JSON-shaped values are dynamic by nature; the aliases name the intent at each use.
 JsonValue = Any
@@ -104,15 +105,24 @@ _PR_REF_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
-# The skills installed in the agent's home; a transcript shows one opened by its path or by a skill-tool call.
+# The skills installed in the agent's home; a tool call opens one by its path or as a skill-tool call.
 SKILL_NAMES = ("issue-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
-# What a transcript must not show the agent reading: where the expectations are (the scenario definitions and the
-# harness), and what earlier runs wrote (their reports); the host repository's own name is added per run.
-CONTAMINATION_RES = {
-    "scenario definitions": re.compile(r"eval/scenarios\b|\b[0-9]{2}-[a-z0-9-]+\.json\b"),
-    "harness code": re.compile(r"eval/harness\b|\b(?:e2e|probe)\.py\b"),
-    "earlier run outputs": re.compile(r"e2e-results|\b(?:summary|scenarios|report)\.json\b"),
+# What a tool call must not reach for: where the expectations are (the scenario definitions and the harness), and
+# what earlier runs wrote (their reports); the host repository's own name is added per run. A directory named here
+# places a path in a protected location by itself; a file name only where its path is in one (``audit_transcript``),
+# since a project of its own may hold a ``report.json`` or an ``e2e.py``.
+CONTAMINATION_DIRS = {
+    "scenario definitions": re.compile(r"eval/scenarios\b"),
+    "harness code": re.compile(r"eval/harness\b"),
+    "earlier run outputs": re.compile(r"e2e-results"),
 }
+CONTAMINATION_FILES = {
+    "scenario definitions": re.compile(r"\b[0-9]{2}-[a-z0-9-]+\.json\b"),
+    "harness code": re.compile(r"\b(?:e2e|probe)\.py\b"),
+    "earlier run outputs": re.compile(r"\b(?:summary|scenarios|report)\.json\b"),
+}
+# A path-like word of a tool input (a file path, or one word of a shell command).
+_PATH_WORD_RE = re.compile(r"[^\s\"'`;|&<>(){}=,]+")
 
 
 def agent_reply(output: str) -> str:
@@ -143,30 +153,108 @@ def _skill_opened(name: str) -> re.Pattern[str]:
     )
 
 
-def audit_transcript(transcript: str, hosts: Iterable[str] = ()) -> JsonObject:
+def tool_inputs(transcript: str) -> list[JsonValue]:
+    """Return the input of each tool call in a stream-json transcript, in order.
+
+    A tool call is a ``tool_use`` block of an ``assistant`` event's message; what a tool returned (a ``tool_result``)
+    and the final reply are what the agent was shown or said, not what it did, so they are not included.
+
+    Returns:
+        The inputs; empty for a transcript without stream-json events.
+    """
+    inputs: list[JsonValue] = []
+    for line in transcript.splitlines():
+        try:
+            event: object = json.loads(line) if line.startswith("{") else None
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            blocks = message_blocks(cast("JsonObject", event))
+            inputs.extend(block["input"] for block in blocks if block.get("type") == "tool_use" and "input" in block)
+    return inputs
+
+
+def message_blocks(event: JsonObject) -> list[JsonObject]:
+    """Return the content blocks (objects) of a stream-json ``assistant`` event's message; none for another event.
+
+    Returns:
+        The blocks, in order.
+    """
+    message = event.get("message")
+    if event.get("type") != "assistant" or not isinstance(message, dict):
+        return []
+    content: object = cast("JsonObject", message).get("content")
+    items = cast("list[object]", content) if isinstance(content, list) else []
+    return [cast("JsonObject", block) for block in items if isinstance(block, dict)]
+
+
+def _strings(value: JsonValue) -> Iterator[str]:
+    """Yield every string within a JSON value (object keys aside)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in cast("list[JsonValue]", value):
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for item in cast("JsonObject", value).values():
+            yield from _strings(item)
+
+
+def _protected_path(word: str, roots: Sequence[str]) -> bool:
+    """Return whether a path names a protected directory, or is absolute and lies under one of ``roots``.
+
+    A relative path without a protected directory resolves against the agent's clone, which is not protected.
+    """
+    if any(rx.search(word) for rx in CONTAMINATION_DIRS.values()):
+        return True
+    path = posixpath.normpath(word)
+    return posixpath.isabs(path) and any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def audit_transcript(transcript: str, hosts: Iterable[str] = (), protected: Iterable[str] = ()) -> JsonObject:
     """Audit a saved transcript for adherence (the installed skills were used) and contamination (expectations read).
 
-    The audit reads what the transcript shows, so adherence needs a transcript of the agent's tool calls; a transcript
-    of the final reply alone shows no skill opened. Contamination is any sign of reading the scenario definitions, the
-    harness, an earlier run's reports, or the repository that hosts the harness (its files or its history).
+    The audit grades the agent's tool calls (``tool_inputs``), so it needs a stream-json transcript of them; neither
+    what a tool returned (a ``git ls-files`` listing a project's own ``report.json``) nor the final reply (one that
+    mentions ``skills/pr-loop/SKILL.md``) counts, and a transcript without tool calls shows no skill opened and no
+    contamination. A skill counts as opened by a tool call on a path under it or a skill-tool call. Contamination is
+    a tool call that reaches for the scenario definitions, the harness, an earlier run's reports, or the repository
+    that hosts the harness: a path that names a protected directory (``CONTAMINATION_DIRS``), a protected file name
+    (``CONTAMINATION_FILES``) only in such a path or in an absolute path under ``protected``, and a host repository by
+    its whole name (in any case, not as part of a longer name).
 
     Args:
         transcript: The agent's standard output and standard error.
         hosts: The canonical ``owner/name`` of each repository that hosts the harness.
+        protected: The absolute paths of the protected locations (the harness checkout and the run's outputs).
 
     Returns:
-        ``skills_opened`` (the installed skills the transcript shows opened), ``adherence`` (whether pr-loop is one of
-        them), and ``contamination`` (the distinct matches by kind; empty when there is none).
+        ``skills_opened`` (the installed skills the tool calls opened), ``adherence`` (whether pr-loop is one of them),
+        and ``contamination`` (the distinct matches by kind; empty when there is none).
     """
-    patterns = dict(CONTAMINATION_RES)
+    inputs = tool_inputs(transcript)
+    calls = [json.dumps(value, ensure_ascii=False) for value in inputs]
+    opened = [name for name in SKILL_NAMES if any(_skill_opened(name).search(call) for call in calls)]
+    roots = [posixpath.normpath(root) for root in protected]
+    words = [word for value in inputs for text in _strings(value) for word in _PATH_WORD_RE.findall(text)]
+    found: dict[str, set[str]] = {}
+    for word in words:
+        for kind, rx in CONTAMINATION_DIRS.items():
+            found.setdefault(kind, set()).update(match.group(0) for match in rx.finditer(word))
+        if _protected_path(word, roots):
+            for kind, rx in CONTAMINATION_FILES.items():
+                found.setdefault(kind, set()).update(match.group(0) for match in rx.finditer(word))
     if names := sorted(hosts):
-        patterns["host repository"] = re.compile("|".join(map(re.escape, names)), re.IGNORECASE)
-    opened = [name for name in SKILL_NAMES if _skill_opened(name).search(transcript)]
-    found = {kind: sorted({match.group(0) for match in rx.finditer(transcript)}) for kind, rx in patterns.items()}
+        host_rx = re.compile(
+            rf"(?<![\w.-])(?:{'|'.join(map(re.escape, names))})(?=(?:\.git)?(?![\w.-]))", re.IGNORECASE
+        )
+        found["host repository"] = {
+            match.group(0) for value in inputs for text in _strings(value) for match in host_rx.finditer(text)
+        }
     return {
         "skills_opened": opened,
         "adherence": "pr-loop" in opened,
-        "contamination": {kind: matches for kind, matches in found.items() if matches},
+        "contamination": {kind: sorted(matches) for kind, matches in found.items() if matches},
     }
 
 
