@@ -13,7 +13,7 @@ Consider a conditional lens only when the diff implicates it:
 - **Infrastructure/supply chain:** Actions, containers, IaC/IAM, dependencies, build/release, provenance, deployment order.
 - **Observability:** critical background work, retries, recovery, transitions, distinguishable failure/partial states.
 - **Documentation:** materially incorrect or incomplete changed comments, examples, defaults, commands, permissions, operational guidance.
-- **Maintainability:** introduced duplication, speculative abstractions, needless branching or complexity without current requirements.
+- **Maintainability:** introduced duplication, speculative abstractions, needless branching or complexity without current requirements, or newly added workaround comments masking unfixed root causes and redundant narrating comments that add noise.
 - **Beyond-diff:** effects that land outside the changed lines; see the gated procedure below.
 
 ## Beyond-diff lens

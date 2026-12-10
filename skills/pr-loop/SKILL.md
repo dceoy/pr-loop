@@ -7,7 +7,7 @@ description: Implement GitHub Issues into reviewed single, independent or stacke
 
 Compose [`issue-to-pr`](../issue-to-pr/SKILL.md), [`pr-review`](../pr-review/SKILL.md), and [`pr-feedback-triage`](../pr-feedback-triage/SKILL.md) so every PR ends with final base/head reviewed, published feedback reconciled, and completed CI failures assessed. Each skill owns its mechanics, safety checks, and signed publications; do not duplicate its review, feedback, or CI assessment. Work bottom-up through dependent PRs and separately through independent PRs.
 
-Track a PR dependency graph, an entry phase (`review` or `triage`), and a phase (`review`, `triage`, `reconcile`, `done`) per PR, reporting graph/phase/restart changes. Run required phases without asking for intermediate confirmation. Do not add unrelated changes, merge PRs, clear reviewer state, or wait for third-party reviews or unrelated CI.
+Track a PR dependency graph, an entry phase (`review` or `triage`), a phase (`review`, `triage`, `reconcile`, `done`) per PR, and an append-only structured decision trail (phase, PR, decision, grounds, evidence, outcome; never committed to the repository), reporting graph/phase/restart changes and key decisions. Run required phases without asking for intermediate confirmation. Do not add unrelated changes, merge PRs, clear reviewer state, or wait for third-party reviews or unrelated CI.
 
 ## Procedure
 

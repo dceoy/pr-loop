@@ -28,7 +28,8 @@ End each published top-level body (review body, triage reply, or PR description)
 
 - Read what the task depends on even when the request does not point to it: repository instructions (`AGENTS.md`, `CLAUDE.md`, contributing guides), linked Issues and their comments, referenced PRs, and the code and tests around the change.
 - Carry the work through to verified PRs without pausing to confirm a plan or to ask what the repository answers; use `STATUS: blocked` only for a missing material decision.
-- Implement what the Issues require. Add tests, docs, or refactors only when the Issue or repository conventions call for them; mention other ideas in the final report.
+- Implement what the Issues require. Add tests, docs, or refactors only when the Issue or repository conventions call for them; mention other ideas in the final report. Avoid narrating comments and workaround comments that paper over fixable defects; fix the root cause or express invariants in code, types, or tests.
+- For bug-fix Issues, write or run a failing regression test that reproduces the defect before applying the fix, then confirm it passes afterward (when the repository has a runnable test harness).
 - Before committing, run a real check that exercises the change: the project's tests, type-checker, or build, or the changed command itself. A syntax-only check or a command that failed to start does not count. If only declared dependencies are missing, install them with the project's own package manager and lockfile, never with `sudo` or the system package manager. If no real check can run, name the skipped check and why in the result.
 
 ## Invariants
@@ -41,7 +42,7 @@ End each published top-level body (review body, triage reply, or PR description)
 
 ## Planning
 
-A ready plan must be decision-complete: scope, affected interfaces, implementation decisions, constraints, and verification. Decide `single`, `independent`, `stacked`, or `mixed` before editing. For each planned PR, record the owning Issues, responsibility, branch, parent PR (if any), expected base, and QA. Require a topological order and an explicit cap on PR count (default 5; caller may override). If an explicit split cannot be represented safely within that bound, return `STATUS: blocked` (below) rather than silently consolidate it.
+A ready plan must be decision-complete: scope, affected interfaces, implementation decisions, constraints, and verification. For changes crossing module boundaries or splitting into multiple PRs, compare concrete design options (types/signatures, module boundaries, state ownership) before editing and record the chosen boundary. Decide `single`, `independent`, `stacked`, or `mixed` before editing. For each planned PR, record the owning Issues, responsibility, branch, parent PR (if any), expected base, and QA. Require a topological order and an explicit cap on PR count (default 5; caller may override). If an explicit split cannot be represented safely within that bound, return `STATUS: blocked` (below) rather than silently consolidate it.
 
 If one material decision is missing, return only:
 
@@ -58,7 +59,7 @@ Finish when every planned PR is open with its verified repository, base ref/SHA,
 
 ## PR description
 
-Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write the body as a short briefing under these headings, dropping empty ones:
+Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write in plain, direct technical prose—lead with behavior and impact, cite concrete checks and conditions, and omit AI filler, hedging, praise padding, or decorative narration—under these headings, dropping empty ones:
 
 - `## Why`: the goal and the owning Issues.
 - `## What changed`: the behavior change, not a file list.
