@@ -1,56 +1,56 @@
 {
   "files": {
     "skills/issue-to-pr/SKILL.md": {
-      "bytes": 7712,
-      "budget": 7712
+      "bytes": 6109,
+      "budget": 6109
     },
     "skills/issue-to-pr/references/multi-pr.md": {
-      "bytes": 4206,
-      "budget": 4206
+      "bytes": 4178,
+      "budget": 4178
     },
     "skills/pr-feedback-triage/SKILL.md": {
-      "bytes": 13461,
-      "budget": 13461
+      "bytes": 10733,
+      "budget": 10733
     },
     "skills/pr-feedback-triage/references/ci-evidence.md": {
-      "bytes": 2391,
-      "budget": 2391
+      "bytes": 2313,
+      "budget": 2313
     },
     "skills/pr-feedback-triage/references/ci-remediation.md": {
-      "bytes": 4713,
-      "budget": 4713
+      "bytes": 4244,
+      "budget": 4244
     },
     "skills/pr-feedback-triage/references/feedback-replies.md": {
-      "bytes": 3169,
-      "budget": 3169
+      "bytes": 4290,
+      "budget": 4290
     },
     "skills/pr-feedback-triage/references/merge-conflicts.md": {
-      "bytes": 7154,
-      "budget": 7154
+      "bytes": 6938,
+      "budget": 6938
     },
     "skills/pr-loop/SKILL.md": {
-      "bytes": 10703,
-      "budget": 10703
+      "bytes": 9900,
+      "budget": 9900
     },
     "skills/pr-review/SKILL.md": {
-      "bytes": 5039,
-      "budget": 5039
+      "bytes": 4026,
+      "budget": 4026
     },
     "skills/pr-review/references/finding-validation.md": {
-      "bytes": 5141,
-      "budget": 5141
+      "bytes": 7172,
+      "budget": 7172
     },
     "skills/pr-review/references/github-posting.md": {
-      "bytes": 6255,
-      "budget": 6255
+      "bytes": 6655,
+      "budget": 6655
     },
     "skills/pr-review/references/review-lenses.md": {
-      "bytes": 3568,
-      "budget": 3568
+      "bytes": 3892,
+      "budget": 3892
     }
   },
   "total": {
-    "bytes": 73512,
-    "budget": 73512
+    "bytes": 70450,
+    "budget": 70450
   }
 }

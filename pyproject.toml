@@ -1,7 +1,7 @@
 [project]
 name = "pr-loop-eval"
 version = "0.1.0"
-description = "E2E scenario evaluation harness for pr-loop (not a distributed package)"
+description = "Maintainer-side checks of the pr-loop skill prose (not a distributed package)"
 readme = "eval/README.md"
 requires-python = ">= 3.11"
 dependencies = []

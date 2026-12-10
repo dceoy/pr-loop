@@ -1,12 +1,12 @@
 # Finding Validation
 
-Discovery yields hypotheses; **try to disprove each one** before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for relevant counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths.
+Discovery yields hypotheses; try to disprove each before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths.
 
 Never publish solely because a pattern looks suspicious, violates generic best practice, or has high tool/model confidence.
 
 ## Disposition
 
-- `confirmed`: evidence establishes a changed, reachable root cause and credible material impact.
+- `confirmed`: evidence establishes a changed root cause, reachable under the target's documented preconditions in a realistic current-version workflow, with credible material impact. A candidate reachable only through the contrived chains described under the materiality floor below is not confirmed as a blocking finding, whatever its evidence level.
 - `rejected`: a control, counterexample, mistaken assumption, duplicate, pre-existing unrelated behavior, unreachable path, or unsupported impact defeats the claim.
 - `needs-human`: one named external fact remains necessary to resolve material merge risk; use sparingly.
 
@@ -20,7 +20,7 @@ Record an evidence level with every disposition: `evidence: cited | traced | exe
 
 Levels are ordered `cited` < `traced` < `executed`. Record the highest level actually reached. Never claim `executed` for a command that was not run, failed to start, or failed for a reason other than the claimed defect.
 
-Execution is not mandatory. A finding at `cited` or above remains publishable when it satisfies the disposition and evidence gates; an evidence level supplements those gates and never replaces them.
+Execution is not mandatory: a finding at `cited` or above remains publishable when it satisfies the disposition and evidence gates; evidence supplements, never replaces, them.
 
 ## Reproduction by execution
 
@@ -42,14 +42,22 @@ For correctness/reliability findings that a focused failing test or repro comman
 - **Compatibility/docs:** identify the affected external contract or factual documentation mismatch.
 - **Maintainability:** show newly introduced concrete duplication, unnecessary complexity, or speculative flexibility; suggest only minimal KISS/DRY/YAGNI remediation.
 
-Merge candidate findings sharing one changed root cause; keep distinct independently reachable failures. Rank impact (`critical`, `high`, `medium`, `low`), not confidence; normally suppress `low`.
+Merge candidates sharing one changed root cause; keep distinct reachable failures separate. Rank impact (`critical`, `high`, `medium`, `low`), not confidence; normally suppress `low`.
+
+## Materiality floor and severity calibration
+
+A finding may block — publish at `critical` or `high` severity — only if it is reachable under the target's documented preconditions in a current-version workflow, and in realistic operation it can corrupt results, lose accepted work, or silently misreport (the harms that justify the highest severity, P1). A candidate that needs a contrived chain instead — several simultaneous failures, precise timing or size coincidences, concurrent writers where the contract specifies a single writer, selective out-of-band deletion of state, or other out-of-spec use — does not block: report it, if its residual risk is worth stating, as a non-blocking note at `medium` or `low` severity, with the triggering assumptions stated explicitly so the merge decision can weigh them. This floor gates blocking, not reporting, and no evidence level lifts a below-floor candidate to blocking severity: executed proof that a contrived chain works still leaves it theoretical.
+
+Before raising a migration, upgrade, or backward-compatibility finding, verify that the state format it concerns actually shipped — reached the default branch or a release. State created only by commits inside the same unmerged PR is not legacy: do not treat an unmerged intermediate commit's format as a production schema, and do not demand crash-consistent migration paths between unmerged commits of one PR.
+
+In a re-review round, state for each new finding whether the defect was already present before any review-fix commit — at the reviewed base or introduced by the PR's pre-fix commits — or was introduced by an intervening fix commit. The composing loop classifies new findings this way (with below-floor candidates as theoretical) for its convergence circuit breaker.
 
 ## High-severity evidence
 
-A `critical` or `high` finding is published at that severity only with `executed` evidence: a repro command, a failing test, or equivalent run output obtained under the reproduction rules above.
+A `critical` or `high` finding is published at that severity only with `executed` evidence: a repro command, a failing test, or equivalent run output obtained under the reproduction rules above, and only when it also passes the materiality floor above.
 
-- Without it, whether because no secret-less isolated runtime exists, the failure is not cheaply reproducible, or the run did not complete, downgrade the finding to `medium` before publication instead of blocking it. The downgraded finding stays publishable under the normal gates and may state the higher impact it would carry if demonstrated.
+- Without it, whether because no secret-less isolated runtime exists, the failure is not cheaply reproducible, or the run did not complete, downgrade the finding to `medium` instead of blocking it. The downgraded finding stays publishable under the normal gates and may state the higher impact it would carry if demonstrated.
 - The gate applies only to `critical` and `high`; `medium` and `low` findings need no executable evidence, and no evidence level ever raises severity.
 - Never satisfy the gate by executing outside the isolation rules, such as against live systems or in a runtime holding publication credentials.
 
-A publishable finding must arise from changed behavior, survive counterevidence, have credible impact and a proportional fix, map accurately to the diff if inline, and not repeat already-addressed feedback. Publish only findings strong enough to interrupt the author.
+A publishable finding must arise from changed behavior, survive counterevidence, have credible impact and a proportional fix, map accurately to the diff if inline, and not repeat addressed feedback. Publish only findings strong enough to interrupt the author.

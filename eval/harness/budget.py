@@ -20,11 +20,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import Any, cast
 
-if TYPE_CHECKING:
-    from result import JsonObject
-
+# JSON-shaped values are dynamic by nature; the alias names the intent at each use.
+JsonObject = dict[str, Any]
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT = ROOT / "eval" / "skill-bytes.json"

@@ -1,1 +1,1 @@
-"""Self-tests for the pr-loop E2E evaluation harness."""
+"""Tests for the maintainer-side checks in eval/harness."""
