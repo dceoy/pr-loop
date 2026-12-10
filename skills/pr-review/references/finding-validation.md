@@ -1,6 +1,6 @@
 # Finding Validation
 
-Discovery yields hypotheses; try to disprove each before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths.
+Discovery yields hypotheses; try to disprove each before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths. When a candidate questions an existing design choice, threshold, or invariant whose rationale is not obvious from the diff, inspect primary history (`git log`, `git blame`, prior commits/PRs) before concluding it is a defect.
 
 Never publish solely because a pattern looks suspicious, violates generic best practice, or has high tool/model confidence.
 
