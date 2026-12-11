@@ -39,7 +39,7 @@ For correctness/reliability findings that a focused failing test or repro comman
 - **Correctness/reliability:** show a concrete execution/input/state causing wrong results, loss, duplication, leak, or hidden failure.
 - **Tests:** name a material regression the suite would miss.
 - **Performance:** identify a realistic workload, scale, frequency, or lifecycle impact.
-- **Compatibility/docs:** identify the affected external contract or factual documentation mismatch.
+- **Compatibility/docs:** identify the affected external contract, factual documentation mismatch, or inaccurate/stale PR title, description, diagram, or required declaration.
 - **Maintainability:** show newly introduced concrete duplication, unnecessary complexity, or speculative flexibility; suggest only minimal KISS/DRY/YAGNI remediation.
 
 Merge candidates sharing one changed root cause; keep distinct reachable failures separate. Rank impact (`critical`, `high`, `medium`, `low`), not confidence; normally suppress `low`.

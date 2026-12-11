@@ -9,8 +9,8 @@
       "budget": 4328
     },
     "skills/pr-feedback-triage/SKILL.md": {
-      "bytes": 11348,
-      "budget": 11348
+      "bytes": 11729,
+      "budget": 11729
     },
     "skills/pr-feedback-triage/references/ci-evidence.md": {
       "bytes": 2313,
@@ -21,8 +21,8 @@
       "budget": 4318
     },
     "skills/pr-feedback-triage/references/feedback-replies.md": {
-      "bytes": 4507,
-      "budget": 4557
+      "bytes": 4584,
+      "budget": 4584
     },
     "skills/pr-feedback-triage/references/merge-conflicts.md": {
       "bytes": 6938,
@@ -37,20 +37,20 @@
       "budget": 4026
     },
     "skills/pr-review/references/finding-validation.md": {
-      "bytes": 7398,
-      "budget": 7398
+      "bytes": 7473,
+      "budget": 7473
     },
     "skills/pr-review/references/github-posting.md": {
       "bytes": 6721,
       "budget": 6759
     },
     "skills/pr-review/references/review-lenses.md": {
-      "bytes": 4004,
-      "budget": 4004
+      "bytes": 4191,
+      "budget": 4191
     }
   },
   "total": {
-    "bytes": 73181,
-    "budget": 73269
+    "bytes": 73901,
+    "budget": 73939
   }
 }
