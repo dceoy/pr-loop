@@ -1,28 +1,22 @@
 # Multi-PR planning and publication
 
-Use this reference only when `issue-to-pr` needs more than one PR. Keep the single-PR procedure unchanged when one cohesive PR satisfies the Issues.
+Use this reference only when `issue-to-pr` needs more than one PR; single-PR runs stay unchanged.
 
-## Plan the smallest safe graph
+## Planning
 
-- Honor requested PR boundaries/order; inspect named existing PRs rather than creating duplicates. Do not split solely because a diff is large.
-- Use independent PRs for unrelated responsibilities at the same frozen trunk SHA. Use stacked PRs for changes dependent on earlier commits: linear same-repository chains such as `main <- model <- API <- integration`, with each PR targeting its immediate predecessor's branch. No fan-out inside a stack; use separate stacks or revise the plan. Mixed graphs are permitted.
-- Default to at most five PRs, unless the caller sets another finite limit. If a required split cannot be represented safely, return `blocked` rather than silently combine it.
-- Before edits, freeze Issue identities/material versions, target branch and SHA; compare interface, type, and state-ownership options across module boundaries so each layer owns a clean boundary without leaking intermediate state; record mode, topological order, edges, and per-PR owning Issues, responsibility/interfaces, branch, parent, exact expected base, acceptance/QA checks, and recovery/retry bounds. Each layer must build and be reviewable without unmerged successors. Distinguish parent-relative diffs from cumulative stack changes.
-- If an essential dependency, required split, or acceptance condition remains ambiguous, use the main skill's `STATUS: blocked` question contract.
+- Honor requested PR boundaries/order and inspect named existing PRs rather than creating duplicates.
+- Root independent PRs (unrelated responsibilities) at the same frozen trunk SHA. Form linear same-repository stacks (`main <- model <- API <- integration`) for dependent changes, with no fan-out inside a stack (use separate stacks or mixed graphs instead).
+- Default to at most 5 PRs unless the caller sets another finite limit. If a required split cannot be represented safely, return `blocked` rather than silently combining it.
+- Ensure each layer owns a clean module boundary, builds and is reviewable without unmerged successors, and distinguishes parent-relative diffs from cumulative stack changes.
 
-## Implement and publish
+## Publication
 
-1. Implement serially with one writer in topological order: each root starts at the frozen target SHA and each layer at its verified parent head. Confirm its scoped parent-relative diff, Issue requirements, integration with ancestors, and QA.
-2. Before publication, refresh material Issue content, target base, and expected parent heads; replan on material changes. Do not attribute tests from a different commit to the candidate.
-3. Publish every commit through a new, absent remote ref, with atomic create-if-absent semantics. Verify exact remote SHA. A preflight absence check is not atomic; never substitute force-push or an implicit stack-command push.
-4. Create and re-fetch each PR, verifying same repository, exact base ref/SHA and head ref/SHA, Issue coverage, and parent relation. Use `Refs #123` for partial Issue coverage, not `Fixes #123` unless that one merged PR closes the Issue.
-5. Prefer GitHub-native stack metadata when supported and safely available, but only after refreshing and verifying every planned base/head pair. The stack REST endpoint `POST /repos/{owner}/{repo}/stacks` accepts verified PR numbers in bottom-to-top order; read back membership via `GET /repos/{owner}/{repo}/stacks?pull_request=<number>` or `GET /repos/{owner}/{repo}/stacks/<stack-number>`, asserting exact order and head SHAs. Do not use `gh stack link`: it may push branches or retarget PRs. Do not install unrequested extensions or claim native linkage from base/head checks alone. When native API support/verification is absent, retain and label a normal branch-based dependent PR chain.
-6. Re-fetch all PRs and verify graph edges, target base, ancestor relations, head SHAs, and complete intended coverage. Return `STATUS: complete` only for the fully verified set.
-
-`gh stack submit --auto --open` is noninteractive but can partially push/update branches. Do not use it when it would violate create-only ref and expected-SHA guarantees.
+1. Implement serially in topological order; before publishing each PR, refresh material Issue content, target base, and expected parent heads (replan on material changes). Never attribute tests from another commit to the candidate.
+2. Publish each commit via atomic create-if-absent remote ref creation and verify the exact remote SHA. A preflight absence check is not atomic; do not substitute force-push or implicit stack-command pushes such as `gh stack submit --auto --open` when they violate create-only/expected-SHA guarantees.
+3. Create and re-fetch each PR, verifying repo, exact base/head refs and SHAs, Issue coverage, and parent relation. Use `Refs #123` for partial coverage, reserving `Fixes #123` for a single PR that closes the Issue.
+4. For GitHub-native stacks, after refreshing and verifying every base/head pair, submit verified PR numbers bottom-to-top to `POST /repos/{owner}/{repo}/stacks` and read back membership via `GET /repos/{owner}/{repo}/stacks?pull_request=<number>` or `GET /repos/{owner}/{repo}/stacks/<stack-number>` to assert exact order and head SHAs. Avoid `gh stack link` (it may push branches or retarget PRs) and do not install unrequested extensions or claim native linkage from base/head checks alone; otherwise keep a branch-based dependent PR chain.
+5. Re-fetch all PRs and verify all edges, base/head SHAs, and Issue coverage before returning `STATUS: complete`.
 
 ## Partial failures
 
-Preserve every verified created PR, branch, commit, and its base/head on partial failure. Return `stopped` with URLs, exact unfinished stage, and safe recovery state. For retries, verify prior output, ownership, SHAs, Issue coverage, and graph edges before resuming. Never create duplicate PRs, adopt unrelated branches, silently retarget, delete partially published state, overwrite unexpected refs, merge, auto-merge, close Issues, dismiss reviews, or bypass branch protection.
-
-Examples: dependent model/API/integration stages form one stack; unrelated CLI and documentation changes form independent PRs. An indivisible change stays in one PR unless the caller requires splitting, in which case an unsafe split blocks publication.
+On partial failure, preserve all verified PRs, branches, and commits, and return `stopped` with URLs, the unfinished stage, and safe recovery state. On retry, verify prior PRs, ownership, SHAs, and edges before resuming. Never create duplicate PRs, adopt unrelated branches, silently retarget, delete partially published state, overwrite unexpected refs, merge, close Issues, dismiss reviews, or bypass branch protection.
