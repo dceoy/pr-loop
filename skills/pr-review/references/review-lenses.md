@@ -1,32 +1,26 @@
 # Review Lenses
 
-Choose scopes from changed behavior and concrete risk, not filenames or generic checklists. For unscoped reviews, cover correctness/regression risk; include tests and documentation when relevant. Explicit user scope overrides the baseline.
+Select a small set of risk-driven scopes from changed behavior, not filenames or generic checklists. Unscoped reviews cover correctness/regression risk plus relevant tests and docs; explicit user scope overrides this baseline. Apply [finding validation](finding-validation.md)'s gates to every lens rather than offering generic best-practice advice.
 
-Consider a conditional lens only when the diff implicates it:
+Activate a conditional lens only when the diff implicates it:
 
-- **Security:** authn/authz, secrets, untrusted input, serialization, file/process/network access, CI or deployment credentials.
-- **Reliability/I/O:** errors, retries, fallback, cleanup, partial operations, external services, asynchronous failures.
-- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility. Before treating a format as legacy, verify it actually shipped (reached the default branch or a release); state created only by this PR's unmerged commits is not legacy and must not be demanded to survive crash-consistent migration between unmerged commits (see [finding validation](finding-validation.md)'s materiality floor).
+- **Security:** authn/authz, secrets, untrusted input, serialization, file/process/network access, CI/deployment credentials.
+- **Reliability/I/O:** error handling, retries, fallbacks, cleanup, partial operations, external services, async failures.
+- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility (verify formats actually shipped before treating them as legacy; see [finding validation](finding-validation.md)).
 - **Concurrency/lifecycle:** shared state, queues, caches, locking, timers/listeners, cancellation, idempotency, leaks, ordering.
-- **API/compatibility:** public interfaces, CLI/config/environment, files/protocols, workflow inputs/outputs, consumed schemas.
-- **Performance:** unbounded work, database/network calls, batching, allocation, caching, pagination, startup, long-lived resources.
+- **API/compatibility:** public interfaces, CLI/config/env, files/protocols, workflow inputs/outputs, consumed schemas.
+- **Performance:** unbounded work, DB/network calls, batching, allocation, caching, pagination, startup, long-lived resources.
 - **Infrastructure/supply chain:** Actions, containers, IaC/IAM, dependencies, build/release, provenance, deployment order.
-- **Observability:** critical background work, retries, recovery, transitions, distinguishable failure/partial states.
-- **Documentation:** materially incorrect or incomplete changed comments, examples, defaults, commands, permissions, operational guidance, or PR title/description (mismatched scope or behavior claims, stale diagrams or verification notes, broken Issue links, or missing repository-required template sections or declarations).
-- **Maintainability:** introduced duplication, speculative abstractions, needless branching or complexity without current requirements, or newly added workaround comments masking unfixed root causes and redundant narrating comments that add noise.
-- **Beyond-diff:** effects that land outside the changed lines; see the gated procedure below.
+- **Observability:** background work, retries, recovery, state transitions, distinguishable failure/partial states.
+- **Documentation:** materially wrong or incomplete comments, examples, defaults, commands, permissions, or PR title/description (mismatched behavior claims, stale diagrams/verification notes, broken Issue links, missing required sections/declarations).
+- **Maintainability:** newly introduced duplication, speculative abstractions, needless complexity, workaround comments masking fixable defects, or redundant narrating comments.
+- **Beyond-diff:** effects outside changed lines (gated below).
 
 ## Beyond-diff lens
 
-Trigger this lens only when the diff changes a shared or exported surface: a public function, type, or module boundary; a CLI flag, configuration key, default, or environment variable; a file, schema, or protocol format; a workflow input, output, or reusable workflow; or the lower layer of a stacked PR. Skip it for changes confined to private implementation details, so it does not add cost to every review.
+Trigger only when the diff changes a shared/exported surface (public function/type/module boundary, CLI flag, config/env key or default, file/schema/protocol format, workflow interface, or lower layer of a stacked PR). Skip for private implementation changes.
 
-When triggered:
-
-1. Enumerate the affected surface's dependents outside the diff on the frozen head: callers and importers, configuration and environment consumers, workflows and scripts, and downstream PRs stacked on this branch. List each as affected, safe, or unverified.
-2. For each dependent claimed safe, record one piece of evidence from a command run on the frozen head, such as the caller's tests, a build or type-check, or an exhaustive reference search, with the command and its trimmed output. Follow [finding-validation.md](finding-validation.md)'s reproduction rules for any command that runs PR code. Reading alone does not make a dependent safe; without such evidence, mark it unverified.
-3. Treat downstream stacked PRs as names to report, not as evidence: their heads are separate snapshots, so do not mix their code into this review's evidence or mutate them.
-4. Publish a finding only for a concrete break that passes the normal evidence gates. Report unverified dependents as review limitations, not findings.
-
-This lens is read-only: execution stays in the frozen head's local working tree and never mutates GitHub state.
-
-Use a small number of coherent scopes; split only for distinct risks. Apply [finding-validation.md](finding-validation.md)'s evidence/publication gates to security, tests, performance, compatibility, documentation, and maintainability instead of widening review into best-practice advice.
+1. Enumerate outside-diff dependents on the frozen head (callers/importers, config/env consumers, workflows/scripts, downstream stacked PRs) as affected, safe, or unverified.
+2. Claim a dependent `safe` only with command evidence run on the frozen head (caller tests, build/type-check, or exhaustive reference search, following [finding validation](finding-validation.md)'s execution rules); reading alone leaves it `unverified`.
+3. Treat downstream stacked PRs as names to report, never mixing their code into this snapshot or mutating them.
+4. Publish findings only for concrete breaks passing the normal gates; report unverified dependents as review limitations. Read-only in the frozen-head tree.

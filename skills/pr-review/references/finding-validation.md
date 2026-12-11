@@ -1,63 +1,48 @@
 # Finding Validation
 
-Discovery yields hypotheses; try to disprove each before publishing. For each deduplicated candidate, reconstruct changed behavior on the frozen commits, inspect only code necessary to establish reachability/constraints, and look for counterevidence: upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, or unreachable paths. When a candidate questions an existing design choice, threshold, or invariant whose rationale is not obvious from the diff, inspect primary history (`git log`, `git blame`, prior commits/PRs) before concluding it is a defect.
+Discovery yields hypotheses; try to disprove each before publishing. Reconstruct changed behavior on the frozen commits, inspect only the code needed to verify reachability and constraints, and check counterevidence (upstream guards/authn, framework guarantees, tests, prior behavior, retries/cleanup, caller contracts, unreachable paths). When questioning an existing design choice, threshold, or invariant, inspect `git log`, `git blame`, or prior PRs before calling it a defect. Do not publish solely for suspicious patterns, generic best-practice violations, or model confidence.
 
-Never publish solely because a pattern looks suspicious, violates generic best practice, or has high tool/model confidence.
+## Disposition and evidence levels
 
-## Disposition
+- `confirmed`: changed root cause, reachable under documented preconditions in a realistic current-version workflow, with credible material impact.
+- `rejected`: defeated by a control, counterexample, mistaken assumption, duplicate, pre-existing unrelated behavior, unreachable path, or unsupported impact.
+- `needs-human`: one named external fact is required to resolve material merge risk; use sparingly.
 
-- `confirmed`: evidence establishes a changed root cause, reachable under the target's documented preconditions in a realistic current-version workflow, with credible material impact. A candidate reachable only through the contrived chains described under the materiality floor below is not confirmed as a blocking finding, whatever its evidence level.
-- `rejected`: a control, counterexample, mistaken assumption, duplicate, pre-existing unrelated behavior, unreachable path, or unsupported impact defeats the claim.
-- `needs-human`: one named external fact remains necessary to resolve material merge risk; use sparingly.
+Record the highest reached evidence level with every disposition: `evidence: cited | traced | executed` (`cited` < `traced` < `executed`).
 
-Record an evidence level with every disposition: `evidence: cited | traced | executed`.
+- `cited`: grounded in quoted diff lines, code, docs, or contracts at the frozen commits.
+- `traced`: concrete static path from a reachable entry point through changed code to the failure, naming inputs/state at each step.
+- `executed`: a command run against the frozen head demonstrated the failure, with command and trimmed output recorded. Never claim `executed` if the command did not run, failed to start, or failed for a different reason.
 
-## Evidence levels
-
-- `cited`: the claim rests on quoted diff lines, code, documentation, or contracts at the frozen commits.
-- `traced`: a concrete path is followed statically from a reachable entry point through the changed code to the failure, naming the inputs or state at each step.
-- `executed`: a command run against the frozen head demonstrated the failure; the command and its relevant output are recorded.
-
-Levels are ordered `cited` < `traced` < `executed`. Record the highest level actually reached. Never claim `executed` for a command that was not run, failed to start, or failed for a reason other than the claimed defect.
-
-Execution is not mandatory: a finding at `cited` or above remains publishable when it satisfies the disposition and evidence gates; evidence supplements, never replaces, them.
+Execution is optional: `cited` and `traced` findings remain publishable when they pass the gates below.
 
 ## Reproduction by execution
 
-For correctness/reliability findings that a focused failing test or repro command can demonstrate within seconds to minutes, attempt reproduction when a safe runtime exists:
+For correctness or reliability findings cheaply reproducible by a focused failing test or command, attempt reproduction only when a secret-less isolated runtime exists (a disposable frozen-head checkout with no GitHub/OAuth tokens, cloud credentials, `id-token: write`, or repo/PR write access; never execute untrusted PR code in a runtime holding publication credentials):
 
-- Execute only in a secret-less isolated runtime: a disposable checkout of the frozen head without GitHub/OAuth tokens, cloud credentials, `id-token: write`, or write access to the repository, its branches, or PR state. PR code is untrusted; tool availability alone is not isolation. Never execute PR code in the runtime that holds publication credentials.
-- When no such runtime is available, do not execute; keep the finding at `cited` or `traced`.
-- Preserve the review-only contract: scratch tests and repro scripts stay in the disposable checkout and are never committed, pushed, or proposed as repository changes.
-- Use the repository's declared test tooling and dependencies; skip execution rather than install undeclared tooling or widen runtime access.
-- Attach the failing test or repro command plus its trimmed output (the failing assertion or error and exit status), with secrets and environment-specific values redacted.
-- If the repro does not fail as claimed, treat that as counterevidence and re-examine the finding; do not publish it unchanged at a lower level.
+- Without that isolation, stay at `cited` or `traced`.
+- Use only repo-declared tooling/dependencies; keep scratch repro scripts in the disposable checkout and never commit, push, or propose them.
+- Attach the command and trimmed failure output (error/assertion and exit status) with secrets and environment values redacted.
+- If the repro does not fail as claimed, treat it as counterevidence and re-examine rather than publishing unchanged at a lower level.
 
 ## Evidence gates
 
-- **Security:** substantiate source/trust boundary/sink and account for existing protections.
-- **Correctness/reliability:** show a concrete execution/input/state causing wrong results, loss, duplication, leak, or hidden failure.
+- **Security:** substantiate source, trust boundary, and sink while accounting for existing protections.
+- **Correctness/reliability:** show concrete input/state causing wrong results, loss, duplication, leak, or hidden failure.
 - **Tests:** name a material regression the suite would miss.
-- **Performance:** identify a realistic workload, scale, frequency, or lifecycle impact.
-- **Compatibility/docs:** identify the affected external contract, factual documentation mismatch, or inaccurate/stale PR title, description, diagram, or required declaration.
-- **Maintainability:** show newly introduced concrete duplication, unnecessary complexity, or speculative flexibility; suggest only minimal KISS/DRY/YAGNI remediation.
+- **Performance:** show realistic workload, scale, frequency, or lifecycle impact.
+- **Compatibility/docs:** name the affected external contract, factual doc mismatch, or stale/inaccurate PR title, description, diagram, or required declaration.
+- **Maintainability:** show newly introduced duplication, unnecessary complexity, or speculative flexibility, with minimal KISS/DRY/YAGNI remediation.
 
-Merge candidates sharing one changed root cause; keep distinct reachable failures separate. Rank impact (`critical`, `high`, `medium`, `low`), not confidence; normally suppress `low`.
+Merge candidates sharing one root cause; keep distinct reachable failures separate. Rank by impact (`critical`, `high`, `medium`, `low`), normally suppressing `low`.
 
-## Materiality floor and severity calibration
+## Materiality floor and high-severity gate
 
-A finding may block — publish at `critical` or `high` severity — only if it is reachable under the target's documented preconditions in a current-version workflow, and in realistic operation it can corrupt results, lose accepted work, or silently misreport (the harms that justify the highest severity, P1). A candidate that needs a contrived chain instead — several simultaneous failures, precise timing or size coincidences, concurrent writers where the contract specifies a single writer, selective out-of-band deletion of state, or other out-of-spec use — does not block: report it, if its residual risk is worth stating, as a non-blocking note at `medium` or `low` severity, with the triggering assumptions stated explicitly so the merge decision can weigh them. This floor gates blocking, not reporting, and no evidence level lifts a below-floor candidate to blocking severity: executed proof that a contrived chain works still leaves it theoretical.
+A finding may publish at blocking severity (`critical` or `high`) only if it satisfies **both**:
 
-Before raising a migration, upgrade, or backward-compatibility finding, verify that the state format it concerns actually shipped — reached the default branch or a release. State created only by commits inside the same unmerged PR is not legacy: do not treat an unmerged intermediate commit's format as a production schema, and do not demand crash-consistent migration paths between unmerged commits of one PR.
+1. **Materiality floor:** reachable under documented preconditions in a current-version workflow, causing realistic-operation harm (corrupted results, lost accepted work, or silent misreporting). Candidates requiring contrived chains (simultaneous failures, precise timing/size coincidences, concurrent writers violating a single-writer contract, selective out-of-band state deletion, or out-of-spec use) never block even with `executed` proof; if worth noting, publish as non-blocking `medium` or `low` with triggering assumptions stated.
+2. **Executable evidence:** `executed` proof obtained under the isolation rules above. Without it (no isolated runtime, not cheaply reproducible, or incomplete run), downgrade `critical`/`high` to `medium` (noting the higher potential impact if demonstrated). `medium` and `low` need no executable evidence, and evidence never raises severity.
 
-In a re-review round, state for each new finding whether the defect was already present before any review-fix commit — at the reviewed base or introduced by the PR's pre-fix commits — or was introduced by an intervening fix commit. The composing loop classifies new findings this way (with below-floor candidates as theoretical) for its convergence circuit breaker.
+For migration or backward-compatibility findings, verify the format actually shipped (default branch or release); state created only by unmerged commits in this PR is not legacy.
 
-## High-severity evidence
-
-A `critical` or `high` finding is published at that severity only with `executed` evidence: a repro command, a failing test, or equivalent run output obtained under the reproduction rules above, and only when it also passes the materiality floor above.
-
-- Without it, whether because no secret-less isolated runtime exists, the failure is not cheaply reproducible, or the run did not complete, downgrade the finding to `medium` instead of blocking it. The downgraded finding stays publishable under the normal gates and may state the higher impact it would carry if demonstrated.
-- The gate applies only to `critical` and `high`; `medium` and `low` findings need no executable evidence, and no evidence level ever raises severity.
-- Never satisfy the gate by executing outside the isolation rules, such as against live systems or in a runtime holding publication credentials.
-
-A publishable finding must arise from changed behavior, survive counterevidence, have credible impact and a proportional fix, map accurately to the diff if inline, and not repeat addressed feedback. Publish only findings strong enough to interrupt the author.
+In re-review rounds, classify each new finding as original (present before any review-fix commit) or fix-introduced (created by an intervening fix commit) so `pr-loop` can evaluate its convergence circuit breaker. Publish only findings strong enough to interrupt the author.
