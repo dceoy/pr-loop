@@ -62,8 +62,8 @@ Finish when every planned PR is open with its verified repository, base ref/SHA,
 Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write in plain, direct technical prose—lead with behavior and impact and cite concrete checks and conditions—under these headings, dropping empty ones:
 
 - `## Why`: the goal and the owning Issues.
-- `## What changed`: the behavior change, not a file list.
-- `## Stack`: for a dependent PR, its parent PR and position in the chain.
+- `## What changed`: the behavior change, not a file list. When the PR changes a state machine, lifecycle, protocol, or multi-component control flow, you may add one concise Mermaid diagram (`stateDiagram-v2` or `flowchart`, <=20 arrows, domain/operator labels instead of internal variable names, omitting no-op self-loops, quoting labels with parentheses, brackets, or colons); omit diagrams for straightforward fixes, refactors, or config changes.
+- `## Stack`: for a dependent PR, its parent PR, position in the chain, and (for stacks of 2+ PRs) a small deterministic Mermaid `flowchart LR` of the verified PR dependency order.
 - `## Verification`: the real checks run and their results, and any check skipped with its reason.
 
 End the body with the signature line.
