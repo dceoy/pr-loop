@@ -27,7 +27,6 @@ from pathlib import Path
 
 README = "README.md"
 ISSUE_TO_PR = "skills/issue-to-pr/SKILL.md"
-MULTI_PR = "skills/issue-to-pr/references/multi-pr.md"
 VALIDATION = "skills/pr-review/references/finding-validation.md"
 PR_REVIEW = "skills/pr-review/SKILL.md"
 POSTING = "skills/pr-review/references/github-posting.md"
@@ -117,7 +116,7 @@ CONSTANTS = (
         "issue-to-pr default PR cap",
         5,
         rf"(?:cap\s+on\s+PR\s+count\s+\(default\s+{NUM}|at\s+most\s+{NUM}\s+PRs)",
-        (ISSUE_TO_PR, MULTI_PR),
+        (ISSUE_TO_PR,),
     ),
 )
 
