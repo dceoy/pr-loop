@@ -30,7 +30,7 @@ Only `pr-review` deduplicates, arbitrates, and publishes the final review.
 
 1. Select the smallest risk-driven scopes relevant to the changed behavior.
 2. Identify concrete PR-caused defects, combining supplemental candidates and deduplicating by root cause.
-3. Validate each candidate per [finding validation](references/finding-validation.md) (evidence levels, materiality floor, and high-severity gate). Adjudicate any published triage dispute explicitly — sustain (withdraw or downgrade) or overrule with rebutting evidence — rather than re-raising it unchanged.
+3. Validate each candidate per [finding validation](references/finding-validation.md) (evidence levels, materiality floor, and high-severity gate). Use `needs-human` sparingly for one unresolved external fact creating material merge risk. Adjudicate any published triage dispute explicitly — sustain (withdraw or downgrade) or overrule with rebutting evidence — rather than re-raising it unchanged.
 4. Follow [GitHub posting](references/github-posting.md) to submit and verify one frozen-head `COMMENT` review, or return findings without mutation in `dry-run`/`no-post` mode. Caller-required historical heads require commit-bound posting (otherwise `unsupported`); do not silently retarget caller-frozen reviews.
 
 ## Result

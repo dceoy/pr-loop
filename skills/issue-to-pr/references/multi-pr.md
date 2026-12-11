@@ -4,8 +4,9 @@ Use this reference only when `issue-to-pr` needs more than one PR; single-PR run
 
 ## Planning
 
-- Inspect named existing PRs rather than creating duplicates.
+- Honor requested PR boundaries/order and inspect named existing PRs rather than creating duplicates.
 - Root independent PRs (unrelated responsibilities) at the same frozen trunk SHA. Form linear same-repository stacks (`main <- model <- API <- integration`) for dependent changes, with no fan-out inside a stack (use separate stacks or mixed graphs instead).
+- Default to at most 5 PRs unless the caller sets another finite limit. If a required split cannot be represented safely, return `blocked` rather than silently combining it.
 - Ensure each layer owns a clean module boundary, builds and is reviewable without unmerged successors, and distinguishes parent-relative diffs from cumulative stack changes.
 
 ## Publication
@@ -14,6 +15,7 @@ Use this reference only when `issue-to-pr` needs more than one PR; single-PR run
 2. Publish each commit via atomic create-if-absent remote ref creation and verify the exact remote SHA. A preflight absence check is not atomic; do not substitute force-push or implicit stack-command pushes such as `gh stack submit --auto --open` when they violate create-only/expected-SHA guarantees.
 3. Create and re-fetch each PR, verifying repo, exact base/head refs and SHAs, Issue coverage, and parent relation. Use `Refs #123` for partial coverage, reserving `Fixes #123` for a single PR that closes the Issue.
 4. For GitHub-native stacks, after refreshing and verifying every base/head pair, submit verified PR numbers bottom-to-top to `POST /repos/{owner}/{repo}/stacks` and read back membership via `GET /repos/{owner}/{repo}/stacks?pull_request=<number>` or `GET /repos/{owner}/{repo}/stacks/<stack-number>` to assert exact order and head SHAs. Avoid `gh stack link` (it may push branches or retarget PRs) and do not install unrequested extensions or claim native linkage from base/head checks alone; otherwise keep a branch-based dependent PR chain.
+5. Re-fetch all PRs and verify all edges, base/head SHAs, and Issue coverage before returning `STATUS: complete`.
 
 ## Partial failures
 

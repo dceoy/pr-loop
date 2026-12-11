@@ -40,9 +40,10 @@ Write for an intelligent, low-context reader in plain, direct technical prose (a
 
 - State the wrong changed behavior, failing condition/impact, and smallest useful fix.
 - Include `Evidence: cited`, `Evidence: traced`, or `Evidence: executed` (with repro command and trimmed output for `executed`), plus the post-gate severity from [finding validation](finding-validation.md) and any downgrade reason (lack of executable evidence or below-floor assumptions).
+- Explicitly adjudicate any published triage dispute (sustain by withdrawing/downgrading, or overrule with rebutting evidence).
 
 When no publishable findings remain, submit a non-empty `COMMENT` review such as `No new actionable findings were found in this review pass.` without implying approval or resolving unrelated feedback.
 
 ## Verification
 
-Re-fetch reviews and inline comments after submission; exit status, HTTP success, or a returned review ID alone is insufficient. Verify the current-run `COMMENT` review persisted with the frozen head (when exposed), intended body, fresh run and base markers, and every inline comment at its expected location. On inconclusive verification, re-read once for propagation delay rather than creating a duplicate review; if still unverified, report publication failure.
+Re-fetch reviews and inline comments after submission; exit status, HTTP success, or a returned review ID alone is insufficient. Verify the current-run `COMMENT` review persisted with the frozen head (when exposed), intended body, fresh run and base markers, and every inline comment at its expected location. On inconclusive verification, re-read once for propagation delay rather than creating a duplicate review; if still unverified, report publication failure. In `dry-run`/`no-post`, skip mutation and return findings stating nothing was posted.

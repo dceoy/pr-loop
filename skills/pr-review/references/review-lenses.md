@@ -6,7 +6,7 @@ Activate a conditional lens only when the diff implicates it:
 
 - **Security:** authn/authz, secrets, untrusted input, serialization, file/process/network access, CI/deployment credentials.
 - **Reliability/I/O:** error handling, retries, fallbacks, cleanup, partial operations, external services, async failures.
-- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility.
+- **Data/migrations:** schemas, formats, backfills, indexes, transactions, rollout/rollback, reader/writer compatibility (verify formats actually shipped before treating them as legacy; see [finding validation](finding-validation.md)).
 - **Concurrency/lifecycle:** shared state, queues, caches, locking, timers/listeners, cancellation, idempotency, leaks, ordering.
 - **API/compatibility:** public interfaces, CLI/config/env, files/protocols, workflow inputs/outputs, consumed schemas.
 - **Performance:** unbounded work, DB/network calls, batching, allocation, caching, pagination, startup, long-lived resources.
