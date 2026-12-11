@@ -1,7 +1,7 @@
 {
   "files": {
     "skills/issue-to-pr/SKILL.md": {
-      "bytes": 6805,
+      "bytes": 6738,
       "budget": 6805
     },
     "skills/issue-to-pr/references/multi-pr.md": {
@@ -21,7 +21,7 @@
       "budget": 4318
     },
     "skills/pr-feedback-triage/references/feedback-replies.md": {
-      "bytes": 4557,
+      "bytes": 4507,
       "budget": 4557
     },
     "skills/pr-feedback-triage/references/merge-conflicts.md": {
@@ -41,7 +41,7 @@
       "budget": 7398
     },
     "skills/pr-review/references/github-posting.md": {
-      "bytes": 6759,
+      "bytes": 6721,
       "budget": 6759
     },
     "skills/pr-review/references/review-lenses.md": {
@@ -50,7 +50,7 @@
     }
   },
   "total": {
-    "bytes": 72704,
+    "bytes": 72549,
     "budget": 72704
   }
 }

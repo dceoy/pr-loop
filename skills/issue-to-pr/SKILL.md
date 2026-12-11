@@ -59,7 +59,7 @@ Finish when every planned PR is open with its verified repository, base ref/SHA,
 
 ## PR description
 
-Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write in plain, direct technical prose—lead with behavior and impact, cite concrete checks and conditions, and omit AI filler, hedging, praise padding, or decorative narration—under these headings, dropping empty ones:
+Follow the repository's PR template and title convention when they exist; otherwise title the PR `type(scope): subject`. Write in plain, direct technical prose—lead with behavior and impact and cite concrete checks and conditions—under these headings, dropping empty ones:
 
 - `## Why`: the goal and the owning Issues.
 - `## What changed`: the behavior change, not a file list.
