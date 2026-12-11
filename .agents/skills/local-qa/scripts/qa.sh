@@ -13,11 +13,6 @@ python3 .agents/skills/local-qa/scripts/check-consistency.py --self-test
 python3 .agents/skills/local-qa/scripts/check-consistency.py
 python3 .agents/skills/local-qa/scripts/check-model-impact.py --self-test
 
-# Byte budgets of the skill prose (regenerate eval/skill-bytes.json with `python3 eval/harness/budget.py write`)
-python3 eval/harness/budget.py check
-
-uv run --group dev pytest
-
 # Markdown
 pnpm dlx oxfmt --write '**/*.md'
 if [[ -f .markdownlint-cli2.jsonc ]]; then

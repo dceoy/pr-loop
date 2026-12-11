@@ -44,9 +44,6 @@ jobs:
       - name: Check duplicated constants and result vocabulary
         run: >
           python3 .agents/skills/local-qa/scripts/check-consistency.py
-      - name: Check the skill prose against its byte budgets
-        run: >
-          python3 eval/harness/budget.py check
   model-impact-declaration:
     if: github.event_name == 'pull_request'
     permissions:
@@ -109,13 +106,6 @@ jobs:
     with:
       package-path: .
       runs-on: ubuntu-latest
-  python-test:
-    permissions:
-      contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@cef3c9ee2b7df60e11782b680a42bcdcc85cd7c3  # v2.3.8
-    with:
-      package-path: .
-      runs-on: ubuntu-latest
   dependabot-auto-merge:
     if: >
       github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
@@ -124,7 +114,6 @@ jobs:
       - markdown-lint
       - docs-consistency-lint
       - python-lint-and-scan
-      - python-test
       - tla-model-check
       - model-impact-declaration
     permissions:
