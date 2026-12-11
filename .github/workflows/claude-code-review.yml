@@ -1,5 +1,5 @@
 ---
-name: Pull request review using Claude Code
+name: Claude Code pull request review
 on:
   # pull_request:
   #   types:
