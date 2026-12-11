@@ -1,6 +1,6 @@
 [project]
 name = "pr-loop-qa"
-version = "0.1.0"
+version = "0.0.0"
 description = "Maintainer-side QA linting and type checking for pr-loop scripts (not a distributed package)"
 readme = "README.md"
 requires-python = ">= 3.11"
