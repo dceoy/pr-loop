@@ -8,7 +8,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/claude-code-review.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6'
+        - 'anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df'
     '.github/workflows/claude.yml': []
     '.github/workflows/codeql.yml': []
     '.github/workflows/model-impact.yml':
@@ -20,9 +20,9 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6':
-        ref: 'v1.0.293'
-        commit: 'sha1-79726e053e92242dd7646f03bbe761ca2a2a6aa6'
+    'anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df':
+        ref: 'v1.0.294'
+        commit: 'sha1-8691f69327002595490e21392d8cf8d0308763df'
         owner_id: 76263028
         repo_id: 986421638
         uses:
