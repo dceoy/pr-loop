@@ -9,16 +9,16 @@
       "budget": 4328
     },
     "skills/pr-feedback-triage/SKILL.md": {
-      "bytes": 11729,
-      "budget": 11729
+      "bytes": 11826,
+      "budget": 11826
     },
     "skills/pr-feedback-triage/references/ci-evidence.md": {
       "bytes": 2313,
       "budget": 2313
     },
     "skills/pr-feedback-triage/references/ci-remediation.md": {
-      "bytes": 4318,
-      "budget": 4318
+      "bytes": 4468,
+      "budget": 4468
     },
     "skills/pr-feedback-triage/references/feedback-replies.md": {
       "bytes": 4584,
@@ -50,7 +50,7 @@
     }
   },
   "total": {
-    "bytes": 73901,
-    "budget": 73939
+    "bytes": 74148,
+    "budget": 74186
   }
 }
