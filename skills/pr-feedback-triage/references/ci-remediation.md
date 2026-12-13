@@ -4,6 +4,8 @@ Track each actionable failed check/context selected for remediation by stable pr
 
 Before fixing, verify the failure still applies and separate reproducible in-scope code, test, build, workflow, or PR-metadata defects from flaky, external, or infrastructure errors. Reproduce first (with a failing regression test when feasible), apply the smallest supported fix, and run required QA. Never weaken gates/tests (adding lint, type, or test suppressions or skips counts as weakening), bypass protection, expose credentials, or repeat an unchanged ineffective fix. Unavailable checks or permissions are `unknown`, not `passed`.
 
+Infrastructure rerun: a selected target whose failure logs show runner, network, registry, or rate-limit traces (never an assertion or test failure) gets at most one rerun per selected target per head, recording the first failure URL. The rerun consumes no CI-fix cycle and is polled within the per-head polling bound. Without `actions: write` permission, keep the target `abandoned`; handle a failed rerun under step 4.
+
 ## Remediated-CI verification loop
 
 1. After publishing a fix for a selected check, mark it `active` and bind verification to the new remote head SHA (or, for a metadata-only PR title/description fix on an unchanged head, to a fresh check run/attempt started after the edit) and, when applicable, the newly validated test-merge SHA (verify both scopes if it failed on both). Prior-commit, unrelated-check, or local-QA success does not verify a remote check.

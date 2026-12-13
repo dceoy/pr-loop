@@ -119,6 +119,12 @@ CONSTANTS = (
         rf"(?:cap\s+on\s+PR\s+count\s+\(default\s+{NUM}|at\s+most\s+{NUM}\s+PRs)",
         (TASK_TO_PR, TASK_MULTI_PR),
     ),
+    Constant(
+        "selected-CI infrastructure reruns per target per head",
+        1,
+        rf"\b{NUM}\s+reruns?\s+per\s+selected\s+target\s+per\s+head",
+        (TRIAGE, TRIAGE_CI_REMEDIATION),
+    ),
 )
 
 # (constant name, document, substring of the matching line) for legitimate
