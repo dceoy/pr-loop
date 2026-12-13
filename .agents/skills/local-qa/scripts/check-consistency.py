@@ -131,6 +131,12 @@ CONSTANTS = (
         rf"\b{NUM}\s+reruns?\s+per\s+selected\s+target\s+per\s+head",
         (TRIAGE, TRIAGE_CI_REMEDIATION),
     ),
+    Constant(
+        "selected-CI infrastructure rerun resends per target per head",
+        1,
+        rf"\b{NUM}\s+resends?\s+per\s+(?:selected\s+)?target(?:/head|\s+per\s+head)",
+        (TRIAGE_CI_REMEDIATION,),
+    ),
 )
 
 # (constant name, document, substring of the matching line) for legitimate
