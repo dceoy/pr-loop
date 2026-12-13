@@ -22,5 +22,6 @@ Trigger only when the diff changes a shared/exported surface (public function/ty
 
 1. Enumerate outside-diff dependents on the frozen head (callers/importers, config/env consumers, workflows/scripts, downstream stacked PRs) as affected, safe, or unverified.
 2. Claim a dependent `safe` only with command evidence run on the frozen head (caller tests, build/type-check, or exhaustive reference search, following [finding validation](finding-validation.md)'s execution rules); reading alone leaves it `unverified`.
-3. Treat downstream stacked PRs as names to report, never mixing their code into this snapshot or mutating them.
-4. Publish findings only for concrete breaks passing the normal gates; report unverified dependents as review limitations. Read-only in the frozen-head tree.
+3. If the PR deletes, moves, or renames a referenced symbol, also search the frozen base for references added since the merge base and check whether the merged tree breaks; record that base-side evidence apart from head evidence.
+4. Treat downstream stacked PRs as names to report, never mixing their code into this snapshot or mutating them.
+5. Publish findings only for concrete breaks passing the normal gates; report unverified dependents as review limitations. Read-only in the frozen-head tree.

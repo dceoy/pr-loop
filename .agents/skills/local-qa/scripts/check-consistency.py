@@ -7,13 +7,15 @@ review markers. Nothing else keeps those copies in sync, so a one-sided edit
 silently desynchronizes the spec. This script pins the canonical values and
 fails when any copy disagrees, when a required copy disappears, or when an
 unregistered snake_case term appears. It also checks that the TLA+ model's
-bounds (spec/PrLoop.cfg) and terminal states (spec/PrLoop.tla) match the prose.
+bounds (spec/PrLoop.cfg) and terminal states (spec/PrLoop.tla) match the prose,
+and that the tracked .agents/skills links name exactly the distributed skills.
 
 To change a canonical value, update every copy and the table below in the same
 commit. To permit a legitimate one-off mention, add a narrow entry to
 CONSTANT_ALLOWLIST or EXTERNAL_TERMS instead of loosening a pattern.
 
---self-test runs the built-in regression fixtures for the Terminal parser.
+--self-test runs the built-in regression fixtures for the Terminal parser and
+the skill-link check.
 
 Exit status: 0 when consistent, 1 when any check fails, 2 on usage errors.
 """
@@ -21,6 +23,7 @@ Exit status: 0 when consistent, 1 when any check fails, 2 on usage errors.
 from __future__ import annotations
 
 import re
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- runs git to read the tracked skill links
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +44,9 @@ SPEC_CFG = "spec/PrLoop.cfg"
 SPEC_TLA = "spec/PrLoop.tla"
 
 SKILLS = ("task-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
+AGENT_LINKS = ".agents/skills"
+LOCAL_ONLY_SKILLS = {"local-qa"}  # a real directory, not a distributed skill link
+SYMLINK_MODE = "120000"
 
 NUMBER_WORDS = {
     "one": 1,
@@ -343,22 +349,57 @@ TERMINAL_FIXTURES: tuple[tuple[str, str, bool], ...] = (
 )
 
 
+def link_errors(entries: dict[str, tuple[str, str]], skills: set[str]) -> list[str]:
+    """Return problems with the tracked .agents/skills/<name> entries.
+
+    Args:
+        entries: Each top-level entry name mapped to its Git mode and, for a
+            symlink, its target ("" otherwise).
+        skills: The distributed skill names (skills/<name>/SKILL.md).
+    """
+    errors = []
+    for name in sorted(skills | (set(entries) - LOCAL_ONLY_SKILLS)):
+        mode, target = entries.get(name, ("", ""))
+        if name not in skills:
+            errors.append(f"{name}: leftover entry for a skill that is not distributed (target {target!r})")
+        elif mode != SYMLINK_MODE:
+            errors.append(f"{name}: missing symlink to ../../skills/{name}")
+        elif target != f"../../skills/{name}":
+            errors.append(f"{name}: links to {target!r}, expected '../../skills/{name}'")
+    return errors
+
+
+# Regression fixtures for link_errors: (name, entries, expect a pass).
+LINK_SKILLS = {"a", "b"}
+LINKS_OK = {"a": (SYMLINK_MODE, "../../skills/a"), "b": (SYMLINK_MODE, "../../skills/b"), "local-qa": ("tree", "")}
+LINK_FIXTURES: tuple[tuple[str, dict[str, tuple[str, str]], bool], ...] = (
+    ("normal links", LINKS_OK, True),
+    ("missing link", {k: v for k, v in LINKS_OK.items() if k != "b"}, False),
+    ("regular file instead of a link", {**LINKS_OK, "b": ("100644", "")}, False),
+    ("wrong target", {**LINKS_OK, "b": (SYMLINK_MODE, "../../skills/a")}, False),
+    ("dangling link for a deleted skill", {**LINKS_OK, "old": (SYMLINK_MODE, "../../skills/old")}, False),
+    ("leftover link outside the distributed set", {**LINKS_OK, "x": (SYMLINK_MODE, "../../elsewhere")}, False),
+)
+
+
 def self_test() -> int:
-    """Run the terminal-literal fixtures.
+    """Run the terminal-literal and agent-link fixtures.
 
     Returns:
         The exit status: 0 when every fixture behaves as expected.
     """
-    failures = []
-    for name, tla, ok in TERMINAL_FIXTURES:
-        _, error = terminal_error(tla, STATUSES["pr-loop"])
-        if (error is None) != ok:
-            failures.append(f"{name}: {'passed' if error is None else error}, expected {'pass' if ok else 'fail'}")
+    results = [(n, terminal_error(tla, STATUSES["pr-loop"])[1], ok) for n, tla, ok in TERMINAL_FIXTURES]
+    results += [(n, "; ".join(link_errors(e, LINK_SKILLS)) or None, ok) for n, e, ok in LINK_FIXTURES]
+    failures = [
+        f"{name}: {'passed' if error is None else error}, expected {'pass' if ok else 'fail'}"
+        for name, error, ok in results
+        if (error is None) != ok
+    ]
     for failure in failures:
         sys.stderr.write(f"consistency self-test: FAIL {failure}\n")
     if failures:
         return 1
-    sys.stdout.write(f"consistency self-test: OK ({len(TERMINAL_FIXTURES)} cases)\n")
+    sys.stdout.write(f"consistency self-test: OK ({len(results)} cases)\n")
     return 0
 
 
@@ -655,6 +696,35 @@ class Checker:
         if error:
             self.fail(SPEC_TLA, line, error)
 
+    # Agent skill links ------------------------------------------------------
+
+    def check_agent_links(self) -> None:
+        """Check the tracked .agents/skills entries, so no filesystem symlink support is needed."""
+
+        def git(*args: str) -> str:
+            return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed git arguments
+                ["git", "-C", str(self.root), *args],  # ruff: ignore[start-process-with-partial-path] -- git on PATH
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+
+        entries: dict[str, tuple[str, str]] = {}
+        skills: set[str] = set()
+        index = git("ls-files", "-s", "-z", "--", AGENT_LINKS, ":(glob)skills/*/SKILL.md")
+        for row in filter(None, index.split("\0")):
+            mode, blob, _, path = row.split(maxsplit=3)
+            if path.startswith("skills/"):
+                skills.add(path.split("/")[1])
+                continue
+            name, *rest = path.removeprefix(f"{AGENT_LINKS}/").split("/")
+            if rest:
+                entries[name] = ("tree", "")
+            else:
+                entries[name] = (mode, git("cat-file", "blob", blob) if mode == SYMLINK_MODE else "")
+        for error in link_errors(entries, skills):
+            self.fail(AGENT_LINKS, 0, error)
+
     def run(self) -> int:
         """Run every check and report the result.
 
@@ -668,6 +738,7 @@ class Checker:
         self.check_markers()
         self.check_signatures()
         self.check_model()
+        self.check_agent_links()
         for error in self.errors:
             sys.stderr.write(f"consistency: {error}\n")
         if self.errors:
