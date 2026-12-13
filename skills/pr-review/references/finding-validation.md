@@ -4,8 +4,8 @@ Discovery yields hypotheses; try to disprove each before publishing. Reconstruct
 
 ## Disposition and evidence levels
 
-- `confirmed`: changed root cause, reachable under documented preconditions in a realistic current-version workflow, with credible material impact.
-- `rejected`: defeated by a control, counterexample, mistaken assumption, duplicate, pre-existing unrelated behavior, unreachable path, or unsupported impact.
+- `confirmed`: changed root cause (including a pre-existing defect the PR copies into new code or newly makes reachable), reachable under documented preconditions in a realistic current-version workflow, with credible material impact.
+- `rejected`: defeated by a control, counterexample, mistaken assumption, duplicate, pre-existing behavior the PR neither copies nor newly reaches, unreachable path, or unsupported impact.
 - `needs-human`: one named external fact is required to resolve material merge risk; use sparingly.
 
 Record the highest reached evidence level with every disposition: `evidence: cited | traced | executed` (`cited` < `traced` < `executed`).
