@@ -711,7 +711,8 @@ class Checker:
 
         entries: dict[str, tuple[str, str]] = {}
         skills: set[str] = set()
-        for row in filter(None, git("ls-files", "-s", "-z", "--", AGENT_LINKS, "skills/*/SKILL.md").split("\0")):
+        index = git("ls-files", "-s", "-z", "--", AGENT_LINKS, ":(glob)skills/*/SKILL.md")
+        for row in filter(None, index.split("\0")):
             mode, blob, _, path = row.split(maxsplit=3)
             if path.startswith("skills/"):
                 skills.add(path.split("/")[1])
