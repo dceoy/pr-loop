@@ -93,7 +93,9 @@ The workflow keeps broad caller-configured Claude Code permissions and relies
 on the selected skill to honor the review-only instructions; it does **not**
 enforce a separate read-only security sandbox. A separate GitHub API check
 after the action independently requires exactly one new `COMMENT` review for
-the frozen head, failing the workflow if publication is missing. The client
+the frozen head, failing the workflow if publication is missing, if that
+review's author submitted any other new review (such as an approval), or if
+the pull request was closed or merged during the run. The client
 agent chooses how to execute optional security discovery; a Skill's presence
 or successful completion is not guaranteed. The workflow runtime holds
 publication credentials, and its default `claude-args` permit only `git`/`gh`

@@ -109,6 +109,14 @@ jobs:
                  .id' \
             | sort -u > "${baseline}"
           printf 'path=%s\n' "${baseline}" >> "${GITHUB_OUTPUT}"
+          # Structural check for the review-only contract (see the verify step).
+          all_reviews="${RUNNER_TEMP}/pr-review-all-ids"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            | jq -r '.[].id' | sort -u > "${all_reviews}"
+          pr_state="${RUNNER_TEMP}/pr-review-pr-state"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+            --jq '[.state, .merged] | @tsv' > "${pr_state}"
+          printf 'all_path=%s\nstate_path=%s\n' "${all_reviews}" "${pr_state}" >> "${GITHUB_OUTPUT}"
       - name: Checkout pinned Claude Security plugin marketplace
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -149,6 +157,8 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_BASELINE_PATH: ${{ steps.review-baseline.outputs.path }}
+          ALL_REVIEWS_BASELINE_PATH: ${{ steps.review-baseline.outputs.all_path }}
+          PR_STATE_BASELINE_PATH: ${{ steps.review-baseline.outputs.state_path }}
         run: |
           if [[ -z "${CLAUDE_EXECUTION_FILE}" || ! -f "${CLAUDE_EXECUTION_FILE}" ]]; then
             echo "::error::Claude execution transcript is unavailable"
@@ -188,6 +198,24 @@ jobs:
             echo "::error::expected exactly one new verified pr-review COMMENT review for head ${PR_HEAD_SHA}; found ${#new_review_ids[@]}"
             exit 1
           fi
+          # Review-only is otherwise enforced only by the Skill's instructions: fail on any other
+          # new review by the same author (e.g. APPROVED) or a changed PR state.
+          reviewer="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews/${new_review_ids[0]}" --jq '.user.login')"
+          mapfile -t extra_review_ids < <(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+              | jq -r --arg login "${reviewer}" --arg keep "${new_review_ids[0]}" \
+                  '.[] | select(.user.login == $login) | select((.id | tostring) != $keep) | .id' \
+              | sort -u | comm -13 "${ALL_REVIEWS_BASELINE_PATH}" -
+          )
+          if (("${#extra_review_ids[@]}" != 0)); then
+            echo "::error::unexpected additional review(s) by ${reviewer}: ${extra_review_ids[*]}"
+            exit 1
+          fi
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.state, .merged] | @tsv')" \
+                != "$(cat "${PR_STATE_BASELINE_PATH}")" ]]; then
+            echo "::error::pull request state changed during the review run"
+            exit 1
+          fi
           printf 'Verified pr-review COMMENT review %s for %s\n' \
             "${new_review_ids[0]}" "${PR_HEAD_SHA}"
       - name: Restore runner PR review skill
@@ -213,8 +241,13 @@ jobs:
             exit 0
           fi
           # Per-run turns, cost and tokens by billing class, so effort and bound changes can be measured.
-          jq -c '[.[] | select(.type == "result")] | last
+          # tool_calls and subagent_spawns include calls made inside subagents.
+          jq -c '[.[] | select(.type == "assistant") | .message.content[]?
+                  | select(.type == "tool_use") | .name] as $tools
+            | [.[] | select(.type == "result")] | last
             | {num_turns, duration_ms, total_cost_usd,
+               subagent_spawns: ([$tools[] | select(. == "Agent" or . == "Task")] | length),
+               tool_calls: ($tools | group_by(.) | map({key: .[0], value: length}) | from_entries),
                input_tokens: .usage.input_tokens,
                cache_creation_input_tokens: .usage.cache_creation_input_tokens,
                cache_read_input_tokens: .usage.cache_read_input_tokens,
