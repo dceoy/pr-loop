@@ -3465,7 +3465,7 @@ WATCHED_PATHS = (
 )
 # The most memory the unclosed-image-opener check may peak at.
 IMAGE_OPENER_PEAK_BYTES = 180_000
-UNWATCHED_PATHS = ("skills/issue-to-pr/SKILL.md", "spec.md", "docs/README.md")
+UNWATCHED_PATHS = ("skills/task-to-pr/SKILL.md", "spec.md", "docs/README.md")
 
 
 def self_test() -> int:  # ruff: ignore[complex-structure] -- a flat sequence of independent checks
