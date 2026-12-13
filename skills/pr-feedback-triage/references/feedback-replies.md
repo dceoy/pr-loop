@@ -23,7 +23,7 @@ Record source IDs, disposition (`fix`, `already addressed`, `outdated`, `answer`
 Evaluate every item on its merits regardless of author or confidence:
 
 - Verify claims against the current head; run one cheap command (cited test, build, reference search) when it settles the claim, and check `git log`, `git blame`, or prior PRs before changing or dismissing intentional design choices.
-- `fix`: publish the fix (commit or verified PR metadata update) before replying, and cite its SHA or verified update.
+- `fix`: search the PR's own changes for every instance of the accepted root cause, fix them all in one commit (or verified PR metadata update) published before replying, and cite its SHA and the instances. Never extend the fix beyond the PR's changes; out-of-scope instances stay a separate Issue or a `defer`.
 - `already addressed`, `outdated`, or `won't fix`: cite a concrete disproof (current-head file/line, command output, or addressing commit), never a bare assertion.
 - `dispute`: use for findings below `pr-review`'s materiality floor (contrived multi-failure chains, out-of-spec use, selective out-of-band state deletion, migration of unmerged-PR-only state, or overstated severity). Record concrete grounds (documented precondition, shipped format, or triggering assumptions) on the PR and mark terminal so the next review round adjudicates it (sustain or overrule with rebutting evidence) rather than re-raising it unchanged.
 - Never dismiss an undisproved security, privacy, auth, data-loss, billing, migration, or concurrency claim: fix it, or `clarify` and leave open (dispute may challenge only its severity or preconditions on the concrete grounds above).
