@@ -40,7 +40,7 @@ If fixes predate formal triage, refresh and validate them against dispositions r
 Default limits (tighter caller/runtime limits override; persist counts and target outcomes across composition — graph passes, base/head moves, or propagation never reset them):
 
 - **State-change restarts:** at most 9 state-change restarts after the initial snapshot (self-published merge re-snapshots do not count).
-- **CI-fix cycles:** at most 3 CI-related fix/push cycles per PR across the overall run (one cycle per published CI-remediation commit or metadata-only CI fix; feedback-only fixes and merge-conflict resolutions do not count).
+- **CI-fix cycles:** at most 3 CI-related fix/push cycles per PR across the overall run (one cycle per published CI-remediation commit or metadata-only CI fix; feedback-only fixes, merge-conflict resolutions, and the one rerun per selected target per head for infrastructure failures do not count).
 - **Polling:** at most 15 minutes of selected-check polling per published fix/head, and 15 minutes of `UNKNOWN` mergeability re-fetching per base/head pair.
 - **Conflict resolution:** at most 3 conflict-resolution attempts per PR (counted per started merge, published or aborted; see [merge conflicts](references/merge-conflicts.md)).
 

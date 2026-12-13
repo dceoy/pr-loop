@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-check constants and vocabulary duplicated across the pr-loop docs.
 
-The README, the five SKILL.md files, their references, and the reusable review
+The README, the four SKILL.md files, their references, and the reusable review
 workflow restate the same loop bounds, result statuses, enumerations, and
 review markers. Nothing else keeps those copies in sync, so a one-sided edit
 silently desynchronizes the spec. This script pins the canonical values and
@@ -26,8 +26,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 README = "README.md"
-ISSUE_TO_PR = "skills/issue-to-pr/SKILL.md"
-MULTI_PR = "skills/issue-to-pr/references/multi-pr.md"
 TASK_TO_PR = "skills/task-to-pr/SKILL.md"
 TASK_MULTI_PR = "skills/task-to-pr/references/multi-pr.md"
 VALIDATION = "skills/pr-review/references/finding-validation.md"
@@ -42,7 +40,7 @@ REVIEW_WORKFLOW = ".github/workflows/claude-code-review.yml"
 SPEC_CFG = "spec/PrLoop.cfg"
 SPEC_TLA = "spec/PrLoop.tla"
 
-SKILLS = ("issue-to-pr", "task-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
+SKILLS = ("task-to-pr", "pr-review", "pr-feedback-triage", "pr-loop")
 
 NUMBER_WORDS = {
     "one": 1,
@@ -119,7 +117,13 @@ CONSTANTS = (
         "PR creation default PR cap",
         5,
         rf"(?:cap\s+on\s+PR\s+count\s+\(default\s+{NUM}|at\s+most\s+{NUM}\s+PRs)",
-        (ISSUE_TO_PR, MULTI_PR, TASK_TO_PR, TASK_MULTI_PR),
+        (TASK_TO_PR, TASK_MULTI_PR),
+    ),
+    Constant(
+        "selected-CI infrastructure reruns per target per head",
+        1,
+        rf"\b{NUM}\s+reruns?\s+per\s+selected\s+target\s+per\s+head",
+        (TRIAGE, TRIAGE_CI_REMEDIATION),
     ),
 )
 
@@ -157,7 +161,6 @@ TLA_STRING_RE = re.compile(r'"([^"\\\n]*)"')
 
 # Canonical terminal statuses returned by each skill.
 STATUSES = {
-    "issue-to-pr": ("complete", "stopped", "unsupported", "blocked"),
     "task-to-pr": ("complete", "stopped", "unsupported", "blocked"),
     "pr-review": ("reviewed", "unsupported", "failed"),
     "pr-feedback-triage": ("complete", "stopped", "unsupported"),
@@ -200,7 +203,7 @@ MARKERS = {
     "<!-- pr-feedback-triage-skill -->": (TRIAGE_FEEDBACK,),
 }
 SIGNATURES = {
-    "<sub>👾 Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, ISSUE_TO_PR, TASK_TO_PR),
+    "<sub>👾 Posted by <agent> · <model> · <skill></sub>": (POSTING, TRIAGE_FEEDBACK, TASK_TO_PR),
 }
 MARKER_RE = re.compile(r"<!-- [a-z-]*-skill[a-z-]*(?:: | -->)")
 
