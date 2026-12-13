@@ -58,10 +58,10 @@ QUESTION: <smallest missing material decision>
 
 ## PR description
 
-Follow the repository's PR template and title convention when present; otherwise title the PR `type(scope): subject`, naming a real symbol when one carries the change. Review the actual final diff before writing so small changes are not omitted. Write a concise, self-contained one-minute briefing (under 40 lines for straightforward PRs) in plain technical prose for an intelligent, low-context reader — lead with behavior and impact, use active voice and real symbol/path names, keep terms consistent, and cite concrete checks — under these ordered headings (omit empty ones):
+Follow the repository's PR template and title convention when present; otherwise title the PR `type(scope): subject`, naming a real symbol when one carries the change. Review the actual final diff before writing so small changes are not omitted. Write a concise, self-contained one-minute briefing in plain technical prose for an intelligent, low-context reader — lead with behavior and impact, use active voice and real symbol/path names, keep terms consistent, and cite concrete checks — under these ordered headings (omit empty ones):
 
 - `## Why`: goal and problem context, each owning Issue with `Fixes`/`Refs` in `issues` mode, plus any caller-supplied references.
-- `## What changed`: behavior change, not a file list. For state-machine, lifecycle, protocol, or multi-component control-flow changes, you may include one concise Mermaid diagram (`stateDiagram-v2` or `flowchart`, <=20 arrows, domain labels rather than internal variables, no no-op self-loops, quoted labels with parentheses/brackets/colons); omit diagrams for straightforward fixes, refactors, or config changes.
+- `## What changed`: behavior change, not a file list. For state-machine, lifecycle, protocol, or multi-component control-flow changes, you may include one concise Mermaid diagram (`stateDiagram-v2` or `flowchart`, small enough to read at a glance, domain labels rather than internal variables, no no-op self-loops, quoted labels with parentheses/brackets/colons); omit diagrams for straightforward fixes, refactors, or config changes.
 - `## Scope`: explicit boundaries or non-goals when not obvious from the diff.
 - `## Tradeoffs`: only rejected alternatives a reviewer would otherwise ask about.
 - `## Blast Radius`: non-local affected surfaces, checked dependents, and the proven (or explicitly unproven) safety fact.
