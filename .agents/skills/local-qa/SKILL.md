@@ -14,8 +14,8 @@ Run `scripts/qa.sh` relative to this skill's directory, not the shell's current 
 - If the script fails due to missing tooling (`command not found`, missing executable, or equivalent), install the missing tool(s) and rerun `scripts/qa.sh` from the skill directory.
 - Install tools using this order of preference:
   1. Use the project's package manager when applicable (`uv`/`poetry` for Python, package manager scripts/dependencies for Node.js).
-  2. Use a system package manager (`brew` on macOS, `apt` on Debian/Ubuntu) when project-local install is not applicable.
-  3. Use language-specific installers as fallback (`pipx`/`pip`, `npm`, `go install`, etc.).
+  2. Use language-specific installers as fallback (`pipx`/`pip`, `npm`, `go install`, etc.).
+- Never use `sudo` or a system package manager (`brew`, `apt`), matching `task-to-pr` and `pr-feedback-triage`.
 - If multiple tools are missing, repeat install -> rerun until QA completes or you hit a blocker.
 - If installation fails or requires unavailable privileges, report what was attempted, the exact failure, and stop.
 - If QA fails for another reason, fix the root cause and rerun until QA passes or a blocker is reached. Do not bypass or weaken checks.
