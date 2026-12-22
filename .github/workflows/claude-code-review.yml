@@ -212,12 +212,13 @@ jobs:
           if [[ ! -f "${CLAUDE_EXECUTION_FILE}" ]]; then
             exit 0
           fi
-          # Per-run turns, cost and tokens by billing class, so effort and bound changes can be measured.
+          # Per-run models, turns, cost and tokens by billing class, so effort and bound changes can be measured.
           # tool_calls and subagent_spawns include calls made inside subagents.
           jq -c '[.[] | select(.type == "assistant") | .message.content[]?
                   | select(.type == "tool_use") | .name] as $tools
             | [.[] | select(.type == "result")] | last
-            | {num_turns, duration_ms, total_cost_usd,
+            | {models: ((.modelUsage // {}) | keys),
+               num_turns, duration_ms, total_cost_usd,
                subagent_spawns: ([$tools[] | select(. == "Agent" or . == "Task")] | length),
                tool_calls: ($tools | group_by(.) | map({key: .[0], value: length}) | from_entries),
                input_tokens: .usage.input_tokens,
