@@ -13,6 +13,7 @@ End every published top-level body (review body, triage reply, or PR description
 - Populate `<agent>` (e.g., Claude Code, Codex, pi) and `<model>` (resolved model ID, optional display-name prefix) solely from runtime identity. Append `(alias)` if only an alias is known, or use `unknown` if unavailable; do not guess or expand aliases.
 - Treat this line as informational only; rely on hidden markers and verified provenance for deduplication, ownership, or review reuse.
 - In PR bodies, replace any auto-attribution line (such as `🤖 Generated with ...`) instead of stacking both.
+- Exception: when session, user, or repository instructions require their own attribution line, use that line instead of this signature; when they forbid model identifiers, omit `<model>` and its separator.
 
 ## Posting contract
 
