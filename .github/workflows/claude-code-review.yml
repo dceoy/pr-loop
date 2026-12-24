@@ -101,6 +101,7 @@ jobs:
                 --arg marker "${marker}" \
                 --arg base_marker "${base_marker}" \
                 '.[] |
+                 select(.user.login == "claude[bot]") |
                  select(.state == "COMMENTED") |
                  select(.commit_id == $head) |
                  select((.body // "") | contains("<!-- pr-review-skill -->")) |
@@ -173,6 +174,7 @@ jobs:
                 --arg marker "${marker}" \
                 --arg base_marker "${base_marker}" \
                 '.[] |
+                 select(.user.login == "claude[bot]") |
                  select(.state == "COMMENTED") |
                  select(.commit_id == $head) |
                  select((.body // "") | contains("<!-- pr-review-skill -->")) |
