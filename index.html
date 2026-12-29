@@ -3,37 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>pr-loop agent skills</title>
 <meta name="claude:search" content="An explainer for pr-loop, a set of four agent skills that turn GitHub Issues, direct tasks or local changes into reviewed pull requests and reconcile review feedback, CI failures and merge conflicts. An interactive flow diagram steps through the review and triage loop for several scenarios. Deep navy and sky-blue documentation page, like a project landing page or skills guide.">
 <meta name="description" content="pr-loop: GitHub-native, race-safe Agentic Issue- and Task-Driven Development skills for coding agents.">
 <link rel="icon" href="data:,">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#ffffff,#07182b);--ink:light-dark(#0a2540,#e6f0fa);--mut:light-dark(#4a5d75,#a3b6ca);--line:light-dark(#d6e1ec,#1d3550);--soft:light-dark(#eef5fb,#0c2239);--link:light-dark(#0b5cad,#8fd3ff);--acc:light-dark(#c8174f,#ff5c8a);--sea:#0a2540;--sky:#8fd3ff;--pink:#ff5c8a;--codebg:#06192d;--codeink:#d9ecfb}
+:root{color-scheme:light dark;--bg:#ffffff;--ink:#0a2540;--mut:#4a5d75;--line:#d6e1ec;--soft:#eef5fb;--link:#0b5cad;--acc:#c8174f;--ring:#0b5cad;--sea:#0a2540;--sky:#8fd3ff;--pink:#ff5c8a;--codebg:#06192d;--codeink:#d9ecfb}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#07182b;--ink:#e6f0fa;--mut:#a3b6ca;--line:#1d3550;--soft:#0c2239;--link:#8fd3ff;--acc:#ff5c8a;--ring:#8fd3ff}}
+@supports(color:light-dark(#000,#fff)){:root{--bg:light-dark(#ffffff,#07182b);--ink:light-dark(#0a2540,#e6f0fa);--mut:light-dark(#4a5d75,#a3b6ca);--line:light-dark(#d6e1ec,#1d3550);--soft:light-dark(#eef5fb,#0c2239);--link:light-dark(#0b5cad,#8fd3ff);--acc:light-dark(#c8174f,#ff5c8a);--ring:light-dark(#0b5cad,#8fd3ff)}}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
-html{scroll-behavior:smooth;scroll-padding-top:72px}
-@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+html{scroll-padding-top:72px}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+body{margin:0;background:var(--bg);color:var(--ink);font:100%/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
 code,pre,kbd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
 code{font-size:.92em;overflow-wrap:anywhere}
 a{color:var(--link);text-underline-offset:2px}
 h1,h2,h3{line-height:1.08;margin:0}
-h2{font-size:clamp(28px,3.6vw,40px);font-weight:700;letter-spacing:-.01em;margin-bottom:12px}
-h3{font-size:20px;font-weight:650;margin-bottom:6px}
+h2{font-size:clamp(1.75rem,1.25rem + 1.8vw,2.5rem);font-weight:700;letter-spacing:-.01em;margin-bottom:12px}
+h3{font-size:1.25rem;font-weight:650;margin-bottom:6px}
 p{margin:0 0 12px}
 ul,ol{margin:0;padding-left:1.2em}
 li{margin:4px 0}
 .band{padding-block:clamp(36px,5vw,72px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
 .in{max-width:1240px;margin:0 auto}
-.lede{color:var(--mut);font-size:17px;max-width:68ch;margin-bottom:28px}
+.lede{color:var(--mut);font-size:1.0625rem;max-width:68ch;margin-bottom:28px}
 .alt{background:var(--soft)}
+
+/* focus and skip link */
+:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+.skip,.top,.hero,pre,.cb,footer{--ring:var(--pink)}
+main:focus-visible,.scroll a:focus-visible,pre:focus-visible,.tw:focus-visible{outline-offset:-3px}
+.skip{position:absolute;top:8px;left:max(16px,env(safe-area-inset-left,0px));z-index:10;display:inline-flex;align-items:center;min-block-size:44px;padding-inline:18px;border-radius:10px;background:var(--sky);color:var(--sea);font-weight:600}
+.skip:not(:focus){clip-path:inset(50%);width:1px;height:1px;min-block-size:0;padding:0;overflow:hidden;white-space:nowrap}
 
 /* top bar */
 .top{position:sticky;top:0;z-index:5;background:var(--sea);color:#fff;border-bottom:1px solid rgba(143,211,255,.18)}
 .top .in{display:flex;align-items:center;gap:20px;padding:10px max(5vw,16px)}
-.top b{font-size:17px;flex:none}
+.top b{font-size:1.0625rem;flex:none}
 .scroll{overflow-x:auto;display:flex;gap:4px;scrollbar-width:none}
-.scroll a{flex:none;color:#cfe6f8;text-decoration:none;font-size:14px;padding:8px 10px;border-radius:8px}
+.scroll a{flex:none;color:#cfe6f8;text-decoration:none;font-size:.875rem;padding:8px 10px;border-radius:8px}
 .scroll a:hover,.scroll a:focus-visible{background:rgba(143,211,255,.14);color:#fff}
 @media(max-width:900px){.top{position:static}}
 
@@ -41,25 +51,24 @@ li{margin:4px 0}
 .hero{background:var(--sea);color:#fff}
 .hero .in{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(24px,4vw,56px);align-items:start}
 @media(max-width:960px){.hero .in{grid-template-columns:minmax(0,1fr)}}
-.hero h1{font-size:clamp(40px,6vw,64px);font-weight:300;letter-spacing:-.02em;margin-bottom:14px}
-.hero .tag{font-size:clamp(19px,2vw,23px);font-weight:600;color:var(--sky);line-height:1.3;margin-bottom:16px}
-.hero p{color:#c9dbec;font-size:17px;max-width:52ch}
+.hero h1{font-size:clamp(2.5rem,2rem + 3vw,4rem);font-weight:300;letter-spacing:-.02em;margin-bottom:14px}
+.hero .tag{font-size:clamp(1.1875rem,1rem + .6vw,1.4375rem);font-weight:600;color:var(--sky);line-height:1.3;margin-bottom:16px}
+.hero p{color:#c9dbec;font-size:1.0625rem;max-width:52ch}
 .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
-.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:10px;font-weight:600;text-decoration:none;font-size:15px}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:10px;font-weight:600;text-decoration:none;font-size:.9375rem}
 .btn.p{background:var(--sky);color:var(--sea)}
 .btn.s{border:1px solid rgba(143,211,255,.45);color:#fff}
-.btn:focus-visible,button:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
-.facts{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:22px;font-size:14px;color:#9fbad3}
+.facts{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:22px;font-size:.875rem;color:#9fbad3}
 .facts strong{color:#fff;font-weight:600}
 
 /* explorer */
 .ex{background:rgba(255,255,255,.04);border:1px solid rgba(143,211,255,.2);border-radius:16px;padding:16px}
 .seg{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
-.seg button,.ctl button{font:inherit;font-size:14px;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid rgba(143,211,255,.35);background:transparent;color:#e3f1fc;cursor:pointer}
+.seg button,.ctl button{font:inherit;font-size:.875rem;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid rgba(143,211,255,.5);background:transparent;color:#e3f1fc;cursor:pointer}
 .seg button[aria-pressed=true]{background:var(--sky);color:var(--sea);border-color:var(--sky);font-weight:600}
 .seg button:hover,.ctl button:hover{border-color:var(--sky)}
 svg.flow{display:block;width:100%;height:auto}
-.n rect{fill:rgba(255,255,255,.06);stroke:rgba(143,211,255,.38);stroke-width:1.2;transition:fill .25s}
+.n rect{fill:rgba(255,255,255,.06);stroke:rgba(143,211,255,.5);stroke-width:1.2}
 .n text{fill:#eaf4fd;font-size:15px;font-weight:600;text-anchor:middle}
 .n text.sub{fill:#9fbad3;font-size:12.5px;font-weight:400}
 .n.seen rect{stroke:var(--sky);stroke-width:1.6}
@@ -68,30 +77,32 @@ svg.flow{display:block;width:100%;height:auto}
 .n.on text.sub{fill:#1f4466}
 .n.bad.on rect{fill:var(--pink);stroke:var(--pink)}
 .n.bad.on text,.n.bad.on text.sub{fill:#2a0613}
-.e path{fill:none;stroke:rgba(255,255,255,.22);stroke-width:1.5;transition:stroke .25s}
+.e path{fill:none;stroke:rgba(255,255,255,.4);stroke-width:1.5}
 .e.seen path{stroke:rgba(143,211,255,.75)}
 .e.on path{stroke:var(--pink);stroke-width:2.4}
 .e text{fill:#8fb0cc;font-size:12px;text-anchor:middle}
 .e.on text{fill:#ffd0df}
-@media(prefers-reduced-motion:reduce){.n rect,.e path{transition:none}}
+@media(prefers-reduced-motion:no-preference){.n rect{transition:fill .25s}.e path{transition:stroke .25s}}
 .cap{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:start;margin-top:10px;border-top:1px solid rgba(143,211,255,.2);padding-top:12px}
-.cap .k{font-size:13px;color:#9fbad3;margin-bottom:2px}
-.cap .t{color:#eef6fd;font-size:16px;min-height:4.8em}
+.cap .k{font-size:.8125rem;color:#9fbad3;margin-bottom:2px}
+.cap .t{color:#eef6fd;font-size:1rem;min-height:4.8em}
 .ctl{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.chip{font-size:13px;padding:2px 10px;border-radius:99px;background:rgba(143,211,255,.14);color:#cfe6f8}
+.chip{font-size:.8125rem;padding:2px 10px;border-radius:99px;background:rgba(143,211,255,.14);color:#cfe6f8}
 @media(max-width:560px){.cap{grid-template-columns:minmax(0,1fr)}.ctl{justify-content:flex-start}}
+.ex{container-type:inline-size}
+@container(max-width:560px){.cap{grid-template-columns:minmax(0,1fr)}.ctl{justify-content:flex-start}}
 
 /* skills */
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
 @media(max-width:820px){.grid2{grid-template-columns:minmax(0,1fr)}}
 .sk{border:1px solid var(--line);border-radius:14px;padding:22px;background:var(--bg);display:flex;flex-direction:column;gap:10px}
-.sk h3 code{font-size:21px;font-weight:700;color:var(--ink)}
+.sk h3 code{font-size:1.3125rem;font-weight:700;color:var(--ink)}
 .sk .role{color:var(--mut)}
 .sk ul{color:var(--ink)}
 .sk pre{margin-top:auto}
-pre{background:var(--codebg);color:var(--codeink);padding:14px 16px;border-radius:10px;font-size:13.5px;line-height:1.55;margin:0;overflow-x:auto}
-.lbl{font-size:13px;font-weight:600;color:var(--mut)}
+pre{background:var(--codebg);color:var(--codeink);padding:14px 16px;border-radius:10px;font-size:.84375rem;line-height:1.55;margin:0;overflow-x:auto}
+.lbl{font-size:.8125rem;font-weight:600;color:var(--mut)}
 
 /* steps */
 ol.steps{list-style:none;padding:0;display:grid;gap:12px;counter-reset:s}
@@ -113,9 +124,9 @@ ol.steps span{color:var(--mut)}
 .figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;border-top:2px solid var(--ink)}
 @media(max-width:820px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .fig{padding:18px 16px 18px 0;border-bottom:1px solid var(--line)}
-.fig .v{font-size:clamp(40px,5vw,56px);font-weight:300;line-height:1;letter-spacing:-.02em}
+.fig .v{font-size:clamp(2.5rem,1.75rem + 2.5vw,3.5rem);font-weight:300;line-height:1;letter-spacing:-.02em}
 .fig .v small{font-size:.38em;font-weight:500;margin-left:4px;color:var(--mut)}
-.fig .d{color:var(--mut);font-size:15px;margin-top:6px}
+.fig .d{color:var(--mut);font-size:.9375rem;margin-top:6px}
 .fig.hl .v{color:var(--acc)}
 .note{margin-top:22px;border-left:3px solid var(--acc);padding:4px 0 4px 16px;max-width:80ch}
 
@@ -126,31 +137,56 @@ ol.steps span{color:var(--mut)}
 .ev div:nth-child(1){border-top:4px solid #8fb6d6}
 .ev div:nth-child(2){border-top:4px solid #3f8fd2}
 .ev div:nth-child(3){border-top:4px solid var(--acc)}
-.ev b{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:17px}
-.ev span{color:var(--mut);font-size:15px}
+.ev b{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:1.0625rem}
+.ev span{color:var(--mut);font-size:.9375rem}
 
 /* table */
 .tw{overflow-x:auto;border:1px solid var(--line);border-radius:12px}
-table{border-collapse:collapse;width:100%;font-size:15px}
+table{border-collapse:collapse;width:100%;font-size:.9375rem}
 th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:13px;color:var(--mut);font-weight:600;background:var(--soft)}
+th{font-size:.8125rem;color:var(--mut);font-weight:600;background:var(--soft)}
 tr:last-child td{border-bottom:0}
 td:first-child{white-space:nowrap}
-@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 12px;padding-inline-start:8.5em;text-align:start;white-space:normal}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mut)}.stack td:empty{display:none}}
+@media(max-width:600px){table{font-size:.8125rem}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 12px;padding-inline-start:8.5em;text-align:start;white-space:normal}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mut)}.stack td:empty{display:none}}
 
 /* code blocks with copy */
 .cb{position:relative;margin:10px 0 22px}
-.cb button{position:absolute;top:8px;right:8px;font:inherit;font-size:13px;min-height:36px;padding:0 12px;border-radius:8px;border:1px solid rgba(143,211,255,.4);background:#0e2d4d;color:#e3f1fc;cursor:pointer}
+.cb button{position:absolute;top:8px;right:8px;font:inherit;font-size:.8125rem;min-height:36px;padding:0 12px;border-radius:8px;border:1px solid rgba(143,211,255,.4);background:#0e2d4d;color:#e3f1fc;cursor:pointer}
 .cb pre{padding-right:84px}
+.cb .st{position:absolute;top:8px;right:84px;max-width:calc(100% - 96px);min-height:36px;display:flex;align-items:center;padding:4px 12px;border-radius:8px;border:1px solid var(--sky);background:var(--sea);color:#fff;font-size:.8125rem;opacity:0;pointer-events:none}
+.cb .st.on{opacity:1}
+@media(prefers-reduced-motion:no-preference){.cb .st{transition:opacity .2s}}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,4vw,56px)}
 @media(max-width:900px){.two{grid-template-columns:minmax(0,1fr)}}
-footer{background:var(--sea);color:#a9c2d9;font-size:14px}
-footer a{color:var(--sky)}
+footer{background:var(--sea);color:#a9c2d9;font-size:.875rem}
+footer a{color:var(--sky);display:inline-block;padding-block:4px}
 footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-between}
+
+/* larger touch targets */
+@media(pointer:coarse){.scroll a{display:inline-flex;align-items:center;min-block-size:44px}.cb button,.cb .st{min-height:44px}footer a{padding-block:11px}}
+
+/* forced colors: restore state and edges otherwise carried by fills */
+@media(forced-colors:active){
+:focus-visible{outline-color:Highlight}
+.btn,.skip{border:1px solid LinkText}
+.chip,pre,ol.steps li::before{border:1px solid CanvasText}
+.seg button[aria-pressed=true]{background:Highlight;color:HighlightText;border-color:Highlight}
+.n rect{fill:Canvas;stroke:CanvasText}
+.n text,.n text.sub,.e text,.e.on text{fill:CanvasText}
+.n.seen rect{stroke:CanvasText;stroke-width:2.6}
+.n.on rect,.n.bad.on rect{fill:Highlight;stroke:Highlight}
+.n.on text,.n.on text.sub,.n.bad.on text,.n.bad.on text.sub{fill:HighlightText}
+.e path{stroke:GrayText}
+.e.seen path{stroke:CanvasText}
+.e.on path{stroke:Highlight}
+#ah path{fill:GrayText}#ahs path{fill:CanvasText}#aho path{fill:Highlight}
+}
 </style>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
 </head>
 <body>
+
+<a class="skip" href="#main">Skip to main content</a>
 
 <header class="top">
   <div class="in">
@@ -171,6 +207,8 @@ footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-betwee
   </div>
 </header>
 
+<main id="main" tabindex="-1">
+
 <section class="hero band" id="loop">
   <div class="in">
     <div>
@@ -190,7 +228,7 @@ footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-betwee
       </div>
     </div>
 
-    <div class="ex" aria-label="Interactive loop explorer">
+    <div class="ex" role="group" aria-label="Interactive loop explorer">
       <div class="seg" role="group" aria-label="Scenario" id="seg"></div>
       <svg class="flow" id="flow" viewBox="0 0 720 470" role="img" aria-labelledby="flowT">
         <title id="flowT">pr-loop flow: Issues, a task or local changes to task-to-pr to pull requests, an entry decision, then a pr-review and pr-feedback-triage loop with reconciliation, a final pass, and success or stopped.</title>
@@ -249,7 +287,7 @@ footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-betwee
           <li>One PR by default; independent PRs for unrelated changes; a linear stack for dependent stages; mixed graphs allowed. Default cap of 5 PRs.</li>
           <li>Runs a real check before committing, checks the blast radius of shared surfaces, and publishes only fresh branches with atomic create-if-absent refs.</li>
         </ul>
-        <pre>STATUS: complete | stopped | unsupported
+        <pre role="group" aria-label="task-to-pr result">STATUS: complete | stopped | unsupported
 STATUS: blocked
 QUESTION: &lt;smallest missing material decision&gt;</pre>
       </article>
@@ -262,7 +300,7 @@ QUESTION: &lt;smallest missing material decision&gt;</pre>
           <li>May run one already-available security review skill as supplemental discovery. It never installs one, and fails closed on an incomplete scan.</li>
           <li>Supports <code>dry-run</code> and <code>no-post</code>, which return findings without mutation.</li>
         </ul>
-        <pre>STATUS: reviewed | unsupported | failed
+        <pre role="group" aria-label="pr-review result">STATUS: reviewed | unsupported | failed
 PR: &lt;OWNER/REPO#NUMBER&gt;
 REVIEWED_HEAD: &lt;sha or none&gt;
 PUBLISHED_FINDINGS: &lt;count or none&gt;</pre>
@@ -276,7 +314,7 @@ PUBLISHED_FINDINGS: &lt;count or none&gt;</pre>
           <li>Resolves conflicts by merging the current base into the PR branch, never by rebasing or force-pushing.</li>
           <li>Pushes with an expected-SHA update and restarts when the head, base or feedback changes underneath it.</li>
         </ul>
-        <pre>STATUS: complete | stopped | unsupported
+        <pre role="group" aria-label="pr-feedback-triage result">STATUS: complete | stopped | unsupported
 FINAL_HEAD: &lt;sha&gt; | none
 CI_STATUS: passed | failed | pending | unknown
 CI_REMEDIATION: not_needed | verified_passed | abandoned | mixed | incomplete
@@ -291,7 +329,7 @@ MERGE_CONFLICT: none | resolved | unresolved | abandoned</pre>
           <li>Reuses an earlier <code>pr-review</code> only when verified provenance and markers match the exact current pair.</li>
           <li>Runs <code>pr-review</code> in an isolated subagent when the runtime offers one, briefed with just the PR URL and frozen pair.</li>
         </ul>
-        <pre>success | stopped | unsupported</pre>
+        <pre role="group" aria-label="pr-loop result">success | stopped | unsupported</pre>
       </article>
     </div>
   </div>
@@ -357,7 +395,7 @@ MERGE_CONFLICT: none | resolved | unresolved | abandoned</pre>
   <div class="in">
     <h2>The loop is model-checked in CI</h2>
     <p class="lede"><code>spec/PrLoop.tla</code> is a small TLA+ model of one <code>pr-loop</code> run on a single PR, checked with TLC. Human pushes, base updates, comments, reviews and dismissals are nondeterministic environment actions. Two configurations run: one with the prose bounds, and one with bounds of 1 so every bound-exhaustion stop is reached. The model is a development asset and is not shipped in the skill packages.</p>
-    <div class="tw">
+    <div class="tw" role="group" aria-label="Checked model properties">
       <table class="stack">
         <thead><tr><th>Property</th><th>Kind</th><th>What TLC checks</th></tr></thead>
         <tbody id="props"></tbody>
@@ -389,7 +427,7 @@ MERGE_CONFLICT: none | resolved | unresolved | abandoned</pre>
   <div class="in">
     <h2>Usage</h2>
     <p class="lede">Ask your coding agent in plain words. Review and triage bounds are optional.</p>
-    <div class="cb"><button type="button" data-copy="u1">Copy</button><pre id="u1">Implement https://github.com/OWNER/REPO/issues/123 with task-to-pr
+    <div class="cb"><button type="button" data-copy="u1" aria-label="Copy usage prompts">Copy</button><span class="st" role="status"></span><pre id="u1" role="group" aria-label="Usage prompts">Implement https://github.com/OWNER/REPO/issues/123 with task-to-pr
 Implement "&lt;task, bug fix, or refactor request&gt;" with task-to-pr
 Open a PR for my local changes with task-to-pr
 Implement https://github.com/OWNER/REPO/issues/123 with pr-loop
@@ -405,7 +443,7 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre></div
         <p>Claude Code PR reviews can call the bundled reusable workflow. It runs a single Claude Code Action that invokes the pinned <code>pr-review</code> skill once for a frozen PR head.</p>
         <p>A separate GitHub API check afterwards requires exactly one new <code>COMMENT</code> review by <code>claude[bot]</code> for that head and fails the workflow otherwise. Reviews that other agents publish meanwhile do not count. The runtime holds publication credentials and its default arguments allow only <code>git</code> and <code>gh</code> commands, so findings stay at <code>cited</code> or <code>traced</code> and any <code>critical</code> or <code>high</code> finding is published as <code>medium</code>.</p>
       </div>
-      <div class="cb"><button type="button" data-copy="u2">Copy</button><pre id="u2">jobs:
+      <div class="cb"><button type="button" data-copy="u2" aria-label="Copy workflow example">Copy</button><span class="st" role="status"></span><pre id="u2" role="group" aria-label="Workflow example">jobs:
   claude-code-review:
     permissions:
       contents: read
@@ -420,6 +458,8 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre></div
     <p style="margin-top:12px;color:var(--mut)"><code>pr-loop</code> is an agent-native rewrite of the former <a href="https://github.com/dceoy/oracle-pr-loop">oracle-pr-loop</a> workflow, without Oracle, browser automation, fixed-model or nested coding-agent CLI dependencies.</p>
   </div>
 </section>
+
+</main>
 
 <footer class="band">
   <div class="in">
@@ -617,12 +657,21 @@ const P=[
 document.getElementById('props').innerHTML=P.map(([a,b,c])=>`<tr><td><code>${a}</code></td><td>${b}</td><td>${c}</td></tr>`).join('');
 
 for(const b of document.querySelectorAll('[data-copy]')){
+  const st=b.parentElement.querySelector('[role=status]');let hide,clear;
   b.addEventListener('click',async()=>{
-    try{await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent);b.textContent='Copied'}
-    catch(e){b.textContent='Select and copy'}
-    setTimeout(()=>{b.textContent='Copy'},1800);
+    let msg='Copied',ms=2000;
+    try{await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent)}
+    catch(e){msg='Copy failed. Select the text and copy it.';ms=6000}
+    clearTimeout(hide);clearTimeout(clear);
+    st.textContent=msg;st.classList.add('on');
+    hide=setTimeout(()=>{st.classList.remove('on');clear=setTimeout(()=>{st.textContent=''},250)},ms);
   });
 }
+
+// Scrollable code and tables join the tab order only while they overflow.
+const scrollers=document.querySelectorAll('pre,.tw');
+const syncTab=()=>{for(const x of scrollers)if(x.scrollWidth>x.clientWidth)x.tabIndex=0;else x.removeAttribute('tabindex')};
+syncTab();addEventListener('resize',syncTab);
 }
 </script>
 </body>
