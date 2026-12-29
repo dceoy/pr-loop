@@ -184,7 +184,7 @@ footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-betwee
         <a class="btn s" href="#install">Install</a>
       </div>
       <div class="facts">
-        <span>Latest release <strong>v2.0.1</strong></span>
+        <span>Latest release <strong>v2.0.5</strong></span>
         <span>License <strong>AGPL-3.0</strong></span>
         <span>Skills <strong>4</strong></span>
       </div>
@@ -221,7 +221,7 @@ footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-betwee
 <section class="band alt" id="new">
   <div class="in">
     <h2>New in v2</h2>
-    <p class="lede">v2.0.0 renamed <code>issue-to-pr</code> to <code>task-to-pr</code>, widened what it accepts and tightened review and triage rules. v2.0.1 rewrote the CI rerun rules in plain sentences and added tool-use logging to the review workflow. Replace an installed <code>issue-to-pr</code> folder with <code>task-to-pr</code>.</p>
+    <p class="lede">v2.0.0 renamed <code>issue-to-pr</code> to <code>task-to-pr</code>, widened what it accepts and tightened review and triage rules. Later 2.0.x releases let <code>pr-loop</code> load its sibling skills when each is installed as its own plugin, made the review workflow count only Claude's own review when it checks publication, and added the models used to its per-run usage log. Replace an installed <code>issue-to-pr</code> folder with <code>task-to-pr</code>.</p>
     <ul class="gl">
       <li><b>Three ways in</b><span><code>task-to-pr</code> takes same-repository Issues, a direct task prompt (feature, bug fix, refactor or spec), or existing local edits and unpublished commits.</span></li>
       <li><b>Discipline by change kind</b><span>Features compare boundary options first, bug fixes reproduce the root cause before editing, and refactors pin current behavior with a characterization test.</span></li>
@@ -371,7 +371,7 @@ MERGE_CONFLICT: none | resolved | unresolved | abandoned</pre>
     <div>
       <h2>Install</h2>
       <p>Each <a href="https://github.com/dceoy/pr-loop/releases">GitHub Release</a> attaches one ZIP per skill: <code>task-to-pr.zip</code>, <code>pr-review.zip</code>, <code>pr-feedback-triage.zip</code> and <code>pr-loop.zip</code>. Each archive holds one skill folder with its <code>SKILL.md</code>.</p>
-      <p><code>pr-loop</code> links to its siblings by relative path, so unpack all four side by side in your agent's skills directory (for Claude Code, <code>.claude/skills/</code> in a project or <code>~/.claude/skills/</code>). Copying the repository's <code>skills/</code> folder works the same way. When upgrading from v1, remove the old <code>issue-to-pr</code> folder.</p>
+      <p><code>pr-loop</code> links to its siblings by relative path, so unpack all four side by side in your agent's skills directory (for Claude Code, <code>.claude/skills/</code> in a project or <code>~/.claude/skills/</code>). Copying the repository's <code>skills/</code> folder works the same way. If each skill is installed as its own plugin instead, <code>pr-loop</code> loads each sibling by its skill name and returns <code>unsupported</code> if one is unavailable. When upgrading from v1, remove the old <code>issue-to-pr</code> folder.</p>
       <p>Releases are cut by a workflow that runs on Mondays at 09:15 JST and publishes only when <code>skills/</code> or the reusable review workflow changed since the last stable release. Release tags are the SemVer source of truth.</p>
     </div>
     <div>
@@ -403,7 +403,7 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre></div
       <div>
         <h3>Reusable review workflow</h3>
         <p>Claude Code PR reviews can call the bundled reusable workflow. It runs a single Claude Code Action that invokes the pinned <code>pr-review</code> skill once for a frozen PR head.</p>
-        <p>A separate GitHub API check afterwards requires exactly one new <code>COMMENT</code> review for that head and fails the workflow otherwise. The runtime holds publication credentials and its default arguments allow only <code>git</code> and <code>gh</code> commands, so findings stay at <code>cited</code> or <code>traced</code> and any <code>critical</code> or <code>high</code> finding is published as <code>medium</code>.</p>
+        <p>A separate GitHub API check afterwards requires exactly one new <code>COMMENT</code> review by <code>claude[bot]</code> for that head and fails the workflow otherwise. Reviews that other agents publish meanwhile do not count. The runtime holds publication credentials and its default arguments allow only <code>git</code> and <code>gh</code> commands, so findings stay at <code>cited</code> or <code>traced</code> and any <code>critical</code> or <code>high</code> finding is published as <code>medium</code>.</p>
       </div>
       <div class="cb"><button type="button" data-copy="u2">Copy</button><pre id="u2">jobs:
   claude-code-review:
@@ -412,7 +412,7 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre></div
       pull-requests: write
       id-token: write
       actions: read
-    uses: dceoy/pr-loop/.github/workflows/claude-code-review.yml@66193c0383663b48ea144b438d7dd4a42e02b6e2 # v1.1.5
+    uses: dceoy/pr-loop/.github/workflows/claude-code-review.yml@83ef10380c1dd99f5a3c4870a3a06b30935fe3c9 # v2.0.5
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}</pre></div>
@@ -424,7 +424,7 @@ Triage https://github.com/OWNER/REPO/pull/456 with pr-feedback-triage</pre></div
 <footer class="band">
   <div class="in">
     <span>pr-loop · <a href="https://github.com/dceoy/pr-loop">github.com/dceoy/pr-loop</a> · AGPL-3.0</span>
-    <span>Written from the repository's README, skills and spec at v2.0.1.</span>
+    <span>Written from the repository's README, skills and spec at v2.0.5.</span>
   </div>
 </footer>
 
